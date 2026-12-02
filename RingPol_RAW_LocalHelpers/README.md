@@ -384,7 +384,7 @@ $$\frac{\sigma^2_{\rm reported}}{\sigma^2_{\rm true}}=\frac{A+C}{K A+C}=\frac{1}
 
 Mixing decorrelates the proxy from the $\Lambda$, so $|\vec\mu|$ is only the residual, acceptance-driven anisotropy of the borrowed directions: the very fake the mixed events measure, and small. For $\langle|\vec\mu|^2\rangle=0.01$ at $K=10$ the reported error is about $4\%$ too small, not $\sqrt{10}$ times too small.
 
-The Data $-$ MixedEv errors stay in quadrature, as everywhere. The mixed events reuse the data's $\Lambda$s, so this over-covers, which is the accepted convention.
+The Data $-$ MixedEv errors stay in quadrature, as everywhere. The mixed events reuse the data's $\Lambda$s, but their per-$\Lambda$ correlation is $\rho\simeq\langle\cos\zeta\rangle$, measured at $10^{-3}$ to $10^{-4}$, so quadrature over-covers negligibly. `PerV0Subtraction/` measures $\rho$ directly ([its section](#perv0subtraction----the-paired-subtraction-and-the-error-it-saves)).
 
 **Measuring $\langle|\vec\mu|^2\rangle$.** `IntegratedCuts/<Proxy>/pRingVsResamplingPass` (booked only for $K>1$, also with `forceRandJet` and `forceDatalikeJet`) holds the all-$\Lambda$ ring resolved by pass. The $K$ pass means share their $\Lambda$s, so the common part cancels in their scatter: their sample variance $s^2_{\rm pass}$ estimates $C/N$, while each bin's own squared error $\sigma^2_{\rm pass}$ estimates $(A+C)/N$. Hence
 
@@ -1546,7 +1546,9 @@ Observables are declared in one table (`observableGroups` in the main function).
 Beyond the overlays it produces subtracted curves against the data reference, folded versions where
 symmetry makes that meaningful, $\tanh$ fits of the $\eta$ dependence, mass signal-versus-background
 splits, the azimuthal- and helicity-efficiency cross-checks, the signal-extraction results read back
-from `signalExtractionRing`, and a per-family integrated summary with a cross-family canvas above it.
+from `signalExtractionRing`, the error gain of the paired subtraction (`PerV0Subtraction/`), the K0S
+rejection read off a config pair (`CompetingMassQA/`), and a per-family integrated summary with a
+cross-family canvas above it.
 
 `sigExtractDir` is the sixth argument and defaults to `<consumerDir>/../results_SigExtract`, which
 matches the pipeline layout, so `run_all_wagons.sh` needs no extra argument. Pass `"none"` to skip
@@ -1699,7 +1701,7 @@ The price is signal leaking into the sideband. The consumer's $\sigma$ is one fi
 
 They are first order, with the full derivative of the exact inversion.
 
-- The data and fake rings come from separate consumer runs and are added in quadrature. The mixed events reuse the data's $\Lambda$s, so this over-covers slightly, as everywhere in this macro. It is the accepted convention, being the simplest to explain and to justify.
+- The data and fake rings come from separate consumer runs and are added in quadrature. The mixed events reuse the data's $\Lambda$s, but their per-$\Lambda$ correlation, $\rho\simeq\langle\cos\zeta\rangle$ at $10^{-3}$ to $10^{-4}$ (`PerV0Subtraction/` measures it), makes the over-coverage negligible.
 - The error of $3\langle uv\rangle$ is propagated, but its covariance with $R_d$ is not, because there is no $\langle R\,uv\rangle$ profile. This is safe: every term in it carries $\partial P/\partial D=-P/D$, so the dropped term is at most $\sim2P\sigma_D/\sigma_R\sim10^{-3}$ of the leading one.
 - $\kappa$ itself is only displayed, never used in $P$. The raw $\kappa$ and all three CheapSigExtract $\kappa$ keep the covariance of $\langle uv\rangle$ and $\langle w\rangle$ (ratio of means, or `CheapSignalRatio` for the subtracted sums). Only the signal-extracted $\kappa_z$ takes their errors in quadrature, because the fits return no covariance. The two are positively correlated, both scaling as $n_z^2$, so this slightly overstates it.
 
@@ -1938,7 +1940,7 @@ The set shown at the qualifying exam (Exame de Qualificacao de Doutorado): the D
 | Column | Estimate | Error |
 |---|---|---|
 | Data: InPeak $-$ OutOfPeak | $\langle R\rangle_P-\langle R\rangle_B$ of the data, integrated | quadrature, exact (disjoint regions) |
-| InPeak: Data $-$ Mix. Jet | in-peak $\langle R\rangle$ of the data minus that of its mixed events, integrated | quadrature, over-covers (the same $\Lambda$s) |
+| InPeak: Data $-$ Mix. Jet | in-peak $\langle R\rangle$ of the data minus that of its mixed events, integrated | quadrature, over-covers negligibly (the same $\Lambda$s, $\rho\lesssim10^{-3}$) |
 | Sine fits, InPeak: Data $-$ Mix. Jet | plot 4's $\Delta R_0$: in-peak, bin by bin, then condensed | PDG-scaled |
 
 The y axis reads $\langle R\rangle_{\rm Corrected}$: the baseline-subtracted ring, in $R$ units. **Nothing is corrected for purity or for the response.** The three columns of one system still compare, because all three are formed on the peak's candidates, so one $f_S$ dilutes them alike ([One dilution for every estimate](#one-dilution-for-every-estimate)). Their responses are close but not equal: the integrated differences respond with $3\langle u^2\rangle_P-k\,R_dR_f$, the sine offset with $c$, which for an ideal detector is $1-\tfrac{\alpha^2}{6}p_1^2$ per slice ([What the sine $p_0$ measures](#what-the-sine-p_0-measures)), and which the toys put between $0.8$ and $1.0$. "The same scale" therefore holds to about 10-20%. Across systems neither holds, since OO's and pp's purities and responses differ: a column of plot 4 compares each system with its own baselines, never OO's height with pp's.
@@ -1948,6 +1950,90 @@ The y axis reads $\langle R\rangle_{\rm Corrected}$: the baseline-subtracted rin
 **Sized for slides.** The four main canvases take half the default left margin, and plots 3 and 4 also larger column labels, y title and pad title, with the note at the bottom right (room is kept for it under the points, as for the boxes at the top). These are a `PocPanelLook` of their own; every other canvas keeps the defaults.
 
 **`PurityCorrectedQA/`** divides plot 4 by each system's bin-counting purity, $f_S=(N_P-s\,N_B)/N_P$ (`PocPurityPeak`), both values in the note. For the first column the division is exactly the sideband subtraction, $(R_P-R_B)/f_S=R_S-R_B$. The error adds the relative errors in quadrature, ignoring the counts that $f_S$ shares with the means. It brings OO and pp closer to one scale (the responses still differ), for reading magnitudes, not for showing.
+
+### `PerV0Subtraction/` -- the paired subtraction and the error it saves
+
+```
+PerV0Subtraction/<Family>/<Proxy>/{Integrated, VsMass, VsProxyPt, VsCentrality, VsEtaLambda}/
+    Canvas_ErrorGain_*           g = sigma_paired/sigma_indep
+    Canvas_Correlation_*         rho, beside <cos zeta> of the mixed events
+    Canvas_Subtraction_*         <D> with sigma_paired (Integrated/: also with sigma_indep)
+    Canvas_PopulationShift_*     <R>_Data - <R_own>, FakePairings only
+```
+
+Reads the consumer's `PerV0Subtraction/<Proxy>/`, booked only in the files of a proxy distortion. There $D=R_{\rm own}-R_{\rm dist}$ is filled V0 by V0, so its profile error already carries the $-2\,\mathrm{Cov}(R_{\rm own},R_{\rm dist})$ that a quadrature sum of two separate runs leaves out. The distorted ring is not booked again: each object pairs entry by entry with its `Ring/<Proxy>/` counterpart in the same file.
+
+| `PerV0Subtraction/<Proxy>/` | `Ring/<Proxy>/` counterpart | Folder |
+|---|---|---|
+| `pRing{Own,Diff}Integrated` | `pRingObservableIntegrated` | `Integrated/` |
+| `pRing{Own,Diff}VsMass` | `MassDependence/pRingObservableMass` | `VsMass/` |
+| `pRing{Own,Diff}VsProxyPt` | `PtDependence/pRingVsProxyPt` | `VsProxyPt/` |
+| `p2dRing{Own,Diff}VsProxyPtVsCentrality`, summed over $p_{\rm T}$ | `PtDependence/p2dRingVsProxyPtVsCentrality`, likewise | `VsCentrality/` |
+| `pRing{Own,Diff}VsEtaLambda` | `EtaDependence/pRingObservableEtaLambda` | `VsEtaLambda/` |
+
+Per bin, with $s^2_{\rm own}$, $s^2_{\rm dist}$ and $s^2_D$ the per-candidate variances over the $n$ shared entries (rebuilt from the "s" spreads, as everywhere in this macro):
+
+$$\sigma_{\rm paired}=\frac{s_D}{\sqrt n},\qquad\sigma_{\rm indep}=\frac{\sqrt{s^2_{\rm own}+s^2_{\rm dist}}}{\sqrt n},\qquad\rho=\frac{s^2_{\rm own}+s^2_{\rm dist}-s^2_D}{2\,s_{\rm own}\,s_{\rm dist}},\qquad g=\frac{\sigma_{\rm paired}}{\sigma_{\rm indep}}=\sqrt{1-\frac{2\rho\,s_{\rm own}\,s_{\rm dist}}{s^2_{\rm own}+s^2_{\rm dist}}}.$$
+
+$g$ is what the pairing alone buys, on one fixed set of candidates: below one wherever $\rho>0$, and $\simeq\sqrt{1-\rho}$ for equal spreads. `Integrated/` has one column per distortion file holding the folder, with its `_Redux` twin; the differential folders draw only the reduced set, one curve per distortion. $g$ and $\rho$ carry no error bar, because theirs needs fourth moments ($\sum R^2_{\rm own}R^2_{\rm dist}$ and the like) that the consumer does not book. In the normal approximation it would be $\sim(1-\rho^2)/\sqrt n$: negligible integrated, but not in the sparse bins of a differential folder.
+
+#### What to expect
+
+For the full ring and a decay close to isotropic, $E[(\hat p^*\!\cdot\hat a)(\hat p^*\!\cdot\hat b)]=\tfrac13\,\hat a\cdot\hat b$ for any two unit vectors, so per $\Lambda$
+
+$$\mathrm{Cov}(R_{\rm own},R_{\rm dist})=\frac{3}{\alpha^2}\cos\zeta,\qquad\mathrm{Var}(R)=\frac{3}{\alpha^2},\qquad\text{hence}\qquad\rho=\langle\cos\zeta\rangle,$$
+
+with $\cos\zeta=\hat n_{\rm own}\cdot\hat n_{\rm dist}$, which `EventMixingQA/RingOverlap/<Proxy>/pCosZeta*` books for the mixed events. `Canvas_Correlation` draws the two side by side. The acceptance makes the decay anisotropic (that anisotropy is the fake itself), so $\rho$ may leave $\langle\cos\zeta\rangle$ at that level. For the longitudinal rings the same argument gives a ratio of $n_z$ moments that nothing books, so the overlay is drawn for the full ring only.
+
+The toy of the design discussion gives $\rho\simeq10^{-4}$ for the mixed events, hence $g\simeq1$: pairing buys nothing there, and quadrature was already right. A smudged proxy (0.02 rad) gives $\rho\simeq0.999$ and $g\simeq0.03$, a perpendicular one $\rho\simeq0$. The $\langle\cos\zeta\rangle$ of the mixed events grows with the proxy $p_{\rm T}$, which is why the differential folders exist.
+
+#### Closures
+
+Per bin, before anything is computed, the three profiles must hold the same entry count, and $\langle D\rangle=\langle R_{\rm own}\rangle-\langle R_{\rm dist}\rangle$ must hold to $10^{-3}\,\sigma_{\rm indep}$. $D$ is filled in float, so rounding moves it by $\sim10^{-7}$ of $R$ per entry, while a broken pairing moves it by $\sim\sigma$. A bin that fails is left empty and warned about, so every run checks the consumer's pairing.
+
+#### The population shift
+
+$R_{\rm own}$ is filled only where the distorted proxy is valid: a target without a mixing partner, or an artificial proxy that fails its gates, drops out. So $\langle D\rangle$ estimates $\langle R_{\rm own}-R_{\rm dist}\rangle$ on that subset, not $\langle R\rangle_{\rm Data}-\langle R_{\rm dist}\rangle$, and `Canvas_PopulationShift` measures the difference, $\langle R\rangle_{\rm Data}-\langle R_{\rm own}\rangle$. The own-proxy entries are a subset of the Data run's (same events, same own proxy), so its error is the subset one of `PocMeanMinusSubsetMean`,
+
+$$\mathrm{Var}=\frac{s^2_{\rm Data}}{N_{\rm Data}}+\frac{s^2_{\rm own}}{N_{\rm own}}-\frac{2\,s^2_{\rm own}}{N_{\rm Data}},$$
+
+which is Barlow's $\sqrt{|\sigma^2_{\rm own}-\sigma^2_{\rm Data}|}$ for equal spreads. It is drawn for the FakePairings only, which name each mixed-event file's data sample. Against the proxy $p_{\rm T}$ it also needs the borrowed proxy in the own proxy's $p_{\rm T}$ bin, which mixing guarantees. Where the shift is consistent with zero, $\langle D\rangle$ with $\sigma_{\rm paired}$ can stand in for Data $-$ MixedEv.
+
+#### Resampled columns
+
+With $K$ borrows per target, $R_{\rm own}$ enters once per borrow, identically. It is then no subset of the Data run, and the profile spreads understate every error of a mean, by up to $\sqrt K$ for the $\Lambda$-common $R_{\rm own}$ (compare [What resampling does to the error bars](#what-resampling-does-to-the-error-bars), where only the small $|\vec\mu|^2$ part is common). These columns therefore keep $\rho$ and the closures only, and leave $g$, $\langle D\rangle$ and the shift empty. They are off the reduced set, so they appear on the full integrated canvases alone.
+
+### `CompetingMassQA/` -- the K0S rejection, from a config pair
+
+```
+CompetingMassQA/<Family>/                      V0-level, full-ring families only
+    Canvas_RemovedFractionVsMass               f vs m_ppi, one curve per source
+    Canvas_RemovedMassK0Short                  m_pipi of the removed candidates
+CompetingMassQA/<Family>/<Proxy>/              every family, longitudinal ones included
+    Integrated/                                Canvas_Ring_*, Canvas_RejectionShift_*
+    VsMass/                                    Canvas_Ring_<Source>_*, Canvas_RejectionShift_*
+    VsPhiAEE/{LeftSideband,Peak,RightSideband}/
+                                               Canvas_Ring_<Source>_*, Canvas_RemovedFraction_*, Canvas_RejectionShift_*
+CompetingMassQA/CrossFamily/                   f vs m_ppi by hyperon selection, per source
+```
+
+The competing-mass window lives in the consumer (`analysisLevelCuts.compMassRejectionK0Short`) and is never re-typed here. Every number compares a config without the rejection to its sibling with it, as listed in `K0S_REJECTION_PAIRS` by the suffixes that follow the family (and ring) tag. Today that is `{"", "_K0sCompMassRej"}`: `ConsumerResults_JustLambda.root` against `ConsumerResults_JustLambda_K0sCompMassRej.root`, and `..._useRingZ` against `..._useRingZ_K0sCompMassRej`. When the rejection becomes the consumer default, the pair becomes `{"<the suffix that turns it off>", ""}` and nothing else changes. The pairs are read in Data and in every consumer-style reference (pp, MC) where both files exist.
+
+The second file's candidates are a strict subset of the first's: the same events, the same proxies, and a V0 either falls in the window or not. Hence, bin by bin, and with no window needed:
+
+- the **removed fraction** $f=(N_{\rm without}-N_{\rm with})/N_{\rm without}$, with the binomial error $\sqrt{f(1-f)/N_{\rm without}}$;
+- the **removed candidates alone**: their $n$, $\sum R$ and $\sum R^2$ are the differences of the two runs' (`ComplementMoments`), so $\langle R\rangle_{\rm removed}$ is the ring of the K0S-like candidates, the reverse rejection, with its own standard error. The default configs get this control without any consumer change;
+- the **rejection shift** $\langle R\rangle_{\rm without}-\langle R\rangle_{\rm with}$, with the subset error of `PocMeanMinusSubsetMean`. It equals $f\,(\langle R\rangle_{\rm removed}-\langle R\rangle_{\rm with})$, and its error is exactly that of these two disjoint pieces.
+
+**The closure** runs before anything is drawn, on `CompetingMassQA/h2dMassVsMassK0Short` of both files. Summed over $m_{p\pi}$, the removed candidates must fill one contiguous run of $m_{\pi\pi}$ bins, emptied completely inside its two edge bins, which the window may cut. This is exact, since both runs read the same candidates. A pair that fails differs by more than the K0S window (a cut left on in the `doAnalysisLevelCuts` config, say), and is skipped with a warning. The log gives the outer edges of the run, which bracket the window as the data sees it; `Canvas_RemovedMassK0Short` draws it.
+
+**What to look for.**
+
+- `Canvas_RemovedFractionVsMass`: where in $m_{p\pi}$ the K0S sit, against the shaded peak and sidebands, which is where the rejection bites. No point means nothing was removed there (a fraction of exactly zero has no binomial error to draw).
+- `VsPhiAEE/<Region>/`: the same per mass region, against $\varphi_{\rm AEE}$, from the consumer's five-bin map (its regions are assigned at fill time, so no bin straddles a window edge). The expectation is the walking peak of internal note 27: for a K0S taken as a $\Lambda$, $m_{p\pi}$ ties the "proton" to a decay angle, so the removed fraction should peak where $\cos\varphi_{\rm AEE}$ follows $\cos\theta_{\rm HEE}(m)$, moving with the region. `Canvas_Ring_<Source>` shows how much of $\langle R\rangle(\varphi_{\rm AEE})$ the removed candidates carry.
+- `CrossFamily/`: the $\pi\pi$ hypothesis treats both daughters alike, so the removed counts should agree between $\Lambda$ and $\bar\Lambda$. Their fractions still differ through the $\Lambda$ and $\bar\Lambda$ yields under each bin, and through charge-dependent selection (the TPC $n\sigma$ of the proton-like daughter, for one).
+
+The V0-level canvases are drawn for the full-ring families only, since a longitudinal sibling holds the same V0s. Every family, longitudinal or not, runs the closure on its own files.
 
 ### Output layout
 
@@ -1965,7 +2051,9 @@ Per family ($\Lambda$, $\bar\Lambda$, both), in this order:
 | `ProxyPt/`, `PVz/`, `QA_Mult/`, `OtherAngDepndncs/`, `BruteForce/` | the rest | yes |
 
 Outside any family, at the top level: `RingVsLongitudinal/`, `RingVsLongitudinal_CheapSigExtract/`,
-`Corrections/`, `CrossFamily_Integrated/` (with `SigExtracted/` inside) and `ProofOfConcept/` (see
+`Corrections/`, `PerV0Subtraction/` and `CompetingMassQA/` (see
+[their sections](#perv0subtraction----the-paired-subtraction-and-the-error-it-saves)),
+`CrossFamily_Integrated/` (with `SigExtracted/` inside) and `ProofOfConcept/` (see
 [its section](#proofofconcept----the-mass-peak-against-three-controls)).
 
 Every family reads its own files, which carry one species, so the species of every canvas is the

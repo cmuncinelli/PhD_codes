@@ -3249,15 +3249,19 @@ void DrawSeriesByColumn(const std::vector<std::string>& columnLabels, const std:
     for (auto& b : bundles) delete b.profile;
 }
 
+/// @brief In-file path of a proxy's <R> vs (phi_AEE, mass region) map: the one object whose y axis is the consumer's
+///        five-bin mass-region axis (left sideband, gap, peak, gap, right sideband).
+std::string FiveBinMassPath(const std::string& proxy) {
+    return TASK_DIR_IN_FILE + "FakePolDrivers/PhiAEE/FiveBinMass/" + proxy + "/p2dRingObservableVsPhiAEEVs5BinMass";
+}
+
 /**
  * @brief The consumer's own mass regions: {left sideband low, high, peak low, high, right sideband low, high}, read off
- *        the five-bin mass-region axis (left sideband, gap, peak, gap, right sideband) of
- *        FakePolDrivers/PhiAEE/FiveBinMass/<Proxy>/p2dRingObservableVsPhiAEEVs5BinMass, so no window is re-typed here.
- *        Shared by the sideband scale (SidebandScaleOf) and the ProofOfConcept shading.
+ *        the five-bin mass-region axis (left sideband, gap, peak, gap, right sideband) of FiveBinMassPath, so no window is re-typed here.
+ *        Shared by the sideband scale (SidebandScaleOf) and the mass-region shading (MassRegionBands).
  */
 bool LoadMassRegionEdges(FileCache& cache, const std::string& file, const std::string& proxy, double regions[6]) {
-    TProfile2D* p = cache.FetchClone<TProfile2D>(file, TASK_DIR_IN_FILE + "FakePolDrivers/PhiAEE/FiveBinMass/" + proxy +
-                                                           "/p2dRingObservableVsPhiAEEVs5BinMass", false);
+    TProfile2D* p = cache.FetchClone<TProfile2D>(file, FiveBinMassPath(proxy), false);
     if (!p) return false; // Counted by FetchClone
     const bool ok = HasMassRegionAxis(p, proxy + " mass regions");
     if (ok) {
@@ -3293,6 +3297,16 @@ double SidebandScaleOf(FileCache& cache, const std::string& file, const std::str
                   << ", the sideband is taken as wide as the peak window (s = 1)" << std::endl;
     known[key] = s;
     return s;
+}
+
+/// @brief The consumer's mass regions as hatched bands, or none when the file lacks the five-bin map (the canvas is then
+///        unshaded). Shared by every canvas on a mass axis.
+std::vector<ShadedBand> MassRegionBands(FileCache& cache, const std::string& file, const std::string& proxy) {
+    double regions[6];
+    if (!LoadMassRegionEdges(cache, file, proxy, regions)) return {};
+    return {{regions[2], regions[3], kRed + 1, 3345, "InPeak (peak window)"},   // Changed from 3005 to a coarser hatching scheme (better visualization)
+            {regions[0], regions[1], kBlue + 1, 3354, "OutOfPeak (sidebands)"}, // Changed from 3004 to a coarser hatching
+            {regions[4], regions[5], kBlue + 1, 3354, ""}};                     // One legend entry for both sidebands
 }
 
 /**
@@ -3727,7 +3741,8 @@ void DrawCheapRingVsLongitudinal(FileCache& cache, TDirectory* fileRoot, const s
  * with k = alpha^2/3 for the full ring (FamilyConfig::alphaSq) and k = 0 for R_z and R_z^T.
  *
  * Errors are first order, with the full derivative. The data and fake rings are separate consumer runs,
- * added in quadrature, although the mixed events reuse the data's Lambdas (the accepted over-coverage).
+ * added in quadrature, although the mixed events reuse the data's Lambdas: their per-V0 correlation is
+ * rho ~ <cos zeta>, measured at 1e-3 to 1e-4, so quadrature over-covers negligibly (PerV0Subtraction/ measures rho).
  * The error of 3<u v> is propagated; its covariance with R_d is not -- there is no <R u v> profile. That is
  * safe: every term in it carries dP/dD = -P/D, so the dropped term is at most ~2 P sigma_D/sigma_R ~ 10^-3
  * of the leading one.
@@ -4319,8 +4334,8 @@ ValErr PocMean(const CandidateMoments& m) {
 }
 
 /// @brief a - b for independent samples (disjoint candidates, or separate consumer runs): errors in quadrature.
-/// @note  Data - MixedEv also goes through here, although the mixed events reuse the data's Lambdas: quadrature
-///        over-covers there, as accepted throughout the macro.
+/// @note  Data - MixedEv also goes through here, although the mixed events reuse the data's Lambdas: their per-V0
+///        correlation, rho ~ <cos zeta> ~ 1e-3 to 1e-4 (PerV0Subtraction/ measures it), makes quadrature over-cover negligibly.
 ValErr PocDiff(const ValErr& a, const ValErr& b) {
     if (a.second < 0. || b.second < 0.) return kPocMissing;
     return {a.first - b.first, std::hypot(a.second, b.second)};
@@ -4631,13 +4646,7 @@ void DrawPocVsMass(FileCache& cache, TDirectory* fileRoot, const PocCell& cell, 
     const std::string sym = "<" + cell.ringSym + ">";
 
     // The mass regions, as in the mosaics (absent without the consumer's FakePolDrivers: the canvases are then unshaded)
-    std::vector<ShadedBand> bands;
-    double regions[6];
-    if (LoadMassRegionEdges(cache, cell.dataFile, cell.proxy, regions)) {
-        bands.push_back({regions[2], regions[3], kRed + 1, 3345, "InPeak (peak window)"}); // Changed from 3005 to a coarser hatching scheme (better visualization)
-        bands.push_back({regions[0], regions[1], kBlue + 1, 3354, "OutOfPeak (sidebands)"}); // Changed from 3004 to a coarser hatching
-        bands.push_back({regions[4], regions[5], kBlue + 1, 3354, ""}); // One legend entry for both sidebands
-    }
+    const std::vector<ShadedBand> bands = MassRegionBands(cache, cell.dataFile, cell.proxy);
 
     // (1) Values
     std::vector<ProfileBundle> vb = {{hData, st.data}};
@@ -8346,6 +8355,818 @@ void DrawStreamlinedStory(FileCache& cache, TDirectory* fileRoot, const std::str
             }
 }
 
+// ===============================
+// PerV0Subtraction: what pairing the two rings V0 by V0 buys
+// ===============================
+// Layout: PerV0Subtraction/<Family>/<Proxy>/{Integrated, VsMass, VsProxyPt, VsCentrality, VsEtaLambda}/. In every distortion
+// file, three profiles per proxy share their entries bin by bin (see the consumer's booking comment): PerV0Subtraction/
+// <Proxy>/pRingOwn* (R_own, around the collision's own proxy), pRingDiff* (D = R_own - R_dist) and their Ring/<Proxy>/
+// counterpart (R_dist, the distorted ring). With s_own^2, s_dist^2 and s_D^2 their per-candidate variances over the n entries:
+//   sigma_paired = s_D/sqrt(n)                             the error of <D>, which carries -2 Cov(R_own, R_dist)
+//   sigma_indep  = sqrt(s_own^2 + s_dist^2)/sqrt(n)        what quadrature quotes for <R_own> - <R_dist>
+//   rho = (s_own^2 + s_dist^2 - s_D^2)/(2 s_own s_dist)    the per-V0 correlation of the two rings
+//   g   = sigma_paired/sigma_indep = sqrt(1 - 2 rho s_own s_dist/(s_own^2 + s_dist^2)), below 1 wherever rho > 0
+// Every folder holds:
+//   Canvas_ErrorGain        g
+//   Canvas_Correlation      rho, beside <cos zeta> of EventMixingQA/RingOverlap/ where it is booked (mixed events): for an
+//                           isotropic decay the full ring has rho = <cos zeta>, so the overlay is drawn for the full ring only
+//   Canvas_Subtraction      <D> with sigma_paired (integrated: beside the same value with sigma_indep)
+//   Canvas_PopulationShift  <R>_Data - <R_own>, for the columns of the FakePairings: R_own only holds the collisions whose
+//                           distorted proxy is valid, so <D> stands for Data - Distortion only where this is consistent with
+//                           zero. R_own's entries are a subset of the Data run's, hence the subset error of
+//                           PocMeanMinusSubsetMean (Barlow's, for equal spreads). Vs proxy pT it also needs the own and the
+//                           distorted proxy in one pT bin, which only mixing guarantees (every FakePairing is a mixing one)
+// Resampled columns keep rho and the closures only: R_own enters once per borrow, identically, so it is no subset of the Data
+// run, and the profile spreads understate every error of a mean by up to sqrt(K) (README).
+// Closures, per bin: the three profiles hold the same entry count, and <D> = <R_own> - <R_dist> to a thousandth of
+// sigma_indep (D is filled in float, so rounding moves it by ~1e-7 of R per entry, while a broken pairing moves it by
+// ~sigma). A bin that fails is left empty and warned about. g and rho carry no error bar: theirs needs fourth moments
+// that the consumer does not book (see the README).
+// Columns: the integrated canvases take every distortion file that holds the folder, with their redux twins; the
+// differential ones only the reduced set (inRedux, as in ReduxSubset: no column is ever the reference), which keeps them
+// readable.
+
+/// @brief The summary mirrors the consumer's folder name, so this spells both.
+const std::string PER_V0_DIR = "PerV0Subtraction/";
+/// @brief Where the consumer books the <cos zeta> of the mixed events (doEventMixingQA).
+const std::string RING_OVERLAP_DIR_IN_FILE = "EventMixingQA/RingOverlap/";
+
+/// @brief One x variable of PerV0Subtraction/: its objects, spelled as the consumer books them.
+struct PerV0Variable {
+    std::string folder;   // Output folder and canvas tag
+    std::string ownName;  // R_own, in PerV0Subtraction/<Proxy>/
+    std::string diffName; // D, in PerV0Subtraction/<Proxy>/
+    std::string ringPath; // The Ring/<Proxy>/ counterpart: R_dist in the distortion file, <R> in the Data file
+    std::string cosZeta;  // EventMixingQA/RingOverlap/<Proxy>/ object on the same x; empty if there is none
+    bool overPt;          // (proxy pT, centrality) maps, summed over pT (flows included): the x is centrality
+};
+const std::vector<PerV0Variable> PER_V0_VARIABLES = {
+    {"Integrated",   "pRingOwnIntegrated",              "pRingDiffIntegrated",              "pRingObservableIntegrated",                 "pCosZetaIntegrated",   false},
+    {"VsMass",       "pRingOwnVsMass",                  "pRingDiffVsMass",                  "MassDependence/pRingObservableMass",        "",                     false},
+    {"VsProxyPt",    "pRingOwnVsProxyPt",               "pRingDiffVsProxyPt",               "PtDependence/pRingVsProxyPt",               "pCosZetaVsProxyPt",    false},
+    {"VsCentrality", "p2dRingOwnVsProxyPtVsCentrality", "p2dRingDiffVsProxyPtVsCentrality", "PtDependence/p2dRingVsProxyPtVsCentrality", "pCosZetaVsCentrality", true},
+    {"VsEtaLambda",  "pRingOwnVsEtaLambda",             "pRingDiffVsEtaLambda",             "EtaDependence/pRingObservableEtaLambda",    "",                     false}};
+
+/**
+ * @brief Per-bin candidate moments of one profile (bins 1..N), or of a TProfile2D summed over x, flows included, per y bin.
+ * @return False if the object is absent (counted by FetchClone: every caller reads objects behind consumer switches).
+ */
+bool LoadBinnedMoments(FileCache& cache, const std::string& file, const std::string& objPath, bool sumOverX,
+                       std::vector<double>& edges, std::string& xTitle, std::vector<CandidateMoments>& bins) {
+    if (sumOverX) {
+        TProfile2D* p = cache.FetchClone<TProfile2D>(file, objPath, false);
+        if (!p) return false;
+        const TAxis* ay = p->GetYaxis();
+        edges = PocEdgesOf(ay);
+        xTitle = ay->GetTitle();
+        bins.assign(ay->GetNbins(), CandidateMoments{});
+        for (int iy = 1; iy <= ay->GetNbins(); ++iy)
+            for (int ix = 0; ix <= p->GetNbinsX() + 1; ++ix) AddMoments(bins[iy - 1], CellMoments(p, p->GetBin(ix, iy)));
+        delete p;
+        return true;
+    }
+    TProfile* p = cache.FetchClone<TProfile>(file, objPath, false);
+    if (!p) return false;
+    const TAxis* ax = p->GetXaxis();
+    edges = PocEdgesOf(ax);
+    xTitle = ax->GetTitle();
+    bins.assign(ax->GetNbins(), CandidateMoments{});
+    for (int ix = 1; ix <= ax->GetNbins(); ++ix) bins[ix - 1] = BinMoments(p, ix);
+    delete p;
+    return true;
+}
+
+/// @brief One distortion sample of PerV0Subtraction/: its file, its look and, for the FakePairings, its data sample.
+struct PerV0Column {
+    VariationConfig cfg;      // Label and look. Never the reference: every column is a difference
+    std::string base, suffix; // <base>/ConsumerResults_<family><suffix>.root
+    std::string dataSuffix;   // The data sample, in the same base (FakePairings only)
+    bool hasData = false;
+    bool resampled = false;   // R_own repeats once per borrow: no subset error
+};
+
+/// @brief Every in-wagon variation (only the distortions hold the folder; the others' absence is counted), then the mixed
+///        events of every consumer-style reference. A column's data sample is the one its FakePairing names, if any.
+std::vector<PerV0Column> MakePerV0Columns(const std::string& consumerDir, const std::vector<VariationConfig>& sysVariations,
+                                          const std::vector<FakePairing>& pairings) {
+    std::vector<PerV0Column> columns;
+    for (const auto& sys : sysVariations) {
+        PerV0Column col;
+        col.cfg = sys;
+        col.cfg.isData = false;
+        col.base = consumerDir;
+        col.suffix = sys.suffix;
+        col.resampled = sys.suffix.find(MIXED_RESAMPLES_TAG) != std::string::npos;
+        for (const auto& pr : pairings)
+            if (pr.consumerBase == consumerDir && pr.fakeSuffix == sys.suffix) {
+                col.dataSuffix = pr.dataSuffix;
+                col.hasData = true;
+                break;
+            }
+        columns.push_back(col);
+    }
+    for (const auto& pr : pairings) {
+        if (pr.consumerBase == consumerDir) continue; // In-wagon: already a variation above
+        PerV0Column col;
+        col.cfg = pr.style;
+        col.cfg.isData = false;
+        // Named after the fake sample's own variation where the table has it ("pp Data: MixedEv Jet")
+        std::string fakeLabel = pr.fakeSuffix;
+        for (const auto& sys : sysVariations)
+            if (sys.suffix == pr.fakeSuffix) { fakeLabel = sys.legendLabel; break; }
+        col.cfg.legendLabel = pr.dataLabel + ": " + fakeLabel;
+        col.base = pr.consumerBase;
+        col.suffix = pr.fakeSuffix;
+        col.dataSuffix = pr.dataSuffix;
+        col.hasData = true;
+        col.resampled = pr.fakeSuffix.find(MIXED_RESAMPLES_TAG) != std::string::npos;
+        columns.push_back(col);
+    }
+    return columns;
+}
+
+/// @brief One column's numbers for one family, proxy and variable, bin by bin (kPocMissing where unavailable).
+struct PerV0Result {
+    std::vector<double> edges;
+    std::string xTitle;
+    std::vector<ValErr> gain, rho, paired, indep, shift, cosZeta;
+    double n = 0.;    // Shared entries over the bins that passed the closures, for the log
+    bool any = false; // At least one bin passed them
+};
+
+/// @brief Fills one column's PerV0Result. @return False if its file or folder is absent (counted) or unusable (warned).
+bool ComputePerV0(FileCache& cache, const PerV0Column& col, const FamilyConfig& fam, const std::string& proxy,
+                  const PerV0Variable& var, PerV0Result& r) {
+    const std::string stem = col.base + "/ConsumerResults_" + fam.dataSuffix;
+    const std::string file = stem + col.suffix + ".root";
+    TFile* f = cache.Open(file, false);
+    if (!f) return false; // Absent config: only counted
+    // Only the distortions book the folder: its absence elsewhere is expected, so it is counted once per file, not per object
+    if (!f->GetDirectory((TASK_DIR_IN_FILE + PER_V0_DIR + proxy).c_str())) {
+        CountSkip(PER_V0_DIR, "no such folder (not a distortion, or an older consumer)", file);
+        return false;
+    }
+    const std::string perV0 = TASK_DIR_IN_FILE + PER_V0_DIR + proxy + "/";
+    const std::string ring  = TASK_DIR_IN_FILE + RING_DIR_IN_FILE + proxy + "/";
+    const std::string what  = PER_V0_DIR + proxy + "/" + var.folder;
+
+    std::vector<double> eDiff, eDist;
+    std::string tDiff, tDist;
+    std::vector<CandidateMoments> own, diff, dist;
+    if (!LoadBinnedMoments(cache, file, perV0 + var.ownName, var.overPt, r.edges, r.xTitle, own)) return false; // Counted by FetchClone
+    if (!LoadBinnedMoments(cache, file, perV0 + var.diffName, var.overPt, eDiff, tDiff, diff) ||
+        !LoadBinnedMoments(cache, file, ring + var.ringPath, var.overPt, eDist, tDist, dist)) {
+        WarnSkip(what, "R_own is booked, but D or its Ring/ counterpart is not", file);
+        return false;
+    }
+    if (eDiff != r.edges || eDist != r.edges) {
+        WarnSkip(what, "R_own, D and R_dist are binned differently", file);
+        return false;
+    }
+
+    const size_t nb = own.size();
+    for (auto* v : {&r.gain, &r.rho, &r.paired, &r.indep, &r.shift, &r.cosZeta}) v->assign(nb, kPocMissing);
+    const double kClosureTolerance = 1e-3; // Of sigma_indep (see the block comment)
+    for (size_t i = 0; i < nb; ++i) {
+        const CandidateMoments& o = own[i];
+        const CandidateMoments& d = diff[i];
+        const CandidateMoments& m = dist[i];
+        if (o.n <= 0. && d.n <= 0. && m.n <= 0.) continue; // Empty bin
+        if (std::fabs(o.n - d.n) > 0.5 || std::fabs(o.n - m.n) > 0.5) {
+            WarnSkip(what, "R_own, D and R_dist hold different entry counts: the pairing is broken there", file);
+            continue;
+        }
+        if (o.n < 2.) continue;
+        const double vOwn = std::max(o.Var(), 0.), vDist = std::max(m.Var(), 0.), vD = std::max(d.Var(), 0.);
+        const double sigmaIndep = std::sqrt((vOwn + vDist) / o.n);
+        if (std::fabs(d.Mean() - (o.Mean() - m.Mean())) > kClosureTolerance * sigmaIndep) {
+            WarnSkip(what, "<D> differs from <R_own> - <R_dist>: the pairing is broken there", file);
+            continue;
+        }
+        if (vOwn > 0. && vDist > 0.) r.rho[i] = {(vOwn + vDist - vD) / (2. * std::sqrt(vOwn * vDist)), 0.};
+        r.n += o.n;
+        r.any = true;
+        if (col.resampled) continue; // No error of a mean holds here (see the block comment)
+        r.paired[i] = {d.Mean(), std::sqrt(vD / o.n)};
+        r.indep[i] = {d.Mean(), sigmaIndep};
+        if (vOwn + vDist > 0.) r.gain[i] = {std::sqrt(vD / (vOwn + vDist)), 0.};
+    }
+    if (!r.any) return true;
+
+    // <R>_Data - <R_own>, wherever the pairing holds (paired is set only there, and never for resampled columns)
+    if (col.hasData && !col.resampled) {
+        const std::string dataFile = stem + col.dataSuffix + ".root";
+        std::vector<double> eData;
+        std::string tData;
+        std::vector<CandidateMoments> data;
+        if (cache.Open(dataFile, false) && LoadBinnedMoments(cache, dataFile, ring + var.ringPath, var.overPt, eData, tData, data)) {
+            if (eData != r.edges) {
+                WarnSkip(what + ", population shift", "the Data run is binned differently", dataFile);
+            } else {
+                for (size_t i = 0; i < nb; ++i) {
+                    if (r.paired[i].second < 0.) continue;
+                    if (data[i].n < own[i].n - 0.5) {
+                        WarnSkip(what + ", population shift", "R_own holds more entries than the Data run: not a subset of it", file);
+                        continue;
+                    }
+                    r.shift[i] = PocMeanMinusSubsetMean(data[i], own[i]);
+                }
+            }
+        }
+    }
+
+    // <cos zeta>: booked only with mixed events (doEventMixingQA), so its absence is the common case, counted once per file
+    const bool hasOverlap = f->GetDirectory((TASK_DIR_IN_FILE + RING_OVERLAP_DIR_IN_FILE + proxy).c_str()) != nullptr;
+    if (!var.cosZeta.empty() && !hasOverlap)
+        CountSkip(RING_OVERLAP_DIR_IN_FILE, "no such folder (not a mixed-event run with doEventMixingQA)", file);
+    if (!var.cosZeta.empty() && hasOverlap) {
+        std::vector<double> eCos;
+        std::string tCos;
+        std::vector<CandidateMoments> cosZeta;
+        if (LoadBinnedMoments(cache, file, TASK_DIR_IN_FILE + RING_OVERLAP_DIR_IN_FILE + proxy + "/" + var.cosZeta, false,
+                              eCos, tCos, cosZeta)) {
+            if (fam.ring)
+                CountSkip(what + ", <cos zeta> overlay", "rho = <cos zeta> is the full ring's prediction", fam.familyName);
+            else if (eCos != r.edges)
+                WarnSkip(what + ", <cos zeta> overlay", "RingOverlap/ is binned differently from PerV0Subtraction/", file);
+            else
+                for (size_t i = 0; i < nb; ++i) r.cosZeta[i] = PocMean(cosZeta[i]);
+        }
+    }
+    return true;
+}
+
+/**
+ * @brief Writes PerV0Subtraction/ (see the block comment above): every family, longitudinal siblings included, as the
+ *        consumer fills the folder in every ring definition.
+ */
+void DrawPerV0Subtraction(FileCache& cache, TDirectory* fileRoot, const std::string& consumerDir,
+                          const std::vector<FamilyConfig>& families, const std::vector<VariationConfig>& sysVariations,
+                          const std::vector<FakePairing>& pairings) {
+    const std::vector<PerV0Column> columns = MakePerV0Columns(consumerDir, sysVariations, pairings);
+    const ProfileConfig pc{}; // Every title is passed explicitly
+    // The series of the categorical canvases
+    const VariationConfig kGain       = {"", "g = #sigma_{paired}/#sigma_{indep}", kBlack, 1, 20, true};
+    const VariationConfig kRho        = {"", "#rho_{own,dist}, measured", kBlack, 1, 20, true};
+    const VariationConfig kCosZeta    = {"", "<cos#zeta>, the isotropic-decay prediction", kRed + 1, 1, 24, false};
+    const VariationConfig kPaired     = {"", "<D> with #sigma_{paired}", kBlack, 1, 20, true};
+    const VariationConfig kQuadrature = {"", "<D> with #sigma_{indep} (quadrature)", kGray + 2, 1, 24, false};
+    const VariationConfig kShift      = {"", "<R>_{Data} - <R>_{own}", kBlack, 1, 20, true};
+    const HorizontalRef kNoGain = {1., {"", "g = 1: no gain", kGray + 1, 3, 1, false}};
+    const std::string gainTitle = "g = #sigma_{paired}/#sigma_{indep}";
+    const std::string rhoTitle = "#rho_{own,dist}";
+
+    for (const auto& fam : families) {
+        const std::string ringSym = "#it{R}" + (fam.ring ? fam.ring->symbolSuffix : std::string());
+        const std::string subTitle = "<" + ringSym + ">_{own} - <" + ringSym + ">_{dist}";
+        const std::string shiftTitle = "<" + ringSym + ">_{Data} - <" + ringSym + ">_{own}";
+        for (const auto& proxy : PROXIES)
+            for (const auto& var : PER_V0_VARIABLES) {
+                const bool integrated = (var.folder == PER_V0_VARIABLES.front().folder); // The table's single-bin entry
+                std::vector<const PerV0Column*> cols;
+                std::vector<PerV0Result> res;
+                for (const auto& col : columns) {
+                    if (!integrated && !col.cfg.inRedux) continue; // The differential canvases draw the reduced set only
+                    PerV0Result r;
+                    if (!ComputePerV0(cache, col, fam, proxy, var, r) || !r.any) continue;
+                    cols.push_back(&col);
+                    res.push_back(r);
+                }
+                const std::string place = fam.familyName + "/" + proxy + "/" + var.folder;
+                if (cols.empty()) {
+                    CountSkip("PerV0Subtraction", "no distortion file holds the folder", place);
+                    continue;
+                }
+                TDirectory* dir = EnsureDir(fileRoot, PER_V0_DIR + place);
+                const std::string head = fam.familyName + ", " + proxy + ": ";
+
+                if (integrated) {
+                    for (size_t c = 0; c < cols.size(); ++c) {
+                        const PerV0Result& r = res[c];
+                        printf("    [PerV0Subtraction %s, %s, %s] n = %.0f   rho = %+.4f", fam.familyName.c_str(), proxy.c_str(),
+                               cols[c]->cfg.legendLabel.c_str(), r.n, r.rho[0].first);
+                        if (r.paired[0].second >= 0.)
+                            printf("   g = %.4f   <D> = %+.3e +/- %.1e (quadrature %.1e)", r.gain[0].first, r.paired[0].first,
+                                   r.paired[0].second, r.indep[0].second);
+                        else
+                            printf("   (resampled: rho and the closures only)");
+                        if (r.cosZeta[0].second >= 0.) printf("   <cos zeta> = %+.4f", r.cosZeta[0].first);
+                        if (r.shift[0].second >= 0.) printf("   Data - own = %+.2e +/- %.1e", r.shift[0].first, r.shift[0].second);
+                        printf("\n");
+                    }
+                    // The full set and its redux twin, from this one call site
+                    for (const bool redux : {false, true}) {
+                        std::vector<std::string> labels;
+                        std::vector<std::vector<ValErr>> gain(1), corr(2), sub(2);
+                        for (size_t c = 0; c < cols.size(); ++c) {
+                            if (redux && !cols[c]->cfg.inRedux) continue;
+                            labels.push_back(cols[c]->cfg.legendLabel);
+                            gain[0].push_back(res[c].gain[0]);
+                            corr[0].push_back(res[c].rho[0]);
+                            corr[1].push_back(res[c].cosZeta[0]);
+                            sub[0].push_back(res[c].paired[0]);
+                            sub[1].push_back(res[c].indep[0]);
+                        }
+                        if (labels.empty()) continue;
+                        const std::string nameTag = "_" + proxy + (redux ? "_Redux" : "");
+                        const std::string titleTag = redux ? " (reduced)" : "";
+                        DrawSeriesByColumn(labels, {kGain}, gain, "Canvas_ErrorGain" + nameTag,
+                                           head + "error kept by the per-V0 pairing" + titleTag, dir, gainTitle);
+                        DrawSeriesByColumn(labels, {kRho, kCosZeta}, corr, "Canvas_Correlation" + nameTag,
+                                           head + "per-V0 correlation of the two rings" + titleTag, dir, rhoTitle);
+                        DrawSeriesByColumn(labels, {kPaired, kQuadrature}, sub, "Canvas_Subtraction" + nameTag,
+                                           head + "paired subtraction, the same value with both errors" + titleTag, dir, subTitle);
+                    }
+                    // Only the FakePairings have a population shift: a handful of columns, so no redux twin
+                    std::vector<std::string> shiftLabels;
+                    std::vector<std::vector<ValErr>> shift(1);
+                    for (size_t c = 0; c < cols.size(); ++c) {
+                        if (res[c].shift[0].second < 0.) continue;
+                        shiftLabels.push_back(cols[c]->cfg.legendLabel);
+                        shift[0].push_back(res[c].shift[0]);
+                    }
+                    if (!shiftLabels.empty())
+                        DrawSeriesByColumn(shiftLabels, {kShift}, shift, "Canvas_PopulationShift_" + proxy,
+                                           head + "Data run against the paired subset (subset error)", dir, shiftTitle);
+                    continue;
+                }
+
+                // Differential: one curve per column, the reduced set only
+                std::vector<ProfileBundle> gainB, corrB, subB, shiftB;
+                std::vector<TH1*> owned;
+                // One curve over x from one series; nullptr (and nothing drawn) when it holds no value
+                auto curve = [&owned](const PerV0Result& r, const std::vector<ValErr>& v) -> TH1D* {
+                    bool any = false;
+                    for (const auto& p : v) any = any || p.second >= 0.;
+                    if (!any) return nullptr;
+                    TH1D* h = MakeVsXHist("hPerV0", r.edges);
+                    owned.push_back(h);
+                    for (size_t i = 0; i < v.size(); ++i) SetVsXPoint(h, static_cast<int>(i) + 1, v[i]);
+                    return h;
+                };
+                for (size_t c = 0; c < cols.size(); ++c) {
+                    const PerV0Result& r = res[c];
+                    const VariationConfig& cfg = cols[c]->cfg;
+                    if (TH1D* h = curve(r, r.gain)) gainB.push_back({h, cfg});
+                    if (TH1D* h = curve(r, r.rho)) corrB.push_back({h, cfg});
+                    if (TH1D* h = curve(r, r.cosZeta)) {
+                        VariationConfig look = cfg; // The column's colour, dashed and open: the prediction beside the measurement
+                        look.legendLabel = "<cos#zeta>, " + cfg.legendLabel;
+                        look.lineStyle = 2;
+                        look.markerStyle = 24;
+                        corrB.push_back({h, look});
+                    }
+                    if (TH1D* h = curve(r, r.paired)) subB.push_back({h, cfg});
+                    if (TH1D* h = curve(r, r.shift)) shiftB.push_back({h, cfg});
+                }
+                const std::string xTitle = res.front().xTitle;
+                const std::string nameTag = "_" + var.folder + "_" + proxy;
+                DrawComparisonCanvas(gainB, "Canvas_ErrorGain" + nameTag, head + "error kept by the per-V0 pairing", dir, pc,
+                                     xTitle, gainTitle, kNoLowerPad, false, false, {kNoGain});
+                DrawComparisonCanvas(corrB, "Canvas_Correlation" + nameTag, head + "per-V0 correlation of the two rings (dashed: <cos#zeta>)",
+                                     dir, pc, xTitle, rhoTitle);
+                DrawComparisonCanvas(subB, "Canvas_Subtraction" + nameTag, head + "paired subtraction, with #sigma_{paired}", dir, pc,
+                                     xTitle, subTitle, kNoLowerPad, false, true);
+                DrawComparisonCanvas(shiftB, "Canvas_PopulationShift" + nameTag, head + "Data run against the paired subset (subset error)",
+                                     dir, pc, xTitle, shiftTitle, kNoLowerPad, false, true);
+                for (TH1* h : owned) delete h;
+            }
+    }
+}
+
+// ===============================
+// CompetingMassQA: the K0S competing-mass rejection, from two configs that differ by that cut alone
+// ===============================
+// The window lives in the consumer (analysisLevelCuts.compMassRejectionK0Short) and is never re-typed here. Every number
+// compares a config without the rejection to its sibling with it, whose candidates are a strict subset of the first's
+// (same events, same proxies, and a V0 either falls in the window or not). Hence, bin by bin:
+//   removed fraction  f = (N_without - N_with)/N_without, with the binomial error sqrt(f (1 - f)/N_without)
+//   removed only      the removed candidates' n, Sum R and Sum R^2 are the differences of the two runs' (ComplementMoments),
+//                     so <R>_removed is the ring of the K0S-like candidates alone, with its own standard error
+//   rejection shift   <R>_without - <R>_with, with the subset error of PocMeanMinusSubsetMean
+// Layout:
+//   CompetingMassQA/<Family>/              V0-level, from CompetingMassQA/h2dMassVsMassK0Short, full-ring families only (a
+//                                          longitudinal sibling holds the same V0s): one curve per source (Data, pp, MC)
+//     Canvas_RemovedFractionVsMass         f vs m_ppi
+//     Canvas_RemovedMassK0Short            the removed candidates' m_pipi: the window, read off the data
+//   CompetingMassQA/<Family>/<Proxy>/      the ring, in every family (longitudinal siblings included)
+//     Integrated/                          <R> without, with and of the removed only, and the shift, one column per source
+//     VsMass/                              the same vs m_ppi (Ring/<Proxy>/MassDependence/pRingObservableMass)
+//     VsPhiAEE/<Region>/                   the same vs phi_AEE, plus f, in each mass region (FiveBinMassPath, whose regions
+//                                          the consumer assigns at fill time, so no bin straddles a window edge here)
+//   CompetingMassQA/CrossFamily/           f vs m_ppi of Lambda, AntiLambda and BothHyperons, per source
+// Closure, before anything is drawn: summed over m_ppi, the removed candidates must fill one contiguous run of m_pipi bins,
+// emptied completely inside its two edge bins (which the window may cut). This is exact, as both runs read the same
+// candidates; a pair that fails differs by more than the K0S window, and is skipped with a warning.
+
+/// @brief The summary mirrors the consumer's folder name, so this spells both.
+const std::string COMPETING_MASS_DIR = "CompetingMassQA/";
+
+/// @brief A config without the K0S rejection and its sibling with it: the suffixes after the family (and ring) tag.
+/// @note When the rejection becomes the consumer default, the pair is {"<the suffix that turns it off>", ""}: only this
+///       table changes. label is appended to the source's name (empty while there is a single pair).
+struct K0sRejectionPair { std::string withoutSuffix, withSuffix, label; };
+const std::vector<K0sRejectionPair> K0S_REJECTION_PAIRS = {{"", "_K0sCompMassRej", ""}};
+
+/// @brief One pair in one source (Data, or a consumer-style reference), for one family: its two files and its look.
+struct K0sSample { VariationConfig cfg; std::string withoutFile, withFile; };
+
+/// @brief The V0-level comparison of one sample, from CompetingMassQA/h2dMassVsMassK0Short of both files.
+struct K0sV0Level {
+    std::vector<double> massEdges, k0sEdges;
+    std::string massTitle, k0sTitle;
+    std::vector<double> nWithout, nWith; // Per m_ppi bin, summed over m_pipi with its flows
+    std::vector<double> nRemoved;        // Per m_pipi bin, summed over m_ppi with its flows
+    double total = 0., removed = 0.;     // The whole map, flows included
+    double windowLo = 0., windowHi = 0.; // Outer edges of the emptied m_pipi run
+};
+
+/**
+ * @brief Loads one sample's V0-level comparison, and checks that its pair differs by one m_pipi window and nothing else.
+ * @param why Set when the closure fails; left empty when an object is merely absent (counted by FetchClone).
+ */
+bool LoadK0sV0Level(FileCache& cache, const K0sSample& s, K0sV0Level& v, std::string& why) {
+    const std::string path = TASK_DIR_IN_FILE + COMPETING_MASS_DIR + "h2dMassVsMassK0Short";
+    // Booked behind the consumer's doCompetingMassQA, hence optional
+    TH2* hWithout = cache.FetchClone<TH2>(s.withoutFile, path, false);
+    TH2* hWith = hWithout ? cache.FetchClone<TH2>(s.withFile, path, false) : nullptr;
+    bool ok = hWithout && hWith;
+    if (ok && (PocEdgesOf(hWithout->GetXaxis()) != PocEdgesOf(hWith->GetXaxis()) ||
+               PocEdgesOf(hWithout->GetYaxis()) != PocEdgesOf(hWith->GetYaxis()))) {
+        why = "the two files bin h2dMassVsMassK0Short differently";
+        ok = false;
+    }
+    if (ok) {
+        const int nx = hWithout->GetNbinsX(), ny = hWithout->GetNbinsY();
+        std::vector<double> wo(ny + 2, 0.), w(ny + 2, 0.); // Per m_pipi bin, flows included
+        v.nWithout.assign(nx, 0.);
+        v.nWith.assign(nx, 0.);
+        for (int ix = 0; ix <= nx + 1; ++ix)
+            for (int iy = 0; iy <= ny + 1; ++iy) {
+                const double a = hWithout->GetBinContent(ix, iy), b = hWith->GetBinContent(ix, iy);
+                wo[iy] += a;
+                w[iy] += b;
+                if (ix >= 1 && ix <= nx) { v.nWithout[ix - 1] += a; v.nWith[ix - 1] += b; }
+            }
+        // Walk the occupied m_pipi bins: once the removed run has started, a kept bin ends it, and a removed bin after
+        // that would open a second one. Bins empty in both runs say nothing either way
+        int first = -1, last = -1;
+        bool ended = false, second = false;
+        for (int iy = 0; iy <= ny + 1 && why.empty(); ++iy) {
+            if (wo[iy] < 0.5) continue;
+            const double removed = wo[iy] - w[iy];
+            if (removed < -0.5) {
+                why = "an m_pipi bin holds more candidates with the rejection than without: not a subset";
+            } else if (removed > 0.5) {
+                second = second || ended;
+                if (first < 0) first = iy;
+                last = iy;
+            } else if (first >= 0) {
+                ended = true;
+            }
+        }
+        bool holed = false; // A candidate kept strictly inside the run, whose bins the window covers whole
+        for (int iy = first + 1; first >= 0 && iy < last; ++iy) holed = holed || w[iy] > 0.5;
+        if (why.empty()) {
+            if (first < 0) why = "both files hold the same candidates: no rejection applied";
+            else if (second || holed) why = "the removed candidates are not one m_pipi window: the pair differs by more than the K0S cut";
+            else if (first == 0 || last == ny + 1) why = "the removed m_pipi run reaches the axis flows: the window is not inside the axis";
+        }
+        ok = why.empty();
+        if (ok) {
+            const TAxis* ax = hWithout->GetXaxis();
+            const TAxis* ay = hWithout->GetYaxis();
+            v.massEdges = PocEdgesOf(ax);
+            v.massTitle = ax->GetTitle();
+            v.k0sEdges = PocEdgesOf(ay);
+            v.k0sTitle = ay->GetTitle();
+            v.nRemoved.assign(ny, 0.);
+            for (int iy = 1; iy <= ny; ++iy) v.nRemoved[iy - 1] = wo[iy] - w[iy];
+            for (int iy = 0; iy <= ny + 1; ++iy) { v.total += wo[iy]; v.removed += wo[iy] - w[iy]; }
+            v.windowLo = ay->GetBinLowEdge(first);
+            v.windowHi = ay->GetBinUpEdge(last);
+        }
+    }
+    delete hWithout;
+    delete hWith;
+    return ok;
+}
+
+/// @brief The moments of the candidates of all that are not in sub, a subset of all: n, Sum y and Sum y^2 all subtract.
+/// @return False when sub cannot be a subset (more candidates than all, or a negative variance left over).
+bool ComplementMoments(const CandidateMoments& all, const CandidateMoments& sub, CandidateMoments& rest) {
+    rest.n = all.n - sub.n;
+    rest.sum = all.sum - sub.sum;
+    rest.sum2 = all.sum2 - sub.sum2;
+    if (rest.n < -0.5) return false;
+    if (rest.n < 0.5) { rest = CandidateMoments{}; return true; } // Nothing removed
+    return rest.Var() > -1e-9 * std::max(all.Var(), 1.);           // Rounding aside, a variance is never negative
+}
+
+/// @brief One bin of a pair: <R> without, with and of the removed only, the rejection shift, and the removed fraction.
+struct K0sPoint {
+    ValErr without = kPocMissing, with = kPocMissing, removed = kPocMissing, shift = kPocMissing, fraction = kPocMissing;
+};
+/// @brief The three rings of a K0sPoint, in the order of their series.
+ValErr K0sPoint::* const K0S_RING_MEMBERS[3] = {&K0sPoint::without, &K0sPoint::with, &K0sPoint::removed};
+
+/// @brief The points of a pair, bin by bin; a bin that breaks the subset is left empty and warned about.
+/// @return True if at least one bin holds a value.
+bool K0sPointsOf(const std::vector<CandidateMoments>& wo, const std::vector<CandidateMoments>& w, const std::string& what,
+                 const std::string& place, std::vector<K0sPoint>& points) {
+    points.assign(wo.size(), K0sPoint{});
+    bool any = false;
+    for (size_t i = 0; i < wo.size(); ++i) {
+        CandidateMoments rem;
+        if (!ComplementMoments(wo[i], w[i], rem)) {
+            WarnSkip(what, "more candidates, or a negative variance, with the rejection than without: not a subset", place);
+            continue;
+        }
+        K0sPoint& p = points[i];
+        p.without = PocMean(wo[i]);
+        p.with = PocMean(w[i]);
+        p.removed = PocMean(rem);
+        p.shift = PocMeanMinusSubsetMean(wo[i], w[i]);
+        if (wo[i].n > 0.) {
+            const double f = rem.n / wo[i].n;
+            p.fraction = {f, std::sqrt(std::max(f * (1. - f), 0.) / wo[i].n)};
+        }
+        any = any || p.without.second >= 0.;
+    }
+    return any;
+}
+
+/// @brief The points of one binned ring object (relative to the task folder) read from both files of a sample.
+bool LoadK0sPoints(FileCache& cache, const K0sSample& s, const std::string& objPath, std::vector<double>& edges,
+                   std::string& xTitle, std::vector<K0sPoint>& points) {
+    std::vector<double> eWith;
+    std::string tWith;
+    std::vector<CandidateMoments> wo, w;
+    if (!LoadBinnedMoments(cache, s.withoutFile, TASK_DIR_IN_FILE + objPath, false, edges, xTitle, wo) ||
+        !LoadBinnedMoments(cache, s.withFile, TASK_DIR_IN_FILE + objPath, false, eWith, tWith, w))
+        return false; // Counted by FetchClone
+    if (eWith != edges) {
+        WarnSkip(objPath, "binned differently with and without the K0S rejection", s.withFile);
+        return false;
+    }
+    return K0sPointsOf(wo, w, objPath, s.withFile, points);
+}
+
+/// @brief Per (mass region, phi_AEE bin) moments of one file's FiveBinMassPath map: [index in kMassRegions][phi bin].
+bool LoadPhiAeeRegions(FileCache& cache, const std::string& file, const std::string& proxy, std::vector<double>& edges,
+                       std::string& xTitle, std::vector<std::vector<CandidateMoments>>& cells) {
+    // Booked behind the consumer's doFakePolDiagnosticsQA, hence optional
+    TProfile2D* p = cache.FetchClone<TProfile2D>(file, FiveBinMassPath(proxy), false);
+    if (!p) return false;
+    const bool ok = HasMassRegionAxis(p, proxy + " mass regions");
+    if (ok) {
+        edges = PocEdgesOf(p->GetXaxis());
+        xTitle = p->GetXaxis()->GetTitle();
+        cells.assign(3, std::vector<CandidateMoments>(p->GetNbinsX()));
+        for (int k = 0; k < 3; ++k)
+            for (int ix = 1; ix <= p->GetNbinsX(); ++ix) cells[k][ix - 1] = CellMoments(p, p->GetBin(ix, kMassRegions[k].bin));
+    }
+    delete p;
+    return ok;
+}
+
+/// @brief One curve over x from one member of a pair's points; nullptr (and nothing drawn) when it holds no value.
+TH1D* K0sCurve(const std::vector<double>& edges, const std::vector<K0sPoint>& points, ValErr K0sPoint::* member,
+               std::vector<TH1*>& owned) {
+    bool any = false;
+    for (const auto& p : points) any = any || (p.*member).second >= 0.;
+    if (!any) return nullptr;
+    TH1D* h = MakeVsXHist("hK0s", edges);
+    owned.push_back(h);
+    for (size_t i = 0; i < points.size(); ++i) SetVsXPoint(h, static_cast<int>(i) + 1, points[i].*member);
+    return h;
+}
+
+/// @brief The ring canvases of one family and proxy: CompetingMassQA/<Family>/<Proxy>/{Integrated, VsMass, VsPhiAEE/<Region>}.
+/// @param ringStyles The series without, with and of the removed only (K0S_RING_MEMBERS order).
+void DrawK0sProxy(FileCache& cache, TDirectory* fileRoot, const FamilyConfig& fam, const std::string& proxy,
+                  const std::vector<K0sSample>& samples, const std::vector<VariationConfig>& ringStyles) {
+    const ProfileConfig pc{}; // Every title is passed explicitly
+    const std::string sym = "<#it{R}" + (fam.ring ? fam.ring->symbolSuffix : std::string()) + ">";
+    const std::string shiftTitle = sym + "_{without} - " + sym + "_{with}";
+    const std::string ring = RING_DIR_IN_FILE + proxy + "/";
+    const std::string pxPath = COMPETING_MASS_DIR + fam.familyName + "/" + proxy;
+    const std::string head = fam.familyName + ", " + proxy + ": ";
+    const VariationConfig kShift = {"", "<R>_{without} - <R>_{with}", kBlack, 1, 20, true};
+    // On a difference canvas a sample must never be the (dropped) reference
+    auto asCurve = [](VariationConfig cfg) { cfg.isData = false; return cfg; };
+
+    // ---- Integrated: one column per sample ----
+    {
+        std::vector<std::string> labels;
+        std::vector<std::vector<ValErr>> rings(3), shift(1);
+        for (const auto& s : samples) {
+            std::vector<double> edges;
+            std::string xTitle;
+            std::vector<K0sPoint> pts;
+            if (!LoadK0sPoints(cache, s, ring + "pRingObservableIntegrated", edges, xTitle, pts)) continue;
+            const K0sPoint& p = pts.front();
+            labels.push_back(s.cfg.legendLabel);
+            for (int k = 0; k < 3; ++k) rings[k].push_back(p.*K0S_RING_MEMBERS[k]);
+            shift[0].push_back(p.shift);
+            printf("    [CompetingMassQA %s, %s, %s] removed %.3f%%   <R>: without %+.3e, with %+.3e, removed only %+.3e +/- %.1e"
+                   "   shift %+.2e +/- %.1e\n",
+                   fam.familyName.c_str(), proxy.c_str(), s.cfg.legendLabel.c_str(), 100. * p.fraction.first, p.without.first,
+                   p.with.first, p.removed.first, p.removed.second, p.shift.first, p.shift.second);
+        }
+        if (!labels.empty()) {
+            TDirectory* dir = EnsureDir(fileRoot, pxPath + "/Integrated");
+            DrawSeriesByColumn(labels, ringStyles, rings, "Canvas_Ring_" + proxy,
+                               head + sym + " with and without the K^{0}_{S} rejection", dir, sym);
+            DrawSeriesByColumn(labels, {kShift}, shift, "Canvas_RejectionShift_" + proxy,
+                               head + "what the K^{0}_{S} rejection moves (subset error)", dir, shiftTitle);
+        } else {
+            CountSkip("CompetingMassQA, integrated ring", "no sample with the ring in both files", fam.familyName + "/" + proxy);
+        }
+    }
+
+    // ---- VsMass: the three rings per sample, and the shift of every sample together ----
+    {
+        TDirectory* dir = nullptr;
+        std::vector<ShadedBand> bands;
+        std::vector<ProfileBundle> shiftB;
+        std::vector<TH1*> owned;
+        std::string xTitle;
+        for (const auto& s : samples) {
+            std::vector<double> edges;
+            std::vector<K0sPoint> pts;
+            if (!LoadK0sPoints(cache, s, ring + "MassDependence/pRingObservableMass", edges, xTitle, pts)) continue;
+            if (!dir) {
+                dir = EnsureDir(fileRoot, pxPath + "/VsMass");
+                bands = MassRegionBands(cache, s.withoutFile, proxy);
+            }
+            std::vector<ProfileBundle> rb;
+            for (int k = 0; k < 3; ++k)
+                if (TH1D* h = K0sCurve(edges, pts, K0S_RING_MEMBERS[k], owned)) rb.push_back({h, ringStyles[k]});
+            DrawComparisonCanvas(rb, "Canvas_Ring_" + CanvasSafe(s.cfg.legendLabel) + "_" + proxy,
+                                 head + s.cfg.legendLabel + ", " + sym + " vs mass with and without the K^{0}_{S} rejection", dir, pc,
+                                 xTitle, sym, kNoLowerPad, false, false, {}, {}, bands);
+            if (TH1D* h = K0sCurve(edges, pts, &K0sPoint::shift, owned)) shiftB.push_back({h, asCurve(s.cfg)});
+        }
+        if (dir)
+            DrawComparisonCanvas(shiftB, "Canvas_RejectionShift_" + proxy, head + "what the K^{0}_{S} rejection moves, vs mass",
+                                 dir, pc, xTitle, shiftTitle, kNoLowerPad, false, true, {}, {}, bands);
+        for (TH1* h : owned) delete h;
+    }
+
+    // ---- VsPhiAEE/<Region>: the same, plus the removed fraction, in each mass region ----
+    struct Loaded { const K0sSample* s; std::vector<double> edges; std::vector<std::vector<K0sPoint>> points; }; // [region][phi bin]
+    std::vector<Loaded> loaded;
+    std::string xTitle;
+    for (const auto& s : samples) {
+        std::vector<double> eWithout, eWith;
+        std::string tWith;
+        std::vector<std::vector<CandidateMoments>> wo, w;
+        if (!LoadPhiAeeRegions(cache, s.withoutFile, proxy, eWithout, xTitle, wo) ||
+            !LoadPhiAeeRegions(cache, s.withFile, proxy, eWith, tWith, w))
+            continue; // Counted or warned by the loader
+        if (eWith != eWithout) {
+            WarnSkip(proxy + " phi_AEE mass regions", "binned differently with and without the K0S rejection", s.withFile);
+            continue;
+        }
+        Loaded l{&s, eWithout, std::vector<std::vector<K0sPoint>>(3)};
+        bool any = false;
+        for (int k = 0; k < 3; ++k) any = K0sPointsOf(wo[k], w[k], proxy + " phi_AEE " + kMassRegions[k].label, s.withFile, l.points[k]) || any;
+        if (any) loaded.push_back(l);
+    }
+    if (loaded.empty()) {
+        CountSkip("CompetingMassQA, vs phi_AEE", "no sample with the five-bin mass map in both files", fam.familyName + "/" + proxy);
+        return;
+    }
+    static const char* kRegionFolder[3] = {"LeftSideband", "Peak", "RightSideband"}; // kMassRegions order
+    for (int k = 0; k < 3; ++k) {
+        TDirectory* dir = EnsureDir(fileRoot, pxPath + "/VsPhiAEE/" + kRegionFolder[k]);
+        const std::string where = head + kMassRegions[k].label + ", ";
+        std::vector<ProfileBundle> fractionB, shiftB;
+        std::vector<TH1*> owned;
+        for (const auto& l : loaded) {
+            std::vector<ProfileBundle> rb;
+            for (int m = 0; m < 3; ++m)
+                if (TH1D* h = K0sCurve(l.edges, l.points[k], K0S_RING_MEMBERS[m], owned)) rb.push_back({h, ringStyles[m]});
+            DrawComparisonCanvas(rb, "Canvas_Ring_" + CanvasSafe(l.s->cfg.legendLabel) + "_" + proxy,
+                                 where + l.s->cfg.legendLabel + ": " + sym + " with and without the K^{0}_{S} rejection", dir, pc,
+                                 xTitle, sym);
+            if (TH1D* h = K0sCurve(l.edges, l.points[k], &K0sPoint::fraction, owned)) fractionB.push_back({h, l.s->cfg});
+            if (TH1D* h = K0sCurve(l.edges, l.points[k], &K0sPoint::shift, owned)) shiftB.push_back({h, asCurve(l.s->cfg)});
+        }
+        DrawComparisonCanvas(fractionB, "Canvas_RemovedFraction_" + proxy, where + "fraction removed by the K^{0}_{S} rejection",
+                             dir, pc, xTitle, "removed fraction");
+        DrawComparisonCanvas(shiftB, "Canvas_RejectionShift_" + proxy, where + "what the K^{0}_{S} rejection moves",
+                             dir, pc, xTitle, shiftTitle, kNoLowerPad, false, true);
+        for (TH1* h : owned) delete h;
+    }
+}
+
+/**
+ * @brief Writes CompetingMassQA/ (see the block comment above) for every pair of K0S_REJECTION_PAIRS, in Data and in every
+ *        consumer-style reference where both files exist.
+ * @param familyStyles The cross-family looks, indexed like the full-ring families (which lead the families list).
+ */
+void DrawK0sRejection(FileCache& cache, TDirectory* fileRoot, const std::string& consumerDir,
+                      const std::vector<FamilyConfig>& families, const VariationConfig& dataConfig,
+                      const std::vector<ExternalRef>& externals, const std::vector<VariationConfig>& familyStyles) {
+    const ProfileConfig pc{}; // Every title is passed explicitly
+    const std::vector<VariationConfig> ringStyles = {{"", "without K^{0}_{S} rejection", kBlack, 1, 20, true},
+                                                     {"", "with K^{0}_{S} rejection", kBlue + 1, 1, 24, false},
+                                                     {"", "removed (K^{0}_{S}-like) only", kOrange + 7, 1, 33, false}};
+    // The sources of every pair: Data, then the consumer-style references
+    std::vector<std::pair<VariationConfig, std::string>> sources = {{dataConfig, consumerDir}};
+    for (const auto& ext : externals)
+        if (!ext.basePath.empty() && ext.kind == ExternalRef::kConsumerDir) sources.push_back({ext.config, ext.basePath});
+    // f vs m_ppi of the full-ring families, kept for CrossFamily/: [sample label] --> (family index, curve)
+    std::map<std::string, std::vector<std::pair<size_t, TH1D*>>> crossFamily;
+    std::string massTitle;
+
+    for (size_t iFam = 0; iFam < families.size(); ++iFam) {
+        const FamilyConfig& fam = families[iFam];
+        // The samples of this family whose pair passes the closure
+        std::vector<K0sSample> samples;
+        std::vector<K0sV0Level> v0Levels;
+        for (const auto& pair : K0S_REJECTION_PAIRS)
+            for (const auto& src : sources) {
+                K0sSample s;
+                s.cfg = src.first;
+                if (!pair.label.empty()) s.cfg.legendLabel += ", " + pair.label;
+                const std::string stem = src.second + "/ConsumerResults_" + fam.dataSuffix;
+                s.withoutFile = stem + pair.withoutSuffix + ".root";
+                s.withFile = stem + pair.withSuffix + ".root";
+                if (!cache.Open(s.withoutFile, false) || !cache.Open(s.withFile, false)) continue; // Not run: only counted
+                K0sV0Level v;
+                std::string why;
+                if (!LoadK0sV0Level(cache, s, v, why)) {
+                    if (!why.empty()) WarnSkip("K0S rejection pair, " + fam.familyName + ", " + s.cfg.legendLabel, why, s.withFile);
+                    continue;
+                }
+                printf("    [CompetingMassQA %s, %s] the rejection removes %.0f of %.0f candidates (%.2f%%), all within the m_pipi"
+                       " bins [%.4f, %.4f] GeV/c^2\n",
+                       fam.familyName.c_str(), s.cfg.legendLabel.c_str(), v.removed, v.total,
+                       v.total > 0. ? 100. * v.removed / v.total : 0., v.windowLo, v.windowHi);
+                samples.push_back(s);
+                v0Levels.push_back(v);
+            }
+        if (samples.empty()) {
+            CountSkip("CompetingMassQA", "no checked config pair with and without the K0S rejection", fam.familyName);
+            continue;
+        }
+
+        // ---- V0-level, full-ring families only ----
+        if (!fam.ring) {
+            TDirectory* famDir = EnsureDir(fileRoot, COMPETING_MASS_DIR + fam.familyName);
+            // The consumer's windows are the same for every proxy, so any proxy's map shades them
+            const std::vector<ShadedBand> bands = MassRegionBands(cache, samples.front().withoutFile, PROXIES.front());
+            std::vector<ProfileBundle> fractionB, removedB;
+            std::vector<TH1*> owned; // The fraction curves stay alive for CrossFamily/
+            for (size_t i = 0; i < samples.size(); ++i) {
+                const K0sV0Level& v = v0Levels[i];
+                TH1D* hf = MakeVsXHist("hK0sFraction", v.massEdges);
+                for (size_t b = 0; b < v.nWithout.size(); ++b) {
+                    const double n = v.nWithout[b];
+                    if (n < 0.5) continue;
+                    const double f = (n - v.nWith[b]) / n;
+                    SetVsXPoint(hf, static_cast<int>(b) + 1, {f, std::sqrt(std::max(f * (1. - f), 0.) / n)});
+                }
+                TH1D* hr = MakeVsXHist("hK0sRemovedMass", v.k0sEdges);
+                owned.push_back(hr);
+                for (size_t b = 0; b < v.nRemoved.size(); ++b)
+                    if (v.nRemoved[b] > 0.5) SetVsXPoint(hr, static_cast<int>(b) + 1, {v.nRemoved[b], std::sqrt(v.nRemoved[b])});
+                fractionB.push_back({hf, samples[i].cfg});
+                removedB.push_back({hr, samples[i].cfg});
+                crossFamily[samples[i].cfg.legendLabel].push_back({iFam, hf});
+                massTitle = v.massTitle;
+            }
+            DrawComparisonCanvas(fractionB, "Canvas_RemovedFractionVsMass",
+                                 fam.familyName + ": fraction of the candidates removed by the K^{0}_{S} rejection", famDir, pc,
+                                 v0Levels.front().massTitle, "removed fraction", kNoLowerPad, false, false, {}, {}, bands,
+                                 "no point: nothing removed there");
+            DrawComparisonCanvas(removedB, "Canvas_RemovedMassK0Short",
+                                 fam.familyName + ": K^{0}_{S}-hypothesis mass of the removed candidates", famDir, pc,
+                                 v0Levels.front().k0sTitle, "removed candidates");
+            for (TH1* h : owned) delete h;
+        }
+
+        for (const auto& proxy : PROXIES) DrawK0sProxy(cache, fileRoot, fam, proxy, samples, ringStyles);
+    }
+
+    // ---- CrossFamily: the removed fraction of every hyperon selection, per sample ----
+    for (auto& kv : crossFamily) {
+        if (kv.second.size() >= 2) {
+            std::vector<ProfileBundle> bundles;
+            for (const auto& e : kv.second) bundles.push_back({e.second, familyStyles[std::min(e.first, familyStyles.size() - 1)]});
+            DrawComparisonCanvas(bundles, "Canvas_RemovedFractionVsMass_" + CanvasSafe(kv.first),
+                                 kv.first + ": fraction removed by the K^{0}_{S} rejection, by hyperon selection",
+                                 EnsureDir(fileRoot, COMPETING_MASS_DIR + "CrossFamily"), pc, massTitle, "removed fraction");
+        } else {
+            CountSkip("CompetingMassQA/CrossFamily", "fewer than two hyperon selections with a checked pair", kv.first);
+        }
+        for (auto& e : kv.second) delete e.second;
+    }
+}
+
 // ---------------------------------------------------------
 // Main Macro
 // ---------------------------------------------------------
@@ -8795,8 +9616,7 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
                     if (g.groupName != "AEE") continue;
                     for (const auto& aee : g.profiles) {
                         const std::string proxy = ProxyOfPath(aee.path);
-                        TProfile2D* p2d = cache.FetchClone<TProfile2D>(famFile,
-                            TASK_DIR_IN_FILE + "FakePolDrivers/PhiAEE/FiveBinMass/" + proxy + "/p2dRingObservableVsPhiAEEVs5BinMass");
+                        TProfile2D* p2d = cache.FetchClone<TProfile2D>(famFile, FiveBinMassPath(proxy));
                         if (!p2d) continue; // Booked only with doFakePolDiagnosticsQA. FetchClone has already warned
                         const std::string xTitle = p2d->GetXaxis()->GetTitle();
                         const std::string yTitle = WithProxySubscript(p2d->GetZaxis()->GetTitle(), proxy);
@@ -11523,6 +12343,15 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
     DrawDifferentialCorrections(cache, fOut, fullFamilies, pairings, "CheapSigExtract/SidebandSubtracted", "sideband-subtracted",
                                 [](const DifferentialSample& d, size_t i, CorrectionInputs& in) { return InputsOfSidebandSubtracted(d.region[i], in); });
     DrawKappaByRegion(cache, fOut, fullFamilies, pairings);
+
+    // PerV0Subtraction: the error the per-V0 pairing keeps, read off each distortion file alone (every family, the longitudinal
+    // siblings included, as the consumer fills the folder in every ring definition)
+    std::cout << " -> PerV0Subtraction (paired subtraction and its error gain)...\n";
+    DrawPerV0Subtraction(cache, fOut, consumerDir, families, sysVariations, pairings);
+
+    // CompetingMassQA: the K0S rejection, from each config pair that differs by that cut alone
+    std::cout << " -> CompetingMassQA (K0S competing-mass rejection)...\n";
+    DrawK0sRejection(cache, fOut, consumerDir, families, dataConfig, externalsAll, familyStyles);
 
     // ProofOfConcept: the centrality-selected data against its three controls (sideband, mixed events, pp minimum bias).
     // Every look comes from the configs above, so a sample reads the same here as everywhere else. The mass regions take
