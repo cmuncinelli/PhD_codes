@@ -7454,10 +7454,14 @@ std::string StorySystemText(int system) {
     return STORY_SYSTEM[system] + (system == 0 ? " " + PocCentralityLabel() : std::string(" MB"));
 }
 
-/// @brief What EQD/ takes from plot 1 of the story (single borrow): the four columns' means and the data's peak purities.
+/// @brief What EQD/ takes from plot 1 or 2 of the story (single borrow): the four columns' means, the data's peak purities
+///        and the two integrated estimates in P_R units.
 struct StoryIntegratedResult {
     StoryColumns means;
     ValErr purity[2] = {kPocMissing, kPocMissing}; // [system]: the data's bin-counting purity of the peak (PocPurityPeak)
+    // [system][estimate]: InPeak - OutOfPeak and in-peak Data - Mix. Jet, each over the data's in-peak response
+    // (PocCorrected, as the ProofOfConcept summaries), so still diluted by f_S
+    ValErr corrected[2][2] = {{kPocMissing, kPocMissing}, {kPocMissing, kPocMissing}};
 };
 
 /**
@@ -7466,7 +7470,7 @@ struct StoryIntegratedResult {
  *
  * Every value is the mean of one mass region of one file, from the consumer's ...VsMassRegion moments in KappaEff/
  * (LoadRegionSample), so the columns hold the same candidates as Corrections/ and the summaries.
- * @return The single-borrow columns and the data's peak purities, for EQD/.
+ * @return The single-borrow columns, the data's peak purities and the two integrated estimates in P_R units, for EQD/.
  */
 StoryIntegratedResult DrawStoryIntegrated(FileCache& cache, TDirectory* fileRoot, const PocCell (&cells)[2], const std::string& stem,
                                           const StoryStyles& ss, const StoryMassKey& key) {
@@ -7477,14 +7481,27 @@ StoryIntegratedResult DrawStoryIntegrated(FileCache& cache, TDirectory* fileRoot
         const bool resampled = (twin == 1);
         const std::string files[4] = {cell.dataFile, cell.mixedFile, cell.ppFile, cell.ppMixedFile};
         StoryColumns v;
+        RegionSample regs[4]; // Kept past the loop: the converted estimates pair each data column with its baselines
+        bool loaded[4] = {false, false, false, false};
         for (int col = 0; col < 4; ++col) {
-            RegionSample reg;
-            if (files[col].empty() || !LoadRegionSample(cache, files[col], cell.proxy, reg)) continue; // Counted or warned by the loader
-            v.in[col]  = PocMean(reg.ring[1]); // Region index 1 is the peak, 0 the sideband
-            v.out[col] = PocMean(reg.ring[0]);
-            if (!resampled && col % 2 == 0) result.purity[col / 2] = PocPurityPeak(reg); // The data columns
+            loaded[col] = !files[col].empty() && LoadRegionSample(cache, files[col], cell.proxy, regs[col]);
+            if (!loaded[col]) continue; // Counted or warned by the loader
+            v.in[col]  = PocMean(regs[col].ring[1]); // Region index 1 is the peak, 0 the sideband
+            v.out[col] = PocMean(regs[col].ring[0]);
         }
-        if (!resampled) result.means = v;
+        if (!resampled) {
+            result.means = v;
+            // Per system, the data's peak purity and the two integrated estimates over the data's in-peak response: the
+            // Corrections/ inversion, exact for the full ring (k = alpha^2/3) and linear for a longitudinal ring (k = 0)
+            for (int g = 0; g < 2; ++g) {
+                const int dataCol = 2 * g, mixCol = 2 * g + 1;
+                if (!loaded[dataCol]) continue;
+                const RingSample dataIn = RegionAsSample(regs[dataCol], 1);
+                result.purity[g] = PocPurityPeak(regs[dataCol]);
+                result.corrected[g][0] = PocCorrected(dataIn, RegionAsSample(regs[dataCol], 0), cell.k); // Disjoint regions
+                if (loaded[mixCol]) result.corrected[g][1] = PocCorrected(dataIn, RegionAsSample(regs[mixCol], 1), cell.k);
+            }
+        }
         const std::string suffix = resampled ? StoryTwinSuffix() : "";
         if (resampled && !v.AnyMixed()) {
             CountSkip("StreamlinedStory, Canvas_" + stem + suffix, "no resampled mixed events", cell.dirPath);
@@ -8177,10 +8194,10 @@ StorySineResult DrawStorySineP0(FileCache& cache, TDirectory* fileRoot, const Po
 }
 
 // ===============================
-// EQD: the qualifying-exam set (Exame de Qualificacao de Doutorado), the Default selection's full ring
+// EQD: the qualifying-exam set (Exame de Qualificacao de Doutorado), the Default selection's full ring and R_z
 // ===============================
-// Layout: ProofOfConcept/EQD/<Species>/<Proxy>/. No number is new: every value is the story's own (DrawStoryIntegrated,
-// DrawStorySineP0, single-borrow mixing), reduced to what the exam shows:
+// Layout: ProofOfConcept/EQD/<Species>/<Proxy>/, with R_z in its Rz/ subfolder. No number is new: every value is the
+// story's own (DrawStoryIntegrated, DrawStorySineP0, single-borrow mixing), reduced to what the exam shows:
 //   Canvas_1_IntegratedR_OO             <R> of OO Data and Mix. Jet OO, InPeak and OutOfPeak, zoomed onto them
 //   Canvas_2_IntegratedR_pp             the same for pp, its windows named after its own
 //   Canvas_3_SummaryRCorrected_OO       OO's three estimates: Data InPeak - OutOfPeak and in-peak Data - Mix. Jet
@@ -8188,39 +8205,54 @@ StorySineResult DrawStorySineP0(FileCache& cache, TDirectory* fileRoot, const Po
 //                                       PDG-scaled), over the value/sigma strip
 //   Canvas_4_SummaryRCorrected_OOAndPp  the same frame, pp's three beside OO's, each against pp's own baselines
 //   PurityCorrectedQA/                  plot 4 with each system's estimates over its data's peak purity f_S (QA only)
-// Plots 3 and 4 are a build-up for the slides: plot 3 keeps pp's slots empty and takes pp's values as frameVals, so OO's
-// points sit at the same place in both. A key at the top left tells OO (filled) from pp (open); plot 3 lists OO alone
-// but keeps the room of both rows, so the key does not move the frame either. The four main canvases are restyled for
-// slides (PocPanelLook): half the default left margin and, on plots 3 and 4, larger column labels, y title and pad title,
-// with the note at the bottom right. Nothing is ever subtracted across systems, and nothing is corrected for purity or
-// response outside the QA folder (see the README, "EQD/").
+//   Rz/                                 plots 5 to 8, the same set for R_z, numbered on so no two canvases share a name:
+//                                       the two integrated estimates only (R_z has no sine fit), and zero kept in frame on
+//                                       plots 5 and 6 (R_z's fake is nearly zero, so zero is where Mix. Jet should sit)
+//   Rz/Canvas_9_SummaryRVsRz_OOAndPp    the integrated estimates of both rings, each over its own data's in-peak response
+// Plots 3 and 4 (7 and 8) are a build-up for the slides: plot 3 keeps pp's slots empty and takes pp's values as
+// frameVals, so OO's points sit at the same place in both. A key at the top left tells OO (filled) from pp (open); plot
+// 3 lists OO alone but keeps the room of both rows, so the key does not move the frame either. The main canvases are
+// restyled for slides (PocPanelLook): half the default left margin and, on the summaries, larger column labels, y title
+// and pad title, with the note at the bottom right. Nothing is ever subtracted across systems, nothing is corrected for
+// purity outside the QA folders, and only plot 9 is corrected for the response (see the README, "EQD/").
 
 /// @brief Where the qualifying-exam set goes.
 const std::string EQD_DIR = "ProofOfConcept/EQD";
 
 /**
- * @brief Writes one EQD/<Species>/<Proxy>/ folder (see the block comment above) from the story's numbers.
+ * @brief Writes one EQD/<Species>/<Proxy>/ folder, or its longitudinal subfolder (see the block comment above), from the
+ *        story's numbers.
  * @param keys       The mass windows' names, [system].
- * @param integrated Plot 1 of the story, single borrow: the four columns' means and the data's peak purities.
- * @param sine       Plots 4 and 4_1 of the story, single borrow.
+ * @param integrated Plot 1 (or 2) of the story, single borrow: the four columns' means, the data's peak purities and the
+ *                   two integrated estimates in P_R units.
+ * @param sine       Plots 4 and 4_1 of the story, single borrow; nullptr for a longitudinal ring, which has no sine fit.
+ * @param ring       nullptr for the full ring; otherwise the longitudinal ring, whose canvases continue the numbering.
+ * @param fullRing   The full ring's plot 1, for plot 9 (longitudinal ring only; nullptr: no plot 9).
  */
 void DrawEqd(TDirectory* fileRoot, const std::string& dirPath, const PocCell& cell, const StoryStyles& ss,
-             const StoryMassKey (&keys)[2], const StoryIntegratedResult& integrated, const StorySineResult& sine) {
+             const StoryMassKey (&keys)[2], const StoryIntegratedResult& integrated, const StorySineResult* sine,
+             const LongitudinalRing* ring = nullptr, const StoryIntegratedResult* fullRing = nullptr) {
     const std::string sym = "<" + cell.ringSym + ">";
-    const double kLeftMargin = 0.07; // The four main canvases': half the default, for slides
+    const std::string token = ring ? ring->shortName : "R"; // The ring in the canvas names
+    const int first = ring ? 5 : 1; // A longitudinal set continues the full ring's numbering (1 to 4)
+    const double kLeftMargin = 0.07; // The main canvases': half the default, for slides
 
-    // Plots 1 and 2: each system's data and mixed events in both regions. Zero is not forced into the frame, which zooms
-    // onto the points: for the full ring it is no reference anyway, since every level carries the acceptance fake
+    // Plots 1 and 2 (5 and 6): each system's data and mixed events in both regions. For the full ring zero is not forced
+    // into the frame, which zooms onto the points: it is no reference there, since every level carries the acceptance
+    // fake. A longitudinal ring keeps it: its fake is nearly zero by construction, so zero is where Mix. Jet should sit
     for (int g = 0; g < 2; ++g) {
         PocPanel pn = StoryRegionsPanel(ss, keys[g], integrated.means, false,
                                         cell.proxy + ", " + StorySystemText(g) + ": integrated " + sym, sym, {2 * g, 2 * g + 1});
-        pn.zeroLine = false;
+        pn.zeroLine = (ring != nullptr);
         pn.look.leftMargin = kLeftMargin;
-        DrawPocPanels({pn}, "Canvas_" + std::to_string(g + 1) + "_IntegratedR_" + STORY_SYSTEM[g],
+        DrawPocPanels({pn}, "Canvas_" + std::to_string(first + g) + "_Integrated" + token + "_" + STORY_SYSTEM[g],
                       cell.head + ", " + STORY_SYSTEM[g] + ": integrated " + sym, fileRoot, dirPath, false, false);
     }
 
-    // The three estimates of each system against its own baselines, [system][estimate]
+    // The estimates of each system against its own baselines, [system][estimate]: three for the full ring, the two
+    // integrated ones for a longitudinal ring (no sine fit, so its slots stay missing and its column is never drawn)
+    const int nEstimates = sine ? 3 : 2;
+    const std::string estimatesText = sine ? "the three estimates" : "the two integrated estimates";
     const std::string estimateLabel[3] = {"Data: InPeak - OutOfPeak", "InPeak: Data - " + STORY_MIXED_LABEL,
                                           "Sine fits, InPeak: Data - " + STORY_MIXED_LABEL};
     ValErr estimate[2][3];
@@ -8228,9 +8260,20 @@ void DrawEqd(TDirectory* fileRoot, const std::string& dirPath, const PocCell& ce
         const ValErr& dataIn = integrated.means.in[2 * g];
         estimate[g][0] = PocDiff(dataIn, integrated.means.out[2 * g]);    // Disjoint regions: quadrature is exact
         estimate[g][1] = PocDiff(dataIn, integrated.means.in[2 * g + 1]); // Same Lambdas: quadrature over-covers (accepted)
-        const PocConstantFit& f = sine.deltaMixed[g];
-        estimate[g][2] = f.valid ? ValErr{f.value, f.ScaledError()} : kPocMissing; // As on plot 4's _PDG canvas
+        estimate[g][2] = kPocMissing;
+        if (sine && sine->deltaMixed[g].valid) // As on plot 4's _PDG canvas
+            estimate[g][2] = {sine->deltaMixed[g].value, sine->deltaMixed[g].ScaledError()};
     }
+    // The summaries' look, sized for slides; plot 9 takes it too
+    PocPanelLook slideLook;
+    slideLook.labelSize = 0.11;
+    slideLook.yTitleSize = 0.08;
+    slideLook.titleSize = 0.07;
+    slideLook.leftMargin = kLeftMargin;
+    slideLook.keyTopLeft = true;
+    slideLook.noteBottomRight = true;
+    slideLook.keyRows = 2;
+    const std::string sineNote = sine ? "Sine fits: PDG-scaled error (#times #sqrt{#chi^{2}/ndf}, if #chi^{2}/ndf > 1)" : "";
     // One summary panel: a column per estimate, OO on the left of each and pp on the right. Without pp, its slots stay
     // empty (DrawPocPanels keeps their place) and its values only shape the frame. The key tells the systems apart by a
     // plain circle, filled for OO and open for pp, whatever each estimate's own shape; without pp it lists OO alone, but
@@ -8241,7 +8284,7 @@ void DrawEqd(TDirectory* fileRoot, const std::string& dirPath, const PocCell& ce
         pn.yTitle = yTitle;
         pn.zeroLine = true;
         pn.columnSeparators = true;
-        for (int e = 0; e < 3; ++e) {
+        for (int e = 0; e < nEstimates; ++e) {
             pn.labels.push_back(estimateLabel[e]);
             for (int g = 0; g < 2; ++g) {
                 pn.columnOf.push_back(e);
@@ -8250,30 +8293,26 @@ void DrawEqd(TDirectory* fileRoot, const std::string& dirPath, const PocCell& ce
             }
             if (!withPp) pn.frameVals.push_back(values[1][e]);
         }
-        pn.note = "Sine fits: PDG-scaled error (#times #sqrt{#chi^{2}/ndf}, if #chi^{2}/ndf > 1)";
+        pn.note = sineNote;
         pn.markerLegend = {{StorySystemText(0), 20}};
         if (withPp) pn.markerLegend.push_back({StorySystemText(1), 24});
         pn.fitKeyToText = true;
-        // Sized for slides
-        pn.look.labelSize = 0.11;
-        pn.look.yTitleSize = 0.08;
-        pn.look.titleSize = 0.07;
-        pn.look.leftMargin = kLeftMargin;
-        pn.look.keyTopLeft = true;
-        pn.look.noteBottomRight = true;
-        pn.look.keyRows = 2;
+        pn.look = slideLook;
         return pn;
     };
     const std::string yTitle = sym + "_{Corrected}";
     const std::string bothSystems = StorySystemText(0) + " and " + StorySystemText(1);
-    DrawPocPanels({summaryPanel(estimate, false, cell.proxy + ", " + StorySystemText(0), yTitle)}, "Canvas_3_SummaryRCorrected_OO",
-                  cell.head + ": the three estimates, " + STORY_SYSTEM[0], fileRoot, dirPath, false, true);
-    DrawPocPanels({summaryPanel(estimate, true, cell.proxy + ", " + bothSystems, yTitle)}, "Canvas_4_SummaryRCorrected_OOAndPp",
-                  cell.head + ": the three estimates, " + STORY_SYSTEM[0] + " and " + STORY_SYSTEM[1], fileRoot, dirPath, false, true);
+    const std::string summaryName = "_Summary" + token + "Corrected_";
+    DrawPocPanels({summaryPanel(estimate, false, cell.proxy + ", " + StorySystemText(0), yTitle)},
+                  "Canvas_" + std::to_string(first + 2) + summaryName + "OO", cell.head + ": " + estimatesText + ", " + STORY_SYSTEM[0],
+                  fileRoot, dirPath, false, true);
+    DrawPocPanels({summaryPanel(estimate, true, cell.proxy + ", " + bothSystems, yTitle)},
+                  "Canvas_" + std::to_string(first + 3) + summaryName + "OOAndPp",
+                  cell.head + ": " + estimatesText + ", " + STORY_SYSTEM[0] + " and " + STORY_SYSTEM[1], fileRoot, dirPath, false, true);
 
-    // PurityCorrectedQA/: plot 4 over each system's peak purity (bin counting, PocPurityPeak). Every estimate is formed on
-    // the peak's candidates, so one f_S per system dilutes all three alike; for InPeak - OutOfPeak the division is exactly
-    // the sideband subtraction in R units (see the README)
+    // PurityCorrectedQA/: plot 4 (8) over each system's peak purity (bin counting, PocPurityPeak). Every estimate is formed
+    // on the peak's candidates, so one f_S per system dilutes them all alike; for InPeak - OutOfPeak the division is
+    // exactly the sideband subtraction in R units (see the README)
     ValErr pure[2][3];
     for (int g = 0; g < 2; ++g)
         for (int e = 0; e < 3; ++e) pure[g][e] = PocDivide(estimate[g][e], integrated.purity[g]);
@@ -8282,17 +8321,56 @@ void DrawEqd(TDirectory* fileRoot, const std::string& dirPath, const PocCell& ce
     };
     PocPanel qa = summaryPanel(pure, true, cell.proxy + ", " + bothSystems + ": QA, over f_{S}", yTitle + " / f_{S}");
     qa.note = "QA: each system over its data's peak purity (bin counting)\nf_{S}(" + STORY_SYSTEM[0] + ") = " +
-              purityText(integrated.purity[0]) + ", f_{S}(" + STORY_SYSTEM[1] + ") = " + purityText(integrated.purity[1]) + "\n" +
-              qa.note;
-    DrawPocPanels({qa}, "Canvas_4_SummaryRCorrected_OOAndPp", cell.head + ": QA, the three estimates over the peak purity",
-                  fileRoot, dirPath + "/PurityCorrectedQA", false, true);
+              purityText(integrated.purity[0]) + ", f_{S}(" + STORY_SYSTEM[1] + ") = " + purityText(integrated.purity[1]) +
+              (sineNote.empty() ? "" : "\n" + sineNote);
+    DrawPocPanels({qa}, "Canvas_" + std::to_string(first + 3) + summaryName + "OOAndPp",
+                  cell.head + ": QA, " + estimatesText + " over the peak purity", fileRoot, dirPath + "/PurityCorrectedQA", false, true);
+
+    // Plot 9, with a longitudinal ring only: both rings' integrated estimates, each over its own data's in-peak response
+    // (the Corrections/ inversion: R by 3<u^2>_P - (alpha^2/3) R_P R_X, R_z by 3<u v>_P = kappa_z <n_z^2>_P). Divided by
+    // <n_z^2> alone, R_z would still differ from R by kappa_z against the full ring's response, whose k term alone is
+    // ~0.1 at the full ring's fake. Both rings fill the same V0s in the same windows, so one f_S dilutes them alike and
+    // there is no purity twin. No sine column: R_z has none, and the sine's own response is not booked (see the README).
+    // In each column, each system's full ring beside its longitudinal ring; the colours are the ring definitions'
+    // (PocRingStyle), the markers circles for the full ring and squares for R_z, filled for OO and open for pp
+    if (!ring || !fullRing) return;
+    const int ringIndex = 1 + static_cast<int>(ring - LONGITUDINAL_RINGS.data()); // PocRingStyle's index of this ring
+    const VariationConfig ringLook[2] = {PocRingStyle(0), PocRingStyle(ringIndex)}; // [definition]: full, longitudinal
+    const int ringMarker[2][2] = {{20, 24}, {21, 25}};                              // [definition][system]
+    const StoryIntegratedResult* byDefinition[2] = {fullRing, &integrated};
+    const std::string ringName[2] = {"R", cell.ringSym};
+    PocPanel vs;
+    vs.title = cell.proxy + ", " + bothSystems + ": R and " + cell.ringSym + " over their responses";
+    vs.yTitle = "P_{R} (diluted by f_{S})";
+    vs.zeroLine = true;
+    vs.columnSeparators = true;
+    for (int e = 0; e < 2; ++e) {
+        vs.labels.push_back(estimateLabel[e]);
+        for (int g = 0; g < 2; ++g)
+            for (int d = 0; d < 2; ++d) {
+                VariationConfig look = PocMethodStyle(ringLook[d], ringMarker[d][g]);
+                look.lineStyle = 1; // Solid error bars throughout, as on the summaries
+                vs.columnOf.push_back(e);
+                vs.cfgs.push_back(look);
+                vs.vals.push_back(byDefinition[d]->corrected[g][e]);
+            }
+    }
+    for (int g = 0; g < 2; ++g)
+        for (int d = 0; d < 2; ++d) vs.markerLegend.push_back({ringName[d] + ", " + StorySystemText(g), ringMarker[d][g]});
+    vs.note = "Each over its data's in-peak response:\nR: 3<u^{2}>_{P} - (#alpha^{2}/3) R_{P} R_{X},  " + cell.ringSym +
+              ": 3<u v>_{P}";
+    vs.fitKeyToText = true;
+    vs.look = slideLook;
+    vs.look.keyRows = 4;
+    DrawPocPanels({vs}, "Canvas_" + std::to_string(first + 4) + "_SummaryRVs" + token + "_OOAndPp",
+                  cell.head + ": R and " + cell.ringSym + ", each over its in-peak response", fileRoot, dirPath, false, true);
 }
 
 /**
  * @brief Writes ProofOfConcept/StreamlinedStory/ (see the block comment above): for every selection, species and proxy,
  *        plot 1 where the full ring's centrality-selected data file exists, plot 2 where R_z's does, and plot 3 with
  *        plot 1. The PerSlice/ canvases of plot 3 follow gPocPerBinNominalOnly, as the AEE mosaics do. The Default
- *        selection's full ring also feeds ProofOfConcept/EQD/ (DrawEqd), cell by cell.
+ *        selection's full ring and R_z also feed ProofOfConcept/EQD/ (DrawEqd), cell by cell.
  * @param families Full-ring families; R_z is the same family with its tag after the family suffix.
  */
 void DrawStreamlinedStory(FileCache& cache, TDirectory* fileRoot, const std::string& consumerDir, const std::string& ppRefDir,
@@ -8340,18 +8418,23 @@ void DrawStreamlinedStory(FileCache& cache, TDirectory* fileRoot, const std::str
                     }
                 }
                 const StoryMassKey keys[2] = {key, ppKeyFound ? ppKey : key}; // pp falls back on OO's names without its own
-                // Creation order is browsing order: plots 1, 2 and 3
-                StoryIntegratedResult integrated;
+                // Creation order is browsing order: plots 1, 2 and 3, then EQD/'s full ring and its Rz/ subfolder
+                StoryIntegratedResult integrated, integratedLong;
                 if (hasFull) integrated = DrawStoryIntegrated(cache, fileRoot, full, "1_IntegratedR", ss, key);
-                if (hasLong) DrawStoryIntegrated(cache, fileRoot, longitudinal, "2_Integrated" + ringZ->shortName, ss, key);
+                if (hasLong) integratedLong = DrawStoryIntegrated(cache, fileRoot, longitudinal, "2_Integrated" + ringZ->shortName, ss, key);
+                const bool isDefault = (&sel == &POC_SELECTIONS.front());
+                const std::string eqdDir = EQD_DIR + "/" + fam.familyName + "/" + proxy;
                 if (hasFull) {
-                    const bool isDefault = (&sel == &POC_SELECTIONS.front());
                     const bool isNominal = isDefault && proxy == POC_NOMINAL_PROXY;
                     const StorySineResult sine = DrawStorySineP0(cache, fileRoot, full, ss, keys, !gPocPerBinNominalOnly || isNominal);
                     // EQD/: the Default selection's full ring, from the numbers just drawn
-                    if (isDefault)
-                        DrawEqd(fileRoot, EQD_DIR + "/" + fam.familyName + "/" + proxy, full[0], ss, keys, integrated, sine);
+                    if (isDefault) DrawEqd(fileRoot, eqdDir, full[0], ss, keys, integrated, &sine);
                 }
+                // EQD/.../Rz/: the Default selection's R_z, integrated only (the sine is not fitted for R_z), and plot 9
+                // where the full ring was run too
+                if (hasLong && isDefault)
+                    DrawEqd(fileRoot, eqdDir + "/" + ringZ->shortName, longitudinal[0], ss, keys, integratedLong, nullptr, ringZ,
+                            hasFull ? &integrated : nullptr);
             }
 }
 
