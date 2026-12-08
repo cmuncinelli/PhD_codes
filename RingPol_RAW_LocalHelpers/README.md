@@ -16,8 +16,9 @@ canvases.
 3. [Conventions](#conventions)
 4. [The longitudinal ring, $R_z$ (`useRingZ`)](#the-longitudinal-ring-r_z-useringz)
 5. [Event mixing and resampling (`nProxyResamples`)](#event-mixing-and-resampling-nproxyresamples)
-6. [Macro reference](#macro-reference)
-7. [Appendix -- AO2D bit forensics in detail](#appendix----ao2d-bit-forensics-in-detail)
+6. [The template correction (note 29)](#the-template-correction-note-29)
+7. [Macro reference](#macro-reference)
+8. [Appendix -- AO2D bit forensics in detail](#appendix----ao2d-bit-forensics-in-detail)
 
 ---
 
@@ -102,13 +103,19 @@ systematic. No macro scans for families or takes a cut-folder argument any more.
 | `IntegratedCuts/<Proxy>/` | the integrated $\langle R\rangle$ (`pRingCuts`, bin 1) and its mass split (`p2dRingCutsV0MassPeak`) |
 | `RawPolarization/` | the polarization maps (`PolMaps/`) and the raw $P^{*}$ projections |
 | `FakePolDrivers/` | the fake-polarization drivers: `ProxyEta/`, `PhiAEE/`, `CosHEE/`, `PhiStar/`, `ProxyZ/`, `CosHEEVsPhiStar/` |
-| `EventMixingQA/` | the event-mixing QA |
+| `EventMixingQA/` | the event-mixing QA (the pools and the borrows) |
+| `ProxyDistortionQA/` | the distorted proxy against the collision's own one, for any proxy distortion: `RingOverlap/` and `AngularCorrelations/` (see [below](#any-distortion-proxydistortionqa-and-the-rotated-own-jet)) |
 | `RzDiagnostics/` | the longitudinal-ring diagnostics (see [below](#rzdiagnostics-booked-only-with-useringz-or-useringzt)) |
+| `TemplateInputs/<Proxy>/` | the two sides of the template correction (see [below](#templateinputs)) |
+| `TemplateChecks/<Proxy>/` | the checks of the template correction's inputs (see [below](#the-two-channel-decomposition-and-templatechecks)) |
+| `TemplateChecks/SelfProxy/<Proxy>/` | whether the V0's own daughters may have built its jet or be its leading particle (see [below](#the-candidates-daughters-in-its-proxy-templatechecksselfproxy)) |
 | `SelectionFlow/`, `KinematicsQA/` | the V0 selection flow and the kinematic QA |
 
 `<Proxy>` is `LeadJet`, `LeadP` or `SubJet`. `FakePolDrivers/` sits behind `doFakePolDiagnosticsQA`,
-`EventMixingQA/` behind `doEventMixingQA` (with `doMixedEventProxies`), and `RzDiagnostics/` behind
-`useRingZ` or `useRingZT`. A folder behind a switch is simply **absent** when the switch is off. That
+`EventMixingQA/` behind `doEventMixingQA` (with `doMixedEventProxies`), `ProxyDistortionQA/` behind `doProxyDistortionQA`
+(with any `fakePolSwitches` proxy distortion), `TemplateInputs/` behind `doTemplateInputsQA` (with the jet-proxy ring reference, one species per lane),
+`TemplateChecks/` behind `doTemplateChecksQA` and `TemplateChecks/SelfProxy/` behind `doSelfProxyQA` (both with the jet-proxy ring reference),
+and `RzDiagnostics/` behind `useRingZ` or `useRingZT`. A folder behind a switch is simply **absent** when the switch is off. That
 is a feature, not a fault: a config studying one thing should not pay for the rest.
 
 For the per-config macros `Ring/` is **mandatory**: its absence exits `1`, because at that point the input is not the consumer
@@ -343,7 +350,7 @@ For the full ring the cross moment is the data-driven second moment of the corre
 
 With `doMixedEventProxies`, every proxy of a collision (`LeadJet`, `SubJet`, `LeadP`) is replaced by the same proxy of another collision, and the ring is then filled exactly as for data. The borrowed proxy is adopted **wholesale**: its $p_{\rm T}$, $\eta$ and $\varphi$ all come from the source (`applyProxyDistortion`, through the `borrowedPhysicalProxy` flag), so every fill works unchanged for data and mixed events alike. Its $p_{\rm T}$ is never rescaled with the target's direction, as an earlier version did through $|\vec p|\sin\theta_{\rm mixed}$: that put an $\eta$-dependent acceptance into the baseline, which is exactly what the baseline exists to isolate.
 
-The $\Lambda$s, their decay kinematics and the acceptance and efficiency acting on them stay the target's own. Only the proxy direction changes, so any physical correlation between the proxy and the $\Lambda$ is lost while the acceptance fake survives. That is what makes the mixed events the $R_{\rm fake}$ of the corrections. Whether they also remove part of the true ring is a separate question (note 26 (`26 - EventMixingValidity`)), measured by the overlaps $\langle\cos\zeta\rangle=\langle\hat n_{\rm own}\cdot\hat n_{\rm mix}\rangle$ and $\langle\sin\zeta\rangle$ in `EventMixingQA/RingOverlap/<Proxy>/` (integrated, and vs proxy $p_{\rm T}$, centrality and $z_{\rm vtx}$), and for the longitudinal rings by the $n_z$ moments of [their own section](#the-longitudinal-rings-overlap).
+The $\Lambda$s, their decay kinematics and the acceptance and efficiency acting on them stay the target's own. Only the proxy direction changes, so any physical correlation between the proxy and the $\Lambda$ is lost while the acceptance fake survives. That is what makes the mixed events the $R_{\rm fake}$ of the corrections. Whether they also remove part of the true ring is a separate question (note 26 (`26 - EventMixingValidity`)), measured by the overlaps $\langle\cos\zeta\rangle=\langle\hat n_{\rm own}\cdot\hat n_{\rm mix}\rangle$ and $\langle\sin\zeta\rangle$ in `ProxyDistortionQA/RingOverlap/<Proxy>/` (integrated, and vs proxy $p_{\rm T}$, centrality and $z_{\rm vtx}$, with the distributions of $\cos\zeta$ and $\zeta$ beside them), and for the longitudinal rings by the $n_z$ moments of [their own section](#the-longitudinal-rings-overlap). The folder is not specific to mixing: every proxy distortion fills it ([below](#any-distortion-proxydistortionqa-and-the-rotated-own-jet)).
 
 ## Pools and binning
 
@@ -398,7 +405,7 @@ $\langle\cos\zeta\rangle$ is the overlap between the mixed-event jets and the "t
 
 $$E[R_z\,|\,{\rm own}]=A\,n_z^2,\qquad E[R_z\,|\,{\rm mix}]=A\,n_z\,n_z',$$
 
-with $n_z$ and $n_z'$ the beam components of the own and the mixed ring normals. $R_z^T$ gives the same, since $\hat n\cdot\hat z_T=n_z$. With `useRingZ` or `useRingZT`, `EventMixingQA/RingOverlap/<Proxy>/` therefore also books $\langle n_zn_z'\rangle$ (`pNzOwnNzMix*`) and both norms, $\langle n_z^2\rangle$ (`pNzOwnSq*`) and $\langle n_z'^2\rangle$ (`pNzMixSq*`), on the same V0s, with the same weight and against the same four variables as `pCosZeta*`. The norms cannot come from `KappaEff/`: the mixed file's holds $\langle n_z'^2\rangle$ over all its V0s, and the own norm sits in the data file, over other candidates.
+with $n_z$ and $n_z'$ the beam components of the own and the mixed ring normals. $R_z^T$ gives the same, since $\hat n\cdot\hat z_T=n_z$. With `useRingZ` or `useRingZT`, `ProxyDistortionQA/RingOverlap/<Proxy>/` therefore also books $\langle n_zn_z'\rangle$ (`pNzOwnNzMix*`) and both norms, $\langle n_z^2\rangle$ (`pNzOwnSq*`) and $\langle n_z'^2\rangle$ (`pNzMixSq*`), on the same V0s, with the same weight and against the same four variables as `pCosZeta*`. The norms cannot come from `KappaEff/`: the mixed file's holds $\langle n_z'^2\rangle$ over all its V0s, and the own norm sits in the data file, over other candidates.
 
 Two ratios follow, with one numerator and two meanings.
 
@@ -418,11 +425,117 @@ Both are second order in the half-turn asymmetry of the borrowed directions, lik
 | `<Proxy>/hMixedEventWindowNeighbours`, `IndexQA/<Proxy>/hMixedEventDeltaIndexEligible` | while pairing | the forward-window occupancy and the index distance of every eligible pair |
 | `CollLoopOutcome/<Proxy>/hMixedEventCandidates`, `h2dMixedCandidatesVsPt` | once per collision (pass 0) | candidates offered to each target, whose zero bin is the miss rate seen from the pool |
 | `CollLoopOutcome/<Proxy>/hMixedEventDistinctSources` | once per collision, $K>1$ only | sources stored per target, whose mass below $K$ is the short-pool fraction |
-| `CollLoopOutcome/<Proxy>/`, `SourceTargetDeltas/`, `IdentityChecks/`, `RingOverlap/` | every pass | each pass is a genuine borrow, so the miss rate grows by exactly the short-pool fraction |
-| `RingOverlap/<Proxy>/pNzOwnNzMix*`, `pNzOwnSq*`, `pNzMixSq*` | every pass, `useRingZ` or `useRingZT` only | the longitudinal rings' overlap ([above](#the-longitudinal-rings-overlap)) |
+| `CollLoopOutcome/<Proxy>/`, `SourceTargetDeltas/`, `IdentityChecks/` | every pass | each pass is a genuine borrow, so the miss rate grows by exactly the short-pool fraction |
 | `IndexQA/<Proxy>/hMixedEventDeltaIndexSelected`, `SourceUsage/<Proxy>/` | every stored entry | a source appears at most once among a target's entries, so the usage counts distinct targets |
 
 **On a resampled output**, check that the resampled $\langle R\rangle$ agrees with the single-borrow one within its error (the two estimate the same fake), that `DistinctSources` sits at $K$ for nearly every target, and that $1-s^2_{\rm pass}/\sigma^2_{\rm pass}$ is consistent with a small number.
+
+
+## Any distortion: `ProxyDistortionQA/` and the rotated own jet
+
+`RingOverlap/` and `AngularCorrelations/` compare the proxy actually used with the collision's own one, so they are not about mixing: every `fakePolSwitches` proxy distortion fills them, behind `doProxyDistortionQA` (on by default, and booked only when a distortion is on). The mixing-specific QA (the pools, the borrows and their deltas) stays in `EventMixingQA/`. The `pNz*Mix*` names of the longitudinal overlap predate the move: "Mix" there reads "distorted".
+
+| Object (in `ProxyDistortionQA/`) | Filled | Reads |
+|---|---|---|
+| `RingOverlap/<Proxy>/pCosZeta*`, `pSinZeta*` | every pass, per V0 | the means of $\cos\zeta=\hat n_{\rm own}\cdot\hat n_{\rm dist}$ and $\sin\zeta$, integrated and vs proxy $p_{\rm T}$, centrality and $z_{\rm vtx}$ |
+| `RingOverlap/<Proxy>/hCosZeta`, `hZeta` | every pass, per V0 | their distributions. $\cos^2\zeta+\sin^2\zeta=1$, so $\zeta$ alone (from $\hat n_{\rm own}$ to $\hat n_{\rm dist}$, right-handed about $\hat p_\Lambda$, in $[-\pi,\pi)$) carries the joint distribution, side included |
+| `RingOverlap/<Proxy>/pNzOwnNzMix*`, `pNzOwnSq*`, `pNzMixSq*` | every pass, `useRingZ` or `useRingZT` only | the longitudinal rings' overlap ([above](#the-longitudinal-rings-overlap)) |
+| `RingOverlap/hDegenerateOverlapsCounter` | every pass | the V0s skipped because they are collinear with either direction |
+| `AngularCorrelations/<Proxy>/h2dDistortedProxyEtaVsOwnProxyEta`, `h2dDistortedProxyPhiVsOwnProxyPhi` | once per collision and pass | the distorted direction against the own one (x: distorted, y: own) |
+
+What each distortion should show:
+
+- **Rotated own jet** (`forceRotatedJet`): the $\eta$ diagonal exactly, a flat $\varphi$ map, and $\langle\cos\zeta\rangle$ equal to the fraction of the true ring the rotated reference keeps (note 29, sec. 10.1).
+- **Random directions** (`forceRandJet`): $\langle\cos\zeta\rangle=0$, an identity check. The $\eta$ gate keeps the directions symmetric under $\hat t\to-\hat t$, which flips $\hat n_{\rm dist}$.
+- **Smudge** (`forceJetDirectionSmudge`): $\cos\zeta$ piled near 1. **Perpendicular** (`forcePerpToJet`): a broad $\zeta$.
+- **Mixed events and the previous jet**: what [the mixing section](#what-a-mixed-event-is) describes.
+
+**The rotated own jet.** `forceRotatedJet` keeps each proxy's own $p_{\rm T}$ and $\eta$ exactly and redraws only its azimuth, uniformly in $[0,2\pi)$ and independently for each proxy. It is the reference that loses the azimuthal jet-$\Lambda$ correlation alone, while the event class and the $\eta$ correlation stay the data's own (note 29, sec. 10.1). Its pT and eta never change, so the gates of the artificial proxies (`gatePtOnArtificialProxies`, `gateEtaOnArtificialProxies`) are not applied to it: they would be no-ops. It may be resampled (`nProxyResamples > 1`). Its output file carries the `_forceRotatedJet` suffix, the column "Rotated Jet" of `auxiliarySummaryPlots`; with `doPerV0SubtractionQA`, `PerV0Subtraction/` gives Data $-$ rotated candidate by candidate.
+
+
+---
+
+# The template correction (note 29)
+
+The fakes of the ring are corrected by a template: a prediction, bin by bin of the AEE profile `FakePolDrivers/PhiAEE/<Proxy>/p3dRingObservableVsPhiAEEVsProxyEtaVsMassRegion`, of what an efficiency blind to the jet produces, built from a $\Lambda$ side and a pair side booked apart (note 29, appendix A). This chapter documents the consumer objects the template is built from.
+
+## The two-channel decomposition and `TemplateChecks/`
+
+Every ring the consumer computes splits into two channels that depend on the $\Lambda$ alone, weighted by the bearing $\chi$ of the proxy seen from the $\Lambda$ (the $\chi$ of [Why it is cleaner](#why-it-is-cleaner)):
+
+$$R=\cos\chi\,\mathcal C+\sin\chi\,\mathcal S,\qquad \cos\chi=\hat n\cdot\hat\varphi=\frac{n_yp_x-n_xp_y}{p_{\rm T}},\qquad \sin\chi=\hat n\cdot\hat\theta=-\frac{n_z\,|\vec p|}{p_{\rm T}},$$
+
+with $\hat\theta=\tanh\eta\,\hat\rho-{\rm sech}\,\eta\,\hat z$ the $\Lambda$'s polar unit vector.
+
+| Ring | $\mathcal C$ (`ringCosChannel`) | $\mathcal S$ (`ringSinChannel`) |
+|---|---|---|
+| full ring | $(3/\alpha)\,\hat p^*\cdot\hat\varphi$ | $(3/\alpha)\,\hat p^*\cdot\hat\theta$ |
+| $R_z$, $R_z^T$ | 0 | $-(3/\alpha)\,b\,{\rm sech}\,\eta_\Lambda$ |
+
+$b$ is the beam component of $\hat p^*$ that the longitudinal ring keeps (`protonStarRingBeamComponent`), and the longitudinal rings are pure $\sin\chi$ because $n_z=-\sin\chi\,{\rm sech}\,\eta_\Lambda$. $3/\alpha$ is the ring's own prefactor, sign flip of `forcePolSignQA` included. The channels sit in `V0RingInputs`, and $\cos\chi$ and $\sin\chi$ in each proxy's `ProxyRingCache`.
+
+`TemplateChecks/<Proxy>/` is booked behind `doTemplateChecksQA` (on by default), and not with a collision-level ring reference. It is filled for every V0 with a valid proxy, in every pass, with the reference actually used:
+
+| Object | Reads |
+|---|---|
+| `hTwoChannelResidual` | $R-(\cos\chi\,\mathcal C+\sin\chi\,\mathcal S)$: float rounding only, below $2\times10^{-6}$ in every ring mode (`axisTwoChannelResidual`, $\pm10^{-5}$). An entry in the under- or overflow is a bug |
+| `h2dCosChiVsProxyEta`, `h2dSinChiVsProxyEta` | the distributions of $\cos\chi$ and $\sin\chi$ vs $\eta_{\rm Proxy}$, on the AEE profile's `axisEta`. The pair side's means are their profiles, and $\langle\sin\chi\rangle$ shows the balance between the two proxy sides |
+
+
+## The candidate's daughters in its proxy (`TemplateChecks/SelfProxy/`)
+
+The proxies are built without excluding the candidate's own daughters, so a daughter can be a constituent of its jet, or the leading particle itself. A jet that passes its threshold only thanks to the candidate's own proton is a selection fake: a ring of opposite signs on the two proxy sides, which reaches the constant through any imbalance between the sides (note 29). `TemplateChecks/SelfProxy/<Proxy>/` is booked behind `doSelfProxyQA` (on by default), not with a collision-level ring reference, and classifies every V0 with a valid proxy, from the collision's own proxy:
+
+| Class | Proxy | Condition |
+|---|---|---|
+| 0 | all | no daughter in the proxy |
+| 1 | LeadJet, SubJet | a daughter within `jetR` of the jet axis, and the jet above its threshold without it |
+| 2 | LeadJet, SubJet | a daughter within `jetR` of the jet axis, and the jet at or below its threshold without it: the selection fake |
+| 3 | LeadP | a daughter is the leading particle |
+
+`p3dRingObservableVsSelfProxyClassVsProxySideVsMassRegion` holds $\langle R\rangle$ vs the class, the side of the proxy actually used ($\eta<0$, $\eta>0$) and the mass region; its entries per class are the counts. What to read: the fractions of classes 2 and 3, and whether class 2 shows rings of opposite signs on the two sides.
+
+- **Within `jetR`** is an upper bound on "constituent": the jet finder may reject a daughter, which is displaced from the primary vertex. The threshold is this task's (`minLeadJetPt`, `minSubJetPt`); when the producer's is higher, class 2 is undercounted.
+- **Class 3 is a kinematic match**, as the tables hold no track index: $p_{\rm T}$ within 1%, $|\Delta\eta|<0.01$ and $|\Delta\varphi|<0.05$. The window in $\varphi$ is loose because a daughter is measured at the decay vertex and the leading particle at the primary one. With the daughter's own direction at the decay vertex as the reference, $R$ would vanish exactly (the boost keeps $\vec p_D$, $\vec p_\Lambda$ and $\vec p_D^{\,*}$ coplanar); the stored direction differs from it by the track's bending, which for a high-$p_{\rm T}$ $\Lambda$ is comparable to the opening angle, so class 3 need not show $\langle R\rangle=0$.
+- **Cost**: two distances, one subtraction and one fill per V0 and proxy, about 0.15 $\mu$s.
+- **A rejection cut** (dropping classes 2 and 3 from a proxy's fills) is not implemented: every fill of the V0 loop is gated on the proxy's validity, so it would touch all of them. It waits for what these fractions show.
+
+## `TemplateInputs/`
+
+`TemplateInputs/<Proxy>/` is booked behind `doTemplateInputsQA` (on by default). It is not booked with a collision-level ring reference, nor in a `BothHyperons` lane, since the template is built per species (a warning says which). It is filled at the same place, and for the same candidates, as the AEE profile.
+
+**The AEE profile.** `FakePolDrivers/PhiAEE/<Proxy>/p3dRingObservableVsPhiAEEVsProxyEtaVsMassRegion` stays one object at one path: it is booked with `doFakePolDiagnosticsQA` or with `doTemplateInputsQA`, so the template chain also runs with the diagnostics off (an info line says so). There is no copy of it in `TemplateInputs/`.
+
+**The cells.** A cell $k$ is a bin of $(\eta_\Lambda,\ p_{\rm T}^\Lambda,\ u_\Lambda,\ \Delta R_{\rm own}/R)$ and of the mass region, with $u_\Lambda$ the $\Lambda$'s phase in a TPC sector:
+
+| Axis | Binning | Notes |
+|---|---|---|
+| $\eta_\Lambda$ | `axisV0EtaCoarse` | 30 bins in $[-1.5,1.5]$ |
+| $p_{\rm T}^\Lambda$ | `axisTemplatePtLambda` | 0.3, 0.6, 1.0, 1.5, 2.0, 3.0, 4.0 GeV/$c$. It must cover [`v0MinPt`, `v0MaxPt`], or `init` stops: a candidate outside it would enter the AEE profile and no cell |
+| $u_\Lambda={\rm frac}(n_{\rm folds}\varphi_\Lambda/2\pi)$ | `axisTemplatePhiLambda`, `templatePhiLambdaFolds` | 4 bins in $[0,1)$, with $n_{\rm folds}=18$ (`o2::constants::math::NSectors`): 0 and 1 are the sector edges, 0.5 the centre. $n_{\rm folds}=1$ gives the absolute azimuth; with 36 bins, the refinement test |
+| $\Delta R_{\rm own}/R$ | `axisTemplateDeltaROverR` | 0, 1, 2.5, 4, 25: in-jet, near, mid, far. $\Delta R_{\rm own}$ is the distance to the collision's own proxy, before any distortion, in units of `jetR` |
+| mass region | `{2, 0, 2}` | bin 1 sideband, bin 2 peak, as the AEE profile. The gaps between the regions fill no cell |
+
+| Object | Axes | Filled |
+|---|---|---|
+| `hnLambdaSide` | the cell, $\varphi_{\rm AEE}$ (`axisDeltaPhiCoarse`), moment | first resampling pass only; moment 0, 1, 2 with the weights 1, $\mathcal C$, $\mathcal S$ |
+| `hnPairSide` | the cell, $\eta_{\rm Proxy}$ (`axisEta`), moment | every pass, with the reference actually used; moment 0, 1, 2 with the weights 1, $\cos\chi$, $\sin\chi$ |
+| `p3dRingAzimuthalPartVsPhiAEEVsProxyEtaVsMassRegion` | the AEE profile's | $\cos\chi\,\mathcal C$ |
+| `p3dRingPolarPartVsPhiAEEVsProxyEtaVsMassRegion` | the AEE profile's | $\sin\chi\,\mathcal S$ |
+
+The two sides are `THnSparseD` with Sumw2 on, as their weights are signed. Their axes carry titles and names (`etaLambda`, `ptLambda`, `phiLambdaPhase`, `deltaROwnOverR`, `phiAEE` or `etaProxy`, `massRegion`, `moment`), since a THnSparse takes none from its title. The **moment axis** holds three histograms in one: moment 0, 1, 2 of `hnLambdaSide` stand for `hnLambdaSideCounts`, `hnLambdaSideCosChannel` and `hnLambdaSideSinChannel`, and those of `hnPairSide` for `hnPairSideCounts`, `hnPairSideCosChi` and `hnPairSideSinChi`. At the same CPU, it saves 20-40% of memory against three objects. The $\Lambda$ side is filled in the first pass only, because its cell fractions $N_k(b)/N_k$ are the same in every pass; filled in all of them, its Sumw2 errors would shrink by $\sqrt{n_{\rm passes}}$ for no new information. The two parts sum to the AEE profile V0 by V0 (the two-channel identity), and the polar part equals (Data $-$ mirror)/2 (note 29).
+
+**The template.** For an efficiency blind to the jet (note 29, appendix A),
+
+$$\text{Profile}(s,b)=\frac{\sum_k n(k\,|\,s)\,\frac{N_k(b)}{N_k}\,\bigl[\gamma_k(s)\,\Phi_k(b)+\sigma_k(s)\,\Theta_k(b)\bigr]}{\sum_k n(k\,|\,s)\,\frac{N_k(b)}{N_k}},$$
+
+with $N_k(b)$, $\Phi_k(b)$ and $\Theta_k(b)$ the counts and the mean channels of `hnLambdaSide`, and $n(k\,|\,s)$, $\gamma_k(s)$ and $\sigma_k(s)$ the counts, $\langle\cos\chi\rangle$ and $\langle\sin\chi\rangle$ of `hnPairSide` in the slice $s$ of $\eta_{\rm Proxy}$.
+
+**Binning.** Cells too coarse break the factorization the template assumes (the refinement test checks it). Cells too fine leak the signal: every candidate enters its own template with weight $1/N_k$, a fraction $K/N$ of the signal overall ($K$ populated cells, $N$ candidates), and $1/N_k$ locally. For OO the default cells give $K/N\approx10^{-5}$ (about 3200 populated cells for $3.5\times10^8$ candidates).
+
+**Why a phase.** In OO, $\langle R\rangle$ vs $\varphi_\Lambda$ is not flat ($\chi^2/{\rm ndf}=142.5/39$ against a constant), and its largest single term is 18-fold, peaking at the sector centres: about half of the structure. Absolute bins wide enough to be affordable would average over several sectors and miss it, while the phase keeps it at four bins. The phase assumes every sector alike: it loses what is specific to one sector (a weak or dead one), and the absolute 36-bin refinement test measures what that costs the template. The phase is the $\Lambda$'s own, a blurred stand-in for where its daughters cross the sector edges: they bend in opposite directions, and the derived data hold no field polarity, so a dataset with both polarities averages the two mirror patterns ($u\to1-u$).
+
+**Cost.** Six THnSparse fills per V0 and proxy (three in the later passes). With the four phase bins, about 50 MB per proxy at full statistics (about 150 MB per wagon, against about 50 MB for all other histograms of the consumer), and about 27% more time per fill than with one bin (the tables grow, and miss the cache more often); 36 bins would take about 1.3 GB per wagon. Switching the two bookings to `kTHnD` (dense) makes the fills faster but takes more memory, with no other change.
 
 ---
 
@@ -2128,7 +2241,7 @@ Every ring is a projection, $R=\frac{3}{\alpha}\,\hat p^*\!\cdot\vec e$, with $\
 
 $$\mathrm{Cov}(R_{\rm own},R_{\rm dist})=\frac{3}{\alpha^2}\,\vec e\cdot\vec e\,',\qquad\mathrm{Var}(R)=\frac{3}{\alpha^2}\,|\vec e|^2,\qquad\text{hence}\qquad\rho=\frac{\langle\vec e\cdot\vec e\,'\rangle}{\sqrt{\langle|\vec e|^2\rangle\langle|\vec e\,'|^2\rangle}} .$$
 
-For the full ring $|\hat n|=|\hat n'|=1$, and $\rho=\langle\cos\zeta\rangle$ with $\cos\zeta=\hat n_{\rm own}\cdot\hat n_{\rm dist}$. For $R_z$ it is $\rho_z=\langle n_zn_z'\rangle/\sqrt{\langle n_z^2\rangle\langle n_z'^2\rangle}$ ([The longitudinal rings' overlap](#the-longitudinal-rings-overlap)). `EventMixingQA/RingOverlap/<Proxy>/` books both for the mixed events, and `Canvas_Correlation` draws the prediction beside the measured $\rho$. For $R_z^T$ every moment would carry $|\hat z_T|^2=\sin^2\theta_\Lambda$, which is not booked, so its prediction is a counted skip. The acceptance makes the decay anisotropic (that anisotropy is the fake itself), so $\rho$ may leave its prediction at that level.
+For the full ring $|\hat n|=|\hat n'|=1$, and $\rho=\langle\cos\zeta\rangle$ with $\cos\zeta=\hat n_{\rm own}\cdot\hat n_{\rm dist}$. For $R_z$ it is $\rho_z=\langle n_zn_z'\rangle/\sqrt{\langle n_z^2\rangle\langle n_z'^2\rangle}$ ([The longitudinal rings' overlap](#the-longitudinal-rings-overlap)). `ProxyDistortionQA/RingOverlap/<Proxy>/` books both for every distortion, and `Canvas_Correlation` draws the prediction beside the measured $\rho$. For $R_z^T$ every moment would carry $|\hat z_T|^2=\sin^2\theta_\Lambda$, which is not booked, so its prediction is a counted skip. The acceptance makes the decay anisotropic (that anisotropy is the fake itself), so $\rho$ may leave its prediction at that level.
 
 The toy of the design discussion gives $\rho\simeq10^{-4}$ for the mixed events, hence $g\simeq1$: pairing buys nothing there, and quadrature was already right. A smudged proxy (0.02 rad) gives $\rho\simeq0.999$ and $g\simeq0.03$, a perpendicular one $\rho\simeq0$. The $\langle\cos\zeta\rangle$ of the mixed events grows with the proxy $p_{\rm T}$, which is why the differential folders exist.
 
@@ -2138,7 +2251,7 @@ The toy of the design discussion gives $\rho\simeq10^{-4}$ for the mixed events,
 
 $$\lambda=\frac{\langle\hat n_{\rm own}\cdot\vec e\,'\rangle}{\langle\hat n_{\rm own}\cdot\vec e\rangle}=\langle\cos\zeta\rangle\ \ \text{(full ring)},\qquad\lambda_z=\frac{\langle n_zn_z'\rangle}{\langle n_z^2\rangle}\ \ (R_z,\ R_z^T).$$
 
-$\lambda$ is a bias on the signal, where $\rho$ is about the error bars. The two share their numerator and coincide for the full ring, so there this canvas repeats the overlay of `Canvas_Correlation`: drawn anyway, it keeps one canvas with one meaning in every family. Only the mixed-event columns have it, so the integrated canvas lists those alone, without a redux twin. Both ratios take the numerator's standard error over the denominator, which [The longitudinal rings' overlap](#the-longitudinal-rings-overlap) shows to be safe. The canvas reuses this folder's reader, so it needs `doPerV0SubtractionQA` besides `doEventMixingQA`; a file without the folder is counted.
+$\lambda$ is a bias on the signal, where $\rho$ is about the error bars. The two share their numerator and coincide for the full ring, so there this canvas repeats the overlay of `Canvas_Correlation`: drawn anyway, it keeps one canvas with one meaning in every family. Every distortion column that books the overlap has it, so the integrated canvas has a redux twin, like the others. Both ratios take the numerator's standard error over the denominator, which [The longitudinal rings' overlap](#the-longitudinal-rings-overlap) shows to be safe. The canvas reuses this folder's reader, so it needs `doPerV0SubtractionQA` besides `doProxyDistortionQA`; a file without the folder is counted (as is any output from before the folder moved out of `EventMixingQA/`).
 
 #### Closures
 

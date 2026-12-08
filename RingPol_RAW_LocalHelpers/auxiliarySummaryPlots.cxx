@@ -110,7 +110,7 @@ struct LongitudinalRing {
     std::string fileTag;      // "_useRingZ": right after the family in the consumer config and file names
     std::string symbolSuffix; // "_{z}": appended to the ring symbol in display text
     std::string shortName;    // "Rz": used in canvas names
-    bool nzMomentsGiveRho;    // The n_z moments of EventMixingQA/RingOverlap/ give its isotropic-decay rho (R_z, not R_z^T: see the README)
+    bool nzMomentsGiveRho;    // The n_z moments of ProxyDistortionQA/RingOverlap/ give its isotropic-decay rho (R_z, not R_z^T: see the README)
 };
 
 struct FamilyConfig {
@@ -9549,14 +9549,15 @@ void DrawStreamlinedStory(FileCache& cache, TDirectory* fileRoot, const std::str
 //   g   = sigma_paired/sigma_indep = sqrt(1 - 2 rho s_own s_dist/(s_own^2 + s_dist^2)), below 1 wherever rho > 0
 // Every folder holds:
 //   Canvas_ErrorGain        g
-//   Canvas_Correlation      rho, beside its isotropic-decay prediction from EventMixingQA/RingOverlap/ where that is booked
-//                           (mixed events): <cos zeta> for the full ring, <n_z n_z'>/sqrt(<n_z^2><n_z'^2>) for R_z. R_z^T's
-//                           would need sin^2(theta_Lambda) in all three moments, which is not booked
-//   Canvas_TrueRingContamination  the same overlap read as a mean: the fraction of a true ring P = A n_own that the mixed
-//                           events carry (note 26), <cos zeta> for the full ring and <n_z n_z'>/<n_z^2> for R_z and R_z^T.
-//                           Only the mixed-event columns have it, so the integrated canvas lists those alone, without a
-//                           redux twin. For the full ring it repeats the overlay of Canvas_Correlation, on purpose: every
-//                           family then has the same canvas with the same meaning
+//   Canvas_Correlation      rho, beside its isotropic-decay prediction from ProxyDistortionQA/RingOverlap/ where that is
+//                           booked (any distortion, with doProxyDistortionQA): <cos zeta> for the full ring,
+//                           <n_z n_z'>/sqrt(<n_z^2><n_z'^2>) for R_z. R_z^T's would need sin^2(theta_Lambda) in all three
+//                           moments, which is not booked
+//   Canvas_TrueRingContamination  the same overlap read as a mean: the fraction of a true ring P = A n_own that the distorted
+//                           reference carries (note 26), <cos zeta> for the full ring and <n_z n_z'>/<n_z^2> for R_z and
+//                           R_z^T. Every distortion column that books the overlap has it, with a redux twin like the other
+//                           integrated canvases. For the full ring it repeats the overlay of Canvas_Correlation, on purpose:
+//                           every family then has the same canvas with the same meaning
 //   Canvas_Subtraction      <D> with sigma_paired (integrated: beside the same value with sigma_indep)
 //   Canvas_PopulationShift  <R>_Data - <R_own>, for the columns of the FakePairings: R_own only holds the collisions whose
 //                           distorted proxy is valid, so <D> stands for Data - Distortion only where this is consistent with
@@ -9575,8 +9576,8 @@ void DrawStreamlinedStory(FileCache& cache, TDirectory* fileRoot, const std::str
 
 /// @brief The summary mirrors the consumer's folder name, so this spells both.
 const std::string PER_V0_DIR = "PerV0Subtraction/";
-/// @brief Where the consumer books the ring overlap of the mixed events (doEventMixingQA).
-const std::string RING_OVERLAP_DIR_IN_FILE = "EventMixingQA/RingOverlap/";
+/// @brief Where the consumer books the ring overlap of any proxy distortion (doProxyDistortionQA).
+const std::string RING_OVERLAP_DIR_IN_FILE = "ProxyDistortionQA/RingOverlap/";
 
 /// @brief One x variable of PerV0Subtraction/: its objects, spelled as the consumer books them.
 struct PerV0Variable {
@@ -9584,7 +9585,7 @@ struct PerV0Variable {
     std::string ownName;  // R_own, in PerV0Subtraction/<Proxy>/
     std::string diffName; // D, in PerV0Subtraction/<Proxy>/
     std::string ringPath; // The Ring/<Proxy>/ counterpart: R_dist in the distortion file, <R> in the Data file
-    std::string overlapSuffix; // The EventMixingQA/RingOverlap/<Proxy>/ objects on the same x (pCosZeta<suffix>, pNzOwnNzMix<suffix>,
+    std::string overlapSuffix; // The ProxyDistortionQA/RingOverlap/<Proxy>/ objects on the same x (pCosZeta<suffix>, pNzOwnNzMix<suffix>,
                                // ...); empty if there are none
     bool overPt;          // (proxy pT, centrality) maps, summed over pT (flows included): the x is centrality
 };
@@ -9678,7 +9679,7 @@ struct PerV0Result {
     std::vector<double> edges;
     std::string xTitle;
     std::vector<ValErr> gain, rho, paired, indep, shift;
-    std::vector<ValErr> rhoPredicted, contamination; // From EventMixingQA/RingOverlap/ (mixed events only)
+    std::vector<ValErr> rhoPredicted, contamination; // From ProxyDistortionQA/RingOverlap/ (any distortion that books it)
     double n = 0.;    // Shared entries over the bins that passed the closures, for the log
     bool any = false; // At least one bin passed them
 };
@@ -9764,14 +9765,14 @@ bool ComputePerV0(FileCache& cache, const PerV0Column& col, const FamilyConfig& 
         }
     }
 
-    // The ring overlap: booked only with mixed events (doEventMixingQA), so its absence is the common case, counted once per
-    // file. Two numbers per bin, one numerator each (README, "The longitudinal rings' overlap"):
+    // The ring overlap: booked in every distortion file with doProxyDistortionQA (on by default), so its absence is counted
+    // once per file. Two numbers per bin, one numerator each (README, "The longitudinal rings' overlap"):
     //   rhoPredicted   rho for an isotropic decay: <cos zeta> for the full ring, <n_z n_z'>/sqrt(<n_z^2><n_z'^2>) for R_z
-    //   contamination  the fraction of a true ring the mixed events carry: <cos zeta>, or <n_z n_z'>/<n_z^2> for R_z and R_z^T
+    //   contamination  the fraction of a true ring the distorted reference carries: <cos zeta>, or <n_z n_z'>/<n_z^2> for R_z and R_z^T
     // Each ratio takes its numerator's standard error over the denominator: the covariance it drops is O(lambda) (README)
     const bool hasOverlap = f->GetDirectory((TASK_DIR_IN_FILE + RING_OVERLAP_DIR_IN_FILE + proxy).c_str()) != nullptr;
     if (!var.overlapSuffix.empty() && !hasOverlap)
-        CountSkip(RING_OVERLAP_DIR_IN_FILE, "no such folder (not a mixed-event run with doEventMixingQA)", file);
+        CountSkip(RING_OVERLAP_DIR_IN_FILE, "no such folder (doProxyDistortionQA off, or an output from before the move out of EventMixingQA/)", file);
     if (!var.overlapSuffix.empty() && hasOverlap) {
         const std::string overlap = TASK_DIR_IN_FILE + RING_OVERLAP_DIR_IN_FILE + proxy + "/";
         // One RingOverlap/ profile on PerV0Subtraction/'s bins; false if absent (counted by FetchClone) or binned otherwise (warned)
@@ -9834,11 +9835,11 @@ void DrawPerV0Subtraction(FileCache& cache, TDirectory* fileRoot, const std::str
         const std::string subTitle = "<" + ringSym + ">_{own} - <" + ringSym + ">_{dist}";
         const std::string shiftTitle = "<" + ringSym + ">_{Data} - <" + ringSym + ">_{own}";
         // The ring overlap, read as a correlation and as a mean (see ComputePerV0): one number for the full ring, two for R_z
-        const std::string rhoPredictedSym = fam.ring ? "<n_{z}^{own}n_{z}^{mix}>/#sqrt{<(n_{z}^{own})^{2}><(n_{z}^{mix})^{2}>}" : "<cos#zeta>";
-        const std::string contaminationSym = fam.ring ? "<n_{z}^{own}n_{z}^{mix}>/<(n_{z}^{own})^{2}>" : "<cos#zeta>";
+        const std::string rhoPredictedSym = fam.ring ? "<n_{z}^{own}n_{z}^{dist}>/#sqrt{<(n_{z}^{own})^{2}><(n_{z}^{dist})^{2}>}" : "<cos#zeta>";
+        const std::string contaminationSym = fam.ring ? "<n_{z}^{own}n_{z}^{dist}>/<(n_{z}^{own})^{2}>" : "<cos#zeta>";
         const VariationConfig kRhoPredicted   = {"", rhoPredictedSym + ", the isotropic-decay prediction", kRed + 1, 1, 24, false};
         const VariationConfig kContamination  = {"", "#lambda = " + contaminationSym, kBlack, 1, 20, true};
-        const std::string contaminationTitle = "#lambda, true-ring fraction in the mixed events";
+        const std::string contaminationTitle = "#lambda, true-ring fraction in the distorted reference";
         for (const auto& proxy : PROXIES)
             for (const auto& var : PER_V0_VARIABLES) {
                 const bool integrated = (var.folder == PER_V0_VARIABLES.front().folder); // The table's single-bin entry
@@ -9894,7 +9895,7 @@ void DrawPerV0Subtraction(FileCache& cache, TDirectory* fileRoot, const std::str
                         DrawSeriesByColumn(labels, {kGain}, gain, "Canvas_ErrorGain" + nameTag,
                                            head + "error kept by the per-V0 pairing" + titleTag, dir, gainTitle);
                         // The prediction only where some column has it: an empty series would still get a legend entry
-                        // (R_z^T never has one, and only the mixed events book the overlap)
+                        // (R_z^T never has one, and a file without ProxyDistortionQA/ has none)
                         std::vector<VariationConfig> corrSeries = {kRho};
                         bool anyPrediction = false;
                         for (const auto& v : corr[1]) anyPrediction = anyPrediction || v.second >= 0.;
@@ -9915,17 +9916,22 @@ void DrawPerV0Subtraction(FileCache& cache, TDirectory* fileRoot, const std::str
                     if (!shiftLabels.empty())
                         DrawSeriesByColumn(shiftLabels, {kShift}, shift, "Canvas_PopulationShift_" + proxy,
                                            head + "Data run against the paired subset (subset error)", dir, shiftTitle);
-                    // Only the mixed-event columns have a contamination: likewise a handful, so no redux twin
-                    std::vector<std::string> contaminationLabels;
-                    std::vector<std::vector<ValErr>> contamination(1);
-                    for (size_t c = 0; c < cols.size(); ++c) {
-                        if (res[c].contamination[0].second < 0.) continue;
-                        contaminationLabels.push_back(cols[c]->cfg.legendLabel);
-                        contamination[0].push_back(res[c].contamination[0]);
+                    // Every distortion column that books the overlap has a contamination, so the full set gets a redux twin
+                    for (const bool redux : {false, true}) {
+                        std::vector<std::string> contaminationLabels;
+                        std::vector<std::vector<ValErr>> contamination(1);
+                        for (size_t c = 0; c < cols.size(); ++c) {
+                            if (res[c].contamination[0].second < 0.) continue;
+                            if (redux && !cols[c]->cfg.inRedux) continue;
+                            contaminationLabels.push_back(cols[c]->cfg.legendLabel);
+                            contamination[0].push_back(res[c].contamination[0]);
+                        }
+                        if (contaminationLabels.empty()) continue;
+                        DrawSeriesByColumn(contaminationLabels, {kContamination}, contamination,
+                                           "Canvas_TrueRingContamination_" + proxy + (redux ? "_Redux" : ""),
+                                           head + "fraction of a true ring carried by the distorted reference" + (redux ? " (reduced)" : ""),
+                                           dir, contaminationTitle);
                     }
-                    if (!contaminationLabels.empty())
-                        DrawSeriesByColumn(contaminationLabels, {kContamination}, contamination, "Canvas_TrueRingContamination_" + proxy,
-                                           head + "fraction of a true ring carried by the mixed events", dir, contaminationTitle);
                     continue;
                 }
 
@@ -9968,7 +9974,7 @@ void DrawPerV0Subtraction(FileCache& cache, TDirectory* fileRoot, const std::str
                                      xTitle, subTitle, kNoLowerPad, false, true);
                 DrawComparisonCanvas(shiftB, "Canvas_PopulationShift" + nameTag, head + "Data run against the paired subset (subset error)",
                                      dir, pc, xTitle, shiftTitle, kNoLowerPad, false, true);
-                DrawComparisonCanvas(contaminationB, "Canvas_TrueRingContamination" + nameTag, head + "fraction of a true ring carried by the mixed events",
+                DrawComparisonCanvas(contaminationB, "Canvas_TrueRingContamination" + nameTag, head + "fraction of a true ring carried by the distorted reference",
                                      dir, pc, xTitle, contaminationTitle, kNoLowerPad, false, true);
                 for (TH1* h : owned) delete h;
             }
@@ -10451,6 +10457,9 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
     std::vector<VariationConfig> sysVariations = {
         // suffix                          legend                        colour     ls mk  data   redux  ptGate etaGate
         {"_forceRandJet",                 "Rand Jet",                    kBlue,     1, 20, false, false,  true,  true}, // Full circle
+        // The own jet with only its azimuth redrawn (forceRotatedJet): its pT and eta are the own proxy's, so it is the
+        // reference that loses the azimuthal jet-Lambda correlation alone (note 29, sec. 10.1). Nothing to gate either.
+        {"_forceRotatedJet",              "Rotated Jet",                 kAzure+2,  1, 23, false, true,  false, false}, // Full triangle down
         // Data-like is off the reduced canvas because it is the crudest of the mixing proxies: a
         // cheap event mixing, cheaper even than prevJet, which does not carry the correlations
         // between the angular distributions in full. It remains on the full systematics canvas and
