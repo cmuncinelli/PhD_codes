@@ -343,7 +343,7 @@ For the full ring the cross moment is the data-driven second moment of the corre
 
 With `doMixedEventProxies`, every proxy of a collision (`LeadJet`, `SubJet`, `LeadP`) is replaced by the same proxy of another collision, and the ring is then filled exactly as for data. The borrowed proxy is adopted **wholesale**: its $p_{\rm T}$, $\eta$ and $\varphi$ all come from the source (`applyProxyDistortion`, through the `borrowedPhysicalProxy` flag), so every fill works unchanged for data and mixed events alike. Its $p_{\rm T}$ is never rescaled with the target's direction, as an earlier version did through $|\vec p|\sin\theta_{\rm mixed}$: that put an $\eta$-dependent acceptance into the baseline, which is exactly what the baseline exists to isolate.
 
-The $\Lambda$s, their decay kinematics and the acceptance and efficiency acting on them stay the target's own. Only the proxy direction changes, so any physical correlation between the proxy and the $\Lambda$ is lost while the acceptance fake survives. That is what makes the mixed events the $R_{\rm fake}$ of the corrections. Whether they also remove part of the true ring is a separate question (`13 - Event mixing validity under the hydro ansatz`), measured by the overlaps $\langle\cos\zeta\rangle=\langle\hat n_{\rm own}\cdot\hat n_{\rm mix}\rangle$ and $\langle\sin\zeta\rangle$ in `EventMixingQA/RingOverlap/<Proxy>/` (integrated, and vs proxy $p_{\rm T}$, centrality and $z_{\rm vtx}$).
+The $\Lambda$s, their decay kinematics and the acceptance and efficiency acting on them stay the target's own. Only the proxy direction changes, so any physical correlation between the proxy and the $\Lambda$ is lost while the acceptance fake survives. That is what makes the mixed events the $R_{\rm fake}$ of the corrections. Whether they also remove part of the true ring is a separate question (note 26 (`26 - EventMixingValidity`)), measured by the overlaps $\langle\cos\zeta\rangle=\langle\hat n_{\rm own}\cdot\hat n_{\rm mix}\rangle$ and $\langle\sin\zeta\rangle$ in `EventMixingQA/RingOverlap/<Proxy>/` (integrated, and vs proxy $p_{\rm T}$, centrality and $z_{\rm vtx}$), and for the longitudinal rings by the $n_z$ moments of [their own section](#the-longitudinal-rings-overlap).
 
 ## Pools and binning
 
@@ -384,13 +384,32 @@ $$\frac{\sigma^2_{\rm reported}}{\sigma^2_{\rm true}}=\frac{A+C}{K A+C}=\frac{1}
 
 Mixing decorrelates the proxy from the $\Lambda$, so $|\vec\mu|$ is only the residual, acceptance-driven anisotropy of the borrowed directions: the very fake the mixed events measure, and small. For $\langle|\vec\mu|^2\rangle=0.01$ at $K=10$ the reported error is about $4\%$ too small, not $\sqrt{10}$ times too small.
 
-The Data $-$ MixedEv errors stay in quadrature, as everywhere. The mixed events reuse the data's $\Lambda$s, but their per-$\Lambda$ correlation is $\rho\simeq\langle\cos\zeta\rangle$, measured at $10^{-3}$ to $10^{-4}$, so quadrature over-covers negligibly. `PerV0Subtraction/` measures $\rho$ directly ([its section](#perv0subtraction----the-paired-subtraction-and-the-error-it-saves)).
+The Data $-$ MixedEv errors stay in quadrature, as everywhere. The mixed events reuse the data's $\Lambda$s, but their per-$\Lambda$ correlation is $\rho\simeq\langle\cos\zeta\rangle$, measured at $10^{-3}$ to $10^{-4}$, so quadrature over-covers negligibly (for the longitudinal rings it is $\rho_z$, [below](#the-longitudinal-rings-overlap)). `PerV0Subtraction/` measures $\rho$ directly ([its section](#perv0subtraction----the-paired-subtraction-and-the-error-it-saves)).
 
 **Measuring $\langle|\vec\mu|^2\rangle$.** `IntegratedCuts/<Proxy>/pRingVsResamplingPass` (booked only for $K>1$, also with `forceRandJet` and `forceDatalikeJet`) holds the all-$\Lambda$ ring resolved by pass. The $K$ pass means share their $\Lambda$s, so the common part cancels in their scatter: their sample variance $s^2_{\rm pass}$ estimates $C/N$, while each bin's own squared error $\sigma^2_{\rm pass}$ estimates $(A+C)/N$. Hence
 
 $$\langle|\vec\mu|^2\rangle\simeq1-\frac{s^2_{\rm pass}}{\sigma^2_{\rm pass}}.$$
 
 With $K=10$ the scatter has nine degrees of freedom, so one profile pins $s^2_{\rm pass}$ down only to about $50\%$. The estimate is meant to say whether the correction is negligible, not to apply it.
+
+## The longitudinal rings' overlap
+
+$\langle\cos\zeta\rangle$ is the overlap between the mixed-event jets and the "true" jets, FastJet's version of the truth, as the full ring sees it: under the ansatz $\vec P=A\,\hat n$ of a true ring anchored on the own jet, it is the fraction of that ring the mixed estimator also carries. The longitudinal rings see the same overlap differently. Per candidate,
+
+$$E[R_z\,|\,{\rm own}]=A\,n_z^2,\qquad E[R_z\,|\,{\rm mix}]=A\,n_z\,n_z',$$
+
+with $n_z$ and $n_z'$ the beam components of the own and the mixed ring normals. $R_z^T$ gives the same, since $\hat n\cdot\hat z_T=n_z$. With `useRingZ` or `useRingZT`, `EventMixingQA/RingOverlap/<Proxy>/` therefore also books $\langle n_zn_z'\rangle$ (`pNzOwnNzMix*`) and both norms, $\langle n_z^2\rangle$ (`pNzOwnSq*`) and $\langle n_z'^2\rangle$ (`pNzMixSq*`), on the same V0s, with the same weight and against the same four variables as `pCosZeta*`. The norms cannot come from `KappaEff/`: the mixed file's holds $\langle n_z'^2\rangle$ over all its V0s, and the own norm sits in the data file, over other candidates.
+
+Two ratios follow, with one numerator and two meanings.
+
+- **The leak fraction** $\lambda_z=\langle n_zn_z'\rangle/\langle n_z^2\rangle$ is about the means. It is the fraction of the true $R_z$ that the mixed estimator also carries, and therefore subtracts: $\langle R_z\rangle_{\rm data}-\langle R_z\rangle_{\rm mix}=A\langle n_z^2\rangle(1-\lambda_z)$, fakes aside. It is $R_z$'s counterpart of $\langle\cos\zeta\rangle$, a bias on the signal, and it needs a polarized sample to matter. `PerV0Subtraction/` draws it ([The true-ring contamination](#the-true-ring-contamination)).
+- **The per-$\Lambda$ correlation** $\rho_z=\langle n_zn_z'\rangle/\sqrt{\langle n_z^2\rangle\langle n_z'^2\rangle}$ is about the fluctuations. The data and mixed rings of one $\Lambda$ share its decay direction, so their two values fluctuate together, and for isotropic decays $E[(\hat p^*\!\cdot\vec a)(\hat p^*\!\cdot\vec b)]=\vec a\cdot\vec b/3$ gives exactly this correlation, with $\vec a=n_z\hat z$ and $\vec b=n_z'\hat z$. It decides whether the Data $-$ MixedEv errors may be added in quadrature, and it is there with no polarization at all. `PerV0Subtraction/` measures it directly ([its section](#perv0subtraction----the-paired-subtraction-and-the-error-it-saves)); this is its isotropic-decay prediction.
+
+For the full ring the two coincide, since $|\hat n|=|\hat n'|=1$ and both reduce to $\langle\cos\zeta\rangle$. For $R_z$ they differ by $\sqrt{\langle n_z'^2\rangle/\langle n_z^2\rangle}$: a borrowed jet is not on the near side of the $\Lambda$, so $n_z'$ is distributed differently (a toy gives $0.59$ against $0.46$). For $R_z^T$ the leak fraction is the same, while its correlation would need $\sin^2\theta_\Lambda$ in all three moments, which is not booked.
+
+Both are second order in the half-turn asymmetry of the borrowed directions, like $\langle\cos\zeta\rangle$: $\hat t'\to-\hat t'$ flips every component of $\hat n'$, so $E[n_z'\,|\,\Lambda]$ vanishes for a source symmetric under it. A general field also leaks into $R_z$ through its in-plane component, as into the full ring (there through $\langle\sin\zeta\rangle$), and through its helicity component, to which the full ring is blind; note 26 (`26 - EventMixingValidity`) explains why neither is booked for $R_z$.
+
+**Errors.** Each ratio takes the numerator's standard error over the denominator, without the covariance of the two, which would need a fourth profile, $\langle n_z^3n_z'\rangle$. With $a=n_zn_z'$ and $b=n_z^2$, the dropped part of the variance, relative to the kept one, is $(-2\lambda_z\,{\rm Cov}(a,b)+\lambda_z^2s_b^2)/s_a^2$, bounded by $2|\lambda_z|\,s_b/s_a$: of order $10^{-3}$ at $\lambda_z\sim10^{-3}$. In the toy, $a$ and $b$ are nearly uncorrelated (correlation $-0.001$) and the dropped part is $10^{-6}$. The same holds for $\rho_z$. The bound grows with $\lambda_z$, so where the overlap is not small the error bar is less accurate as well, next to a contamination that matters in its own right.
 
 ## QA
 
@@ -400,6 +419,7 @@ With $K=10$ the scatter has nine degrees of freedom, so one profile pins $s^2_{\
 | `CollLoopOutcome/<Proxy>/hMixedEventCandidates`, `h2dMixedCandidatesVsPt` | once per collision (pass 0) | candidates offered to each target, whose zero bin is the miss rate seen from the pool |
 | `CollLoopOutcome/<Proxy>/hMixedEventDistinctSources` | once per collision, $K>1$ only | sources stored per target, whose mass below $K$ is the short-pool fraction |
 | `CollLoopOutcome/<Proxy>/`, `SourceTargetDeltas/`, `IdentityChecks/`, `RingOverlap/` | every pass | each pass is a genuine borrow, so the miss rate grows by exactly the short-pool fraction |
+| `RingOverlap/<Proxy>/pNzOwnNzMix*`, `pNzOwnSq*`, `pNzMixSq*` | every pass, `useRingZ` or `useRingZT` only | the longitudinal rings' overlap ([above](#the-longitudinal-rings-overlap)) |
 | `IndexQA/<Proxy>/hMixedEventDeltaIndexSelected`, `SourceUsage/<Proxy>/` | every stored entry | a source appears at most once among a target's entries, so the usage counts distinct targets |
 
 **On a resampled output**, check that the resampled $\langle R\rangle$ agrees with the single-borrow one within its error (the two estimate the same fake), that `DistinctSources` sits at $K$ for nearly every target, and that $1-s^2_{\rm pass}/\sigma^2_{\rm pass}$ is consistent with a small number.
@@ -1701,7 +1721,7 @@ The price is signal leaking into the sideband. The consumer's $\sigma$ is one fi
 
 They are first order, with the full derivative of the exact inversion.
 
-- The data and fake rings come from separate consumer runs and are added in quadrature. The mixed events reuse the data's $\Lambda$s, but their per-$\Lambda$ correlation, $\rho\simeq\langle\cos\zeta\rangle$ at $10^{-3}$ to $10^{-4}$ (`PerV0Subtraction/` measures it), makes the over-coverage negligible.
+- The data and fake rings come from separate consumer runs and are added in quadrature. The mixed events reuse the data's $\Lambda$s, but their per-$\Lambda$ correlation, $\rho\simeq\langle\cos\zeta\rangle$ at $10^{-3}$ to $10^{-4}$ ($\rho_z$ for the longitudinal rings; `PerV0Subtraction/` measures it), makes the over-coverage negligible.
 - The error of $3\langle uv\rangle$ is propagated, but its covariance with $R_d$ is not, because there is no $\langle R\,uv\rangle$ profile. This is safe: every term in it carries $\partial P/\partial D=-P/D$, so the dropped term is at most $\sim2P\sigma_D/\sigma_R\sim10^{-3}$ of the leading one.
 - $\kappa$ itself is only displayed, never used in $P$. The raw $\kappa$ and all three CheapSigExtract $\kappa$ keep the covariance of $\langle uv\rangle$ and $\langle w\rangle$ (ratio of means, or `CheapSignalRatio` for the subtracted sums). Only the signal-extracted $\kappa_z$ takes their errors in quadrature, because the fits return no covariance. The two are positively correlated, both scaling as $n_z^2$, so this slightly overstates it.
 
@@ -1726,11 +1746,12 @@ ProofOfConcept/<Selection>/<Family>[_<RingDefinition>]/
     <Proxy>/AEE/RingVsMass/                                   <R>(m) per (phi_AEE, eta_Proxy) cell, the systems overlaid
     <Proxy>/AEE/RingVsPhiAEE/, <Proxy>/EtaFits/               the fits (below), pp's own group in PpOwnBaselines/
     PurityCorrected/, SymmetrizationQA/, PpBaselineQA/        the summaries' QA, the three proxies side by side
+    FreeFrequencyQA/                                          every summary and Redux/ canvas with a sine, free frequency
     Redux/
 ProofOfConcept/<Selection>/Masters/SpeciesVsRing/, SpeciesCombinationQA/
 ProofOfConcept/Masters/DefaultVsAnalysisCuts/
 ProofOfConcept/StreamlinedStory/                              the analysis in five plots (below)
-ProofOfConcept/EQD/<Species>/<Proxy>/                         the qualifying-exam set (below)
+ProofOfConcept/EQD/<Species>/<Proxy>/[Rz/]                    the qualifying-exam set, R_z in Rz/ (below)
 ```
 
 `Integrated/Canvas_Values` and its `Canvas_Subtracted` and `Canvas_KappaCorrected` are the **money plot**: Data InPeak against the three controls, and nothing else. The same names with `_Full` carry every sample and pairing.
@@ -1752,7 +1773,7 @@ so the sideband-subtracted entry (integrated values) and the divided one (fits) 
 #### Errors
 
 - **Disjoint candidates** (InPeak against OutOfPeak, OO against pp): quadrature is exact.
-- **The same $\Lambda$s** (data against its mixed events): the per-candidate correlation is $\langle\hat n\cdot\hat n'\rangle=\langle\cos\zeta\rangle$, measured at $10^{-3}$ to $10^{-4}$, so quadrature, as in `Corrections/`.
+- **The same $\Lambda$s** (data against its mixed events): the per-candidate correlation is $\langle\hat n\cdot\hat n'\rangle=\langle\cos\zeta\rangle$, measured at $10^{-3}$ to $10^{-4}$ ($\rho_z$ for $R_z$, [What to expect](#what-to-expect)), so quadrature, as in `Corrections/`.
 - **Signal $-$ Sideband**: $R_S$ is built from the sideband sums, so $\mathrm{Cov}(R_S,R_B)=-s\,\sigma_B^2/(N_P-s\,N_B)$ is propagated. Being negative, it widens the error that quadrature would understate.
 - **AnalysisCuts against Default**: subsets of the same samples, so Barlow's $\sqrt{|\sigma_A^2-\sigma_D^2|}$ (masters only).
 
@@ -1762,17 +1783,30 @@ The estimates of one cell share almost all their $\Lambda$s, so their mutual agr
 
 The acceptance fakes are odd: the AEE fake in $\varphi_\Lambda-\varphi_p^*$, and its imprint on $\eta_{\rm Proxy}$ for an acceptance symmetric in $\eta$. A ring is expected to be even in both. Each profile is therefore fitted with
 
-$$R(x)=p_0+p_1\,g(p_2x),\qquad g=\tanh\ \text{for}\ R(\eta_{\rm Proxy}),\qquad g=\sin\ \text{for}\ R(\varphi_{\rm AEE}),$$
+$$R(\eta_{\rm Proxy})=p_0+p_1\tanh(p_2\,\eta_{\rm Proxy}),\qquad R(\varphi_{\rm AEE})=p_0+p_1\sin\varphi_{\rm AEE},$$
 
-and $p_0$ carries the even part. On an axis symmetric about zero the odd function integrates to zero against a constant, so $p_0$ stays close to the profile's weighted mean and hardly correlates with $p_1$ and $p_2$. That is why every $p_0$ and $\Delta p_0$ uses the symmetric (Hesse) error: it describes $p_0$ well, and a symmetric error is what the averages below can weight with. The fits come in three forms:
+and $p_0$ carries the even part. The sine's frequency is fixed to one, not fitted (below). On an axis symmetric about zero the odd function integrates to zero against a constant, so $p_0$ stays close to the profile's weighted mean and hardly correlates with the rest. That is why every $p_0$ and $\Delta p_0$ uses the symmetric (Hesse) error: it describes $p_0$ well, and a symmetric error is what the averages below can weight with. The fits come in three forms:
 
 | Folder | Profile | Model |
 |---|---|---|
 | `EtaFits/Integrated/` | $R(\eta_{\rm Proxy})$ over every $\varphi_{\rm AEE}$ | $\tanh$ |
-| `AEE/RingVsPhiAEE/` | $R(\varphi_{\rm AEE})$ in $\eta_{\rm Proxy}$ slices | $\sin$ |
+| `AEE/RingVsPhiAEE/` | $R(\varphi_{\rm AEE})$ in $\eta_{\rm Proxy}$ slices | $\sin$, frequency fixed (free in `FreeFrequencyQA/`) |
 | `EtaFits/VsPhiAEE/` | $R(\eta_{\rm Proxy})$ in 8 $\varphi_{\rm AEE}$ slices | $\tanh$ |
 
-Two degeneracies decide the configuration. The models are exactly invariant under $(p_1,p_2)\to(-p_1,-p_2)$: the $\tanh$ is fitted free and then canonicalised onto $p_2>0$, which puts the sign in $p_1$. The sine is worse, since on $N$ bins over a full period $\sin(p_2x)$ at $p_2=N\pm1$ coincides with $\mp\sin x$ at every bin centre, and a free frequency lands on those aliases. Its $p_2$ is bounded to $[0,2]$, far from them, which also leaves the sign to $p_1$. For small $p_2x$ both degenerate to $p_1p_2x$, so only the product is constrained and the $(p_1,p_2)$ contour is a long curved valley. MINOS maps it, and its asymmetry is itself the sign that the two have not separated. $p_2$ is drawn only where $|p_1|\geq2\sigma$.
+**The sine's frequency is fixed.** The sine of $R(\varphi_{\rm AEE})$ is kinematic ([What the sine $p_0$ measures](#what-the-sine-p_0-measures)): its frequency is one exactly, whatever the detector, and a perfect detector makes a pure first harmonic, $p_1\sin\varphi_{\rm AEE}+q_1\cos\varphi_{\rm AEE}$ (note 27, `27 - MassDependencies_AnalyticSine_CorrectionProcedures.tex`). A fitted $p_2$ is therefore no result to interpret, and fixing it makes the fit linear in $p_0$ and $p_1$. Its $\chi^2$ is then exactly quadratic, with a single minimum, which the normal equations give in closed form:
+
+$$A\,\theta=c,\qquad A_{jk}=\sum_iw_i\,b_j(x_i)\,b_k(x_i),\qquad c_j=\sum_iw_i\,b_j(x_i)\,y_i,\qquad{\rm cov}(\theta)=A^{-1},$$
+
+with $\theta=(p_0,p_1)$, the basis $b=(1,\sin x)$, and $w_i=1/e_i^2$ over the bins `TProfile::Fit` uses (entries and a non-zero error), at their centres (`FitFixedScale`, through `SolveLinear`). One Cholesky decomposition of $A$ gives both the solution and the covariance, as in ROOT's `TLinearFitter`: the fit `TProfile::Fit` runs on a linear formula such as `"1 ++ sin(x)"`, where `++` separates the terms of a model linear in its parameters. It is written out by hand so the algebra can be read. MIGRAD and HESSE converge to the same point and errors, and MINOS returns the same symmetric errors, since a quadratic $\chi^2$ is exactly parabolic. On 40 random profiles, Minuit2 and `TLinearFitter` both agree with the closed form to $10^{-9}$, in the parameters and in the errors. There is no seed and no convergence to fail, and the errors of $p_1$ are symmetric. Evaluating the sine at the bin centres puts the finite-bin factor $\sin(w/2)/(w/2)$, $0.9984$ for 32 bins, into $p_1$, as before; $p_0$ is unaffected.
+
+**The free-scale fits.** The $\tanh$, and the free-frequency sine of `FreeFrequencyQA/` (below), are exactly invariant under $(p_1,p_2)\to(-p_1,-p_2)$: they are fitted free and then canonicalised onto $p_2>0$, which puts the sign in $p_1$. The free sine is worse, since on $N$ bins over a full period $\sin(p_2x)$ at $p_2=N\pm1$ coincides with $\mp\sin x$ at every bin centre, and a free frequency lands on those aliases. Its $p_2$ is bounded to $[0,2]$, far from them, which also leaves the sign to $p_1$. For small $p_2x$ both degenerate to $p_1p_2x$, so only the product is constrained and the $(p_1,p_2)$ contour is a long curved valley. MINOS maps it, and its asymmetry is itself the sign that the two have not separated. $p_2$ is drawn only where $|p_1|\geq2\sigma$.
+
+**`FreeFrequencyQA/`** keeps the sine fit as it was before its frequency was fixed, $p_0+p_1\sin(p_2\varphi_{\rm AEE})$ with $p_2$ free, next to every canvas that used it. In `AEE/RingVsPhiAEE/` (and `PpOwnBaselines/`) it holds that fit's own canvases, drawn as the main ones are and with `Canvas_p2VsEta`, and the two fits set against each other slice by slice:
+
+- `Canvas_DeltaChi2VsEta`: $\chi^2(p_2=1)-\chi^2(p_2\ {\rm free})$. The fixed model is the free one at $p_2=1$, so this is the likelihood-ratio test of $p_2=1$: a $\chi^2$ with one degree of freedom where $p_2=1$ holds, mean one per slice, with each series' sum in its label. It is negative only where the free fit stopped short of its minimum.
+- `Canvas_p0ShiftVsEta` and `Canvas_p1ShiftVsEta`: how far freeing $p_2$ moves each parameter, in units of the fixed fit's error. They carry no error bars: both fits share every candidate, so their difference is known far better than either error.
+
+`<Selection>/<Family>/FreeFrequencyQA/` repeats every summary and `Redux/` canvas that holds a sine, in the same layout, with the free sine in place of the fixed one (`PpBaselineQA/` holds none and is not repeated). Its `PerSlice/` follows `gPocPerBinNominalOnly`, as the AEE mosaics do. The masters, `EQD/` and the presentation canvases take the fixed sine alone.
 
 **Every fit is on one mass region of one file**, from the consumer's `...VsMassRegion` bookings, so a $\Delta p_0$ has the same dilution as the InPeak differences. The fitted samples come in two groups, the reference first (every $\Delta p_0$ is reference minus sample):
 
@@ -1781,13 +1815,13 @@ Two degeneracies decide the configuration. The models are exactly invariant unde
 | OO | Data InPeak, Data OutOfPeak, MixEv InPeak, pp InPeak | the folders above |
 | pp | pp InPeak, pp OutOfPeak, pp MixEv InPeak | `PpOwnBaselines/` (not the fits in $\varphi_{\rm AEE}$ slices) |
 
-**The $\eta_{\rm Proxy}$ slices are single bins of the fine axis**, never merged ones, so no slice straddles the acceptance edge. The edge is found from the occupancy of the data's all-candidates map: the outermost filled bin of each side holds the edge and is dropped, and the narrower side sets both. Every bin from there to the centre is a slice, mirrored, plus a centre slice $[-w,w]$: the fits and their condensed values use the whole acceptance ($|\eta|<0.5$ for the jets, `maxLeadJetEta`; $|\eta|<0.9$ for the leading particle). Only `POC_ETA_SLICES_PER_SIDE` (five) of them per side, evenly spaced, and the centre slice are drawn on their own (`Overlay/`, `PerSlice/`), which keeps those canvases readable; the parameter canvases show every slice. The all-candidates map only decides the edges. The fitted values always come from each sample's own region map. One set of slices must serve every sample, because $\Delta p_0$ is formed slice by slice and the symmetrization pairs a slice with its mirror, and the all-candidates occupancy is the most robust estimate of the edge.
+**The $\eta_{\rm Proxy}$ slices are single bins of the fine axis**, never merged ones, so no slice straddles the acceptance edge. The edge is found from the occupancy of the data's all-candidates map: the outermost filled bin of each side holds the edge and is dropped, and the narrower side sets both. Every bin from there to the centre is a slice of its own, mirrored, so the fits and their condensed values use the whole acceptance ($|\eta|<0.5$ for the jets, `maxLeadJetEta`; $|\eta|<0.9$ for the leading particle). The two bins around zero are fitted separately too, each on its own side: $R(\varphi_{\rm AEE})$ turns over with the sign of $\eta_{\rm Proxy}$, so a fit across zero would mix two opposite sines, and its $p_0$ would no longer be the even part. Their merge, a centre slice $[-w,w]$, is kept for display only, as what "zero" looks like (`Overlay/`, and `PerSlice/` with no curve and "not fitted"). Only `POC_ETA_SLICES_PER_SIDE` (five) of the slices per side, evenly spaced, and the centre slice are drawn on their own (`Overlay/`, `PerSlice/`), which keeps those canvases readable; the parameter canvases show every slice. The all-candidates map only decides the edges. The fitted values always come from each sample's own region map. One set of slices must serve every sample, because $\Delta p_0$ is formed slice by slice and the symmetrization pairs a slice with its mirror, and the all-candidates occupancy is the most robust estimate of the edge.
 
 **Condensing.** Each $p_0$, $\Delta p_0$ and $p_1$ series is reduced to one number, the inverse-variance weighted mean, in closed form. When the slices scatter more than their errors allow, the error is scaled by $\sqrt{\chi^2/{\rm ndf}}$ (the PDG prescription), and every canvas showing such a value says "PDG-error". On the parameter canvases each constant is drawn with its $\pm1\sigma$ band hatched in its series' colour and, where the scaling widens it, the PDG band behind it in solid, the palest shade of the same colour (`PaleTint`); the numbers sit on one power of ten. `SymmetrizationQA/` repeats it on the pair averages $\tfrac12[y(+x)+y(-x)]$, which cancel any part odd in the sliced axis exactly, whatever the statistics of the two sides. The pair half-differences show that odd part.
 
 For the sine fits the odd part of $p_1$ **is** the amplitude: $R(\varphi_{\rm AEE})$ turns over with the sign of $\eta_{\rm Proxy}$, so a plain average of $p_1$ cancels, and $\tfrac12[p_1(+\eta)-p_1(-\eta)]$ is the amplitude as seen at positive $\eta$, the same convention as the $\tanh$ amplitude.
 
-> **TODO.** The $\Delta p_0$ are converted with the integrated in-peak $3\langle uv\rangle$, while a fit weights its candidates per bin, by inverse variance. A proper $P_R$ needs the response moments vs $\varphi_{\rm AEE}$, $\eta_{\rm Proxy}$ and the mass region, applied slice by slice.
+> **TODO.** The $\Delta p_0$ are converted with the integrated in-peak $3\langle uv\rangle$, while a fit weights its candidates per bin, by inverse variance. A proper $P_R$ needs the sine's own response, $r_0$, applied slice by slice and per mass region. The profile's spread measures it ([`Note27Checks/`](#note27checks----the-checks-of-note-27)).
 
 #### What the summaries show
 
@@ -1807,7 +1841,7 @@ into the fake mismatch between the two systems and pp's own residual over its mi
 
 #### `StreamlinedStory/` -- the analysis in five plots
 
-The proof of concept above shows everything. This folder tells the story in five plots, for every selection, species and proxy:
+The proof of concept above shows everything. This folder tells the story in five plots, for every selection of `STORY_SELECTIONS` (`Default/` and `AnalysisCuts/`, as above, then `RandomJet/`, [below](#randomjet----the-same-story-against-random-directions)), species and proxy:
 
 ```
 ProofOfConcept/StreamlinedStory/<Selection>/<Species>/<Proxy>/
@@ -1822,26 +1856,31 @@ ProofOfConcept/StreamlinedStory/<Selection>/<Species>/<Proxy>/
     SineFitQA/<System>/With10Resamples/                the same fits with them, for QA (no PerSlice/)
     SineFitQA/<System>/With10Resamples/P0VsP1/         p0 against p1 of the resampled mixed events
     SineFitQA_Clean/<System>/                          the main fits again for presentation, p0 called R_0 (below)
+    SineFitQA/<System>/FreeFrequencyQA/                the main view's fits with the frequency free, and the two compared
+    SineFitQA/<System>/Note27Checks/                   the checks of note 27 (below)
+    FreeFrequencyQA/                                   plots 3 to 5 from the free-frequency sine, single borrow
 ```
 
-Each plot sets the full ring against $R_z$, or fits it, so the folder is keyed by species rather than by family and ring definition, and the names are numbered so they list in story order. Every canvas has four columns split by dashed lines -- OO Data, Mix. Jet OO, pp Data, Mix. Jet pp -- each holding its InPeak and OutOfPeak value side by side (filled and open markers). There are no value/sigma strips, and the pad titles are centred.
+Each plot sets the full ring against $R_z$, or fits it, so the folder is keyed by species rather than by family and ring definition, and the names are numbered so they list in story order. Every canvas has four columns split by dashed lines -- OO Data, Mix. Jet OO, pp Data, Mix. Jet pp (Rand. Jet in `RandomJet/`) -- each holding its InPeak and OutOfPeak value side by side (filled and open markers). There are no value/sigma strips, and the pad titles are centred.
 
 The key names the two windows by their mass, "$m_{V0}\in m_\Lambda\pm2\sigma$" and "$m_{V0}\in m_\Lambda\pm[3.5\sigma,7.5\sigma]$". The edges are read from the OO data's own file (`LoadMassRegionEdges`, with a warning if pp ran with other windows). The output does not keep the unit they were set in, so $\sigma$ comes from `run_all_wagons.sh`, whose `SIGMA` is passed as the macro's seventh argument (`massWindowSigma`); it must match the consumer's `LambdaMassSigma`. Without it, or without the edges, the key falls back to InPeak and OutOfPeak. These are the consumer's own windows (`PeakWindowNSigma`, `SidebandInnerNSigma`, `SidebandOuterNSigma`), from which it builds both its region flags and the five-bin axis the edges are read from. They are not the windows `run_all_wagons.sh` passes to `signalExtractionRing` (`SIGEXTRACT_OPTS`), which serve `SignalExtraction/` and `AEE_SignalExtracted/` and may differ.
 
 > **These windows are approximate, by design.** $\sigma$ is **one fixed number** taken from earlier fits of the integrated peak. It is not the mass resolution of the $\Lambda$s in any given window: the resolution depends on the daughters' momenta (and on $\varphi_{\rm AEE}$), and a hard $\Lambda$'s peak can be much wider than $\sigma$. "$\pm2\sigma$" therefore does **not** mean a fixed fraction of the signal, and the sideband is not guaranteed to be free of signal tails at every $p_{\rm T}$. The windows exist only to give the cheap, fit-free signal extraction of this folder and of `CheapSigExtract/` an approximate peak and an approximate background. Nothing sensitive to the line shape should be built on them. This block and a comment in the macro are the only places that say so: neither the log nor the canvases repeat it, since it holds for every run by design. The log speaks only when no $\sigma$ was passed, and then the keys fall back to InPeak and OutOfPeak.
 
 - **Plots 1 and 2** are the means of each mass region, from the same `KappaEff/*VsMassRegion` moments as `Corrections/`. `_InMinusOut` is their difference per column, in plain quadrature (disjoint candidates).
-- **Plot 3** fits $p_0+p_1\sin(p_2\varphi_{\rm AEE})$ in every $\eta_{\rm Proxy}$ bin of the acceptance (`PocEtaSlices`, as in `AEE/RingVsPhiAEE/`), and condenses $p_0$ over the bins into the inverse-variance mean (`PocFitConstant`). The plain canvas carries that mean's error. `_PDG` scales it by $\sqrt{\chi^2/{\rm ndf}}$ where that exceeds one, and shows each constant's $\chi^2/{\rm ndf}$ beside it. `_InMinusOut` is the difference of each column's two constants, in quadrature (disjoint candidates), with plain or PDG-scaled errors as for the constants themselves. The sine is not fitted for $R_z$: $\langle R_z\rangle$ is kinematically flat in $\varphi_{\rm AEE}$ (see [What is expected to vanish](#what-is-expected-to-vanish-and-what-is-not)), so $p_1\approx0$ leaves $p_2$ unconstrained.
-- **The `_10Resamples` twins** swap the mixed columns for the resampled mixed events (`MIXED_RESAMPLES_TAG`, last in the file name): centrality-selected in OO, minimum bias in pp. A twin without resampled files is skipped and counted.
+- **Plot 3** fits $p_0+p_1\sin\varphi_{\rm AEE}$ in every $\eta_{\rm Proxy}$ bin of the acceptance (`PocEtaSlices`, as in `AEE/RingVsPhiAEE/`), and condenses $p_0$ over the bins into the inverse-variance mean (`PocFitConstant`). The plain canvas carries that mean's error. `_PDG` scales it by $\sqrt{\chi^2/{\rm ndf}}$ where that exceeds one, and shows each constant's $\chi^2/{\rm ndf}$ beside it. `_InMinusOut` is the difference of each column's two constants, in quadrature (disjoint candidates), with plain or PDG-scaled errors as for the constants themselves. The sine is not fitted for $R_z$: $\langle R_z\rangle$ is kinematically flat in $\varphi_{\rm AEE}$ (see [What is expected to vanish](#what-is-expected-to-vanish-and-what-is-not)), so there is no sine to fit.
+- **The `_10Resamples` twins** swap the mixed columns for the resampled mixed events (`MIXED_RESAMPLES_TAG`, last in the file name): centrality-selected in OO, minimum bias in pp. A twin without resampled files is skipped and counted. The macro reads resampled files for the mixed events alone, so `RandomJet/` has no twins.
 - **Plot 4** is the in-peak Data $-$ Mix. Jet difference of the same $p_0$, one column per system. The difference is formed **in each $\eta_{\rm Proxy}$ bin** and only then condensed. The $\eta$ dependence that $p_0$ keeps is much the same in the data and in its mixed events, so it cancels bin by bin, and the constant fitted to the differences has a far smaller $\chi^2/{\rm ndf}$ (and a far smaller PDG scaling) than the levels of plot 3. The two fits' errors are combined in quadrature, as for every $\Delta p_0$. `_PDG` is as for plot 3.
 - **Plot 4_1** follows each of plot 4's columns with its system's data InPeak $-$ OutOfPeak, also formed bin by bin and then condensed (disjoint candidates, so quadrature is exact). Plot 3's `_InMinusOut` subtracts the two condensed levels instead. The two weigh the bins differently, and coincide when the two regions' errors are proportional bin by bin. Only the bin-by-bin difference has a $\chi^2/{\rm ndf}$, which says whether the two regions share their $\eta$ dependence (the leak, above all).
 - **Plot 5** fits, for each sample, the line $p_0=C_0+C_1\,p_1$ through its bins (the points of `P0VsP1/`), with the errors of both coordinates ([below](#the-line-through-the-points)). $C_0$, the $p_0$ where the sine vanishes, stands beside $C_1$, the slope of the leak, on the layout of plot 3. `_PDG` scales both errors by the line's $\sqrt{\chi^2/{\rm ndf}}$ where that exceeds one, and shows the $\chi^2/{\rm ndf}$ in a third panel.
-- **The fits behind plots 3 to 5** are made once per system (OO and pp) and drawn twice: `SineFitQA/<System>/` leaves the resampled mixed events out, since they crowd every parameter canvas, and `With10Resamples/` below it has everything, for QA. Its `PerSlice/` holds the shown slices only and follows `gPocPerBinNominalOnly`, as the AEE mosaics do.
-- **`P0VsP1/`** plots, for each sample of its view, the sine $p_0$ of every $\eta_{\rm Proxy}$ bin against its $p_1$ ($p_1$ with its Minos errors, $p_0$ with the Hesse error it is condensed with; converged fits only). The points take the `Overlay/` canvases' colours: blue below $\eta=0$ and red above, deeper further out, open and filled markers, a diamond for the central bin, with a colour bar in the right margin mapping them back to $\eta_{\rm Proxy}$. It is the direct test of the opening-angle leak ([below](#the-opening-angle-leak-into-p_0)): a leak puts the points on a line through the origin, and an offset common to all bins shifts that line. The line of plot 5 is drawn over the points with its $\pm1\sigma$ band, and its coefficients and $\chi^2/{\rm ndf}$ in a box.
-- **`SineFitQA_Clean/<System>/`** redraws the main view's fits for presentation, one mass region per canvas and $p_0$ called $R_0$. `PerSlice/` (the shown slices, following `gPocPerBinNominalOnly`) has Data and Mix. Jet of one region with their sine curves, labelled by sample alone, and the model in a box; `Canvas_R0VsEta_{InPeak,OutOfPeak}` the $R_0$ of every bin, nothing fitted; `Canvas_DeltaR0VsEta` plot 4's in-peak differences bin by bin, with their constant; `Canvas_DeltaR0` the system's two condensed $\Delta R_0$, InPeak $-$ OutOfPeak (plot 4_1) and Data $-$ Mix. Jet (plot 4), PDG-scaled. A system's own canvases name its own mass windows.
+- **The fits behind plots 3 to 5** are made once per system (OO and pp) and drawn twice: `SineFitQA/<System>/` leaves the resampled mixed events out, since they crowd every parameter canvas, and `With10Resamples/` below it has everything, for QA. Its `PerSlice/` holds the shown slices only and follows `gPocPerBinNominalOnly`, as the AEE mosaics do. `RandomJet/` counts as nominal there, since it holds the Default selection's events.
+- **`P0VsP1/`** plots, for each sample of its view, the sine $p_0$ of every $\eta_{\rm Proxy}$ bin against its $p_1$ (both with their symmetric errors from the sine fit; converged fits only). The points take the `Overlay/` canvases' colours: blue below $\eta=0$ and red above, deeper further out, open below and filled above (no fitted bin straddles zero), with a colour bar in the right margin mapping them back to $\eta_{\rm Proxy}$. It is the direct test of the opening-angle leak ([below](#the-opening-angle-leak-into-p_0)): a leak puts the points on a line through the origin, an offset common to all bins shifts that line, and a ring also bends it ([below](#the-line-through-the-points)). The line of plot 5 is drawn over the points with its $\pm1\sigma$ band, and its coefficients and $\chi^2/{\rm ndf}$ in a box.
+- **`SineFitQA_Clean/<System>/`** redraws the main view's fits for presentation, one mass region per canvas and $p_0$ called $R_0$. `PerSlice/` (the shown slices, following `gPocPerBinNominalOnly`) has Data and its control of one region with their sine curves, labelled by sample alone, and the model in a box; `Canvas_R0VsEta_{InPeak,OutOfPeak}` the $R_0$ of every bin, nothing fitted; `Canvas_DeltaR0VsEta` plot 4's in-peak differences bin by bin, with their constant; `Canvas_EvenPartVsAbsEta` the even part $\tfrac12[y(+\eta)+y(-\eta)]$ over $|\eta_{\rm Proxy}|$ of the data's in-peak $R_0$ and of each in-peak $\Delta R_0$, a constant fitted to each (the pair averages of `SymmetrizationQA/`); `Canvas_DeltaR0` the system's condensed $\Delta R_0$, InPeak $-$ OutOfPeak (plot 4_1) and Data $-$ control (plot 4), PDG-scaled. A system's own canvases name its own mass windows. The even part is what a condensed constant keeps where the two sides of the acceptance weigh alike, so `Canvas_EvenPartVsAbsEta` shows what each subtraction removes from it, slice pair by slice pair.
+- **`FreeFrequencyQA/`** repeats plots 3 to 5 with the free-frequency sine, single borrow only (the resampled mixed events are not refitted), and `SineFitQA/<System>/FreeFrequencyQA/` holds that sine's fits, its `P0VsP1/` and the comparison canvases of [The fits](#the-fits-why-an-odd-function-plus-a-constant).
+- **`SineFitQA/<System>/Note27Checks/`** holds the checks of note 27 on the main view's samples ([below](#note27checks----the-checks-of-note-27)).
 - The files are built by `PocMakeCell`, as for the rest of `ProofOfConcept/`.
 
-"OO", "pp" and "Mix. Jet" are story constants (`STORY_SYSTEM`, `STORY_MIXED_LABEL`); the rest of the macro still says "MixedEv Jet".
+"OO", "pp", "Mix. Jet" and "Rand. Jet" are story constants (`STORY_SYSTEM`, `STORY_MIXED_LABEL`, `STORY_RANDOM_LABEL`); the rest of the macro still says "MixedEv Jet" and "Rand Jet".
 
 ##### What can be compared, and what needs $\kappa$
 
@@ -1878,7 +1917,17 @@ even in $\eta_{\rm Jet}$: one at the centre, smallest at the edges. A true ring 
 - With jets in $|\eta|<0.6$ and $P_R=0.2$: $c\simeq0.88$ over 10 or 30 slices, and 0.91 over 2, whose coarser bins dilute $p_1$. Both match the bin-level formula to $0.002$.
 - With jets in $|\eta|<0.5$ and $P_R=0.1$: $c$ runs from 0.81 in the outer slices to 1.00 in the central ones, matching $1-\alpha^2p_1^2/6$ to three decimals. The $\cos2\varphi_{\rm AEE}$ term is $-7\%$ to $-14\%$ of $P_R$.
 
-Both are far from $\langle n_z^2\rangle+(1-3\pi^2/32)\langle n_T^2\rangle\simeq0.60$, the value if every candidate were conditioned on separately. The second term needs only the profiles already fitted; the first needs the response vs $\varphi_{\rm AEE}$ and $\eta_{\rm Proxy}$, the TODO above.
+Both are far from $\langle n_z^2\rangle+(1-3\pi^2/32)\langle n_T^2\rangle\simeq0.60$, the value if every candidate were conditioned on separately. Neither term needs more than the profile itself. Since $3\langle u^2\rangle_b=k\langle R^2\rangle_b$, the response is $k$ times the equal-weight mean of the variance of $R$ within the bins,
+
+$$c=r_0=\frac{\alpha^2}{3}\,\overline{{\rm Var}_b(R)},$$
+
+note 27's $r_0$. A `TProfile` keeps what it needs (the sum of $w\,y^2$ per bin), and `Note27Checks/Response/` draws it. For a perfect detector it is $1-\tfrac{\alpha^2}{6}(p_1^2+q_1^2)$: the form above, with the cosine below.
+
+**The fitted constant against the Fourier constant.** The fit weighs the bins by their errors, that is by the population, $1+A_{\rm pop}\sin\varphi_{\rm AEE}+B\cos\varphi_{\rm AEE}$ with $A_{\rm pop}=2\langle\sin\varphi_{\rm AEE}\rangle$ and $B=2\langle\cos\varphi_{\rm AEE}\rangle$ over the slice's candidates. The unweighted mean of the bin means, the Fourier constant $c_0$, weighs them alike. For a profile $c_0+s_1\sin\varphi_{\rm AEE}+q_1\cos\varphi_{\rm AEE}+c_2\cos2\varphi_{\rm AEE}$, the normal equations give, at first order in $B$ (note 27),
+
+$$p_0=c_0+\frac{A_{\rm pop}^2}{4-2A_{\rm pop}^2}\,c_2+\frac{B}{2-A_{\rm pop}^2}\,q_1 .$$
+
+The fit removes the population products of the harmonics it fits, and keeps those of the harmonics it does not. The last term is a welcome one. The helicity efficiency (HEE) enters $c_0$ as $-\tfrac12Bq_1$: $B$ is largely the HEE seen in $\varphi_{\rm AEE}$, and $q_1=\tfrac{3\pi}{4\alpha}\langle\sin\chi\tanh\eta_\Lambda\rangle$ is its partner in the profile. The sine-only fit keeps $+\tfrac12Bq_1$, so its $p_0$ is blind to the HEE at first order. A fit with a free $\cos\varphi_{\rm AEE}$ term returns $c_0$ and lets the HEE back in, so it serves as a diagnostic (`Note27Checks/CosineTerm/`), never as the estimator. Both vanish under east-west balance, where $q_1=0$.
 
 ##### The opening-angle leak into $p_0$
 
@@ -1903,7 +1952,7 @@ What follows from it:
 
 ##### The line through the points
 
-Plot 5 fits $p_0=C_0+C_1\,p_1$ to each sample's bins, with $\sigma_{y,i}$ the Hesse error of $p_0$ and $\sigma_{x,i}$ the Minos error of $p_1$. With Gaussian errors on both coordinates, orthogonal-distance regression minimises
+Plot 5 fits $p_0=C_0+C_1\,p_1$ to each sample's bins, with $\sigma_{y,i}$ and $\sigma_{x,i}$ the errors of $p_0$ and $p_1$ from the sine fit. With Gaussian errors on both coordinates, orthogonal-distance regression minimises
 
 $$\sum_i\left[\frac{(x_i-u_i)^2}{\sigma_{x,i}^2}+\frac{(y_i-C_0-C_1u_i)^2}{\sigma_{y,i}^2}\right]$$
 
@@ -1911,15 +1960,83 @@ over the line and the unknown true abscissae $u_i$. The sum is quadratic in each
 
 $$\chi^2=\sum_i\frac{(y_i-C_0-C_1x_i)^2}{\sigma_{y,i}^2+C_1^2\,\sigma_{x,i}^2}.$$
 
-This is the effective-variance $\chi^2$ that ROOT's graph fit uses whenever a graph has $x$ errors. For a straight line it **is** orthogonal-distance regression, not an approximation to it (it approximates it only for a curved function, which it linearises at each $x_i$). Its minimum keeps $n-2$ degrees of freedom, so $\chi^2/{\rm ndf}$ still tests the model and sets the PDG scale. ROOT projects the $x$ interval through the function, which for a line uses the mean of the two Minos errors. The $p_0$-$p_1$ covariance within each sine fit is neglected: the constant and the odd sine are nearly orthogonal over the symmetric $\varphi_{\rm AEE}$ axis.
+This is the effective-variance $\chi^2$ that ROOT's graph fit uses whenever a graph has $x$ errors. For a straight line it **is** orthogonal-distance regression, not an approximation to it (it approximates it only for a curved function, which it linearises at each $x_i$). Its minimum keeps $n-2$ degrees of freedom, so $\chi^2/{\rm ndf}$ still tests the model and sets the PDG scale. The $p_0$-$p_1$ covariance within each sine fit is neglected here: the constant and the odd sine are nearly orthogonal over the symmetric $\varphi_{\rm AEE}$ axis, and for the population-weighted fit their correlation is $-A_{\rm pop}/\sqrt2\approx+0.06$ (note 27). The fits of `Note27Checks/P0VsP1Curve/` include it.
 
 What $C_0$ adds to plot 3 is set by the normal equations of the fit. With weights $w_i$, $C_0=\bar y_w-C_1\,\bar x_w$. Since $p_1$ is odd in $\eta_{\rm Jet}$, $\bar x_w=0$ whenever the weights are symmetric between $\pm\eta$, and then $C_0$ equals plot 3's inverse-variance mean, with the same error. The leak is odd too, so that mean is already free of it **by symmetry**. The line frees $C_0$ of it **by construction**, which still holds where the symmetry fails (an offset $z_{\rm vtx}$ or an A/C difference makes $\bar x_w\neq0$). It also gives $\chi^2/{\rm ndf}$ without the odd trend that inflates plot 3's, and the slope $C_1=\kappa a$ as a measurement in its own right. A toy with $a=0.5$ over eight slices gives the same value and error both ways, with $\chi^2/{\rm ndf}$ going from $409.5/7$ for the constant to $6.3/6$ for the line.
 
-If the points curve, the model may only be extended by odd functions of $p_1$ (a $C_3\,p_1^3$ term, say). Anything even in $p_1$, such as $p_1^2$ or $|p_1|$, is even in $\eta_{\rm Jet}$, and nothing could tell it apart from a ring.
+**The points curve, and a ring is what bends them.** The constant sees a ring with the response $c=r_0$, which falls with $p_1^2$ ([above](#what-the-sine-p_0-measures)). With $q_1=0$ and even fakes $E$ that do not depend on $\eta_{\rm Proxy}$ (note 27),
+
+$$p_0=C_0+C_1\,p_1+C_2\,p_1^2,\qquad C_0=P_R+E,\qquad C_2=-\frac{\alpha^2}{6}\,P_R .$$
+
+The curvature is small next to the leaks, which is why the points look like a line, but it is as large as the signal itself: a line through them returns an intercept low by about $P_R\tfrac{\alpha^2}{6}\langle p_1^2\rangle_w$, a few per cent with the jets and tens of per cent with the leading particles. Plot 5 keeps the line for now, and `Note27Checks/P0VsP1Curve/` fits the parabola and its constrained form ([below](#note27checks----the-checks-of-note-27)). Dividing each $p_0$ by its $r_0$ first does not help: it straightens the signal and bends the leak and the even fakes instead. Anything else even in $p_1$ is even in $\eta_{\rm Jet}$ too, so an even fake that grows towards the edges like $p_1^2$ fakes the curvature. Only odd functions of $p_1$ (a $C_3\,p_1^3$ term, say) can be added without assumptions.
 
 ##### The pair symmetrization, precisely
 
 `SymmetrizationQA/` averages each slice with its mirror, $\tfrac12[y(+\eta)+y(-\eta)]$, with equal weights whatever the statistics of the two sides. That average is the even part of $y(\eta)$, identically: nothing is reweighted, and the odd part is removed exactly. Whether the odd part is the whole fake is a separate statement. Under $M_z$ ($\vec B$ is axial and normal to that mirror, so it survives it), a true ring is even in $\eta_{\rm Jet}$ for a symmetric collision system and parity-conserving production, while a fake is odd **only if the whole setup is $M_z$-symmetric**: the detector, the $z_{\rm vtx}$ distribution and the populations inside each slice. An A/C difference or an offset $z_{\rm vtx}$ gives the fake an even part, which the average keeps and only a control removes (the mixed events, as far as they reproduce it). It can also give a true ring an odd part, through an $M_z$-asymmetric response, which the average then removes along with the fake. So an odd trend in $p_0(\eta)$ is always detector-made, but the symmetrised $p_0$ is fake-free only as far as $M_z$ holds. The half-differences show the odd part; the even part of the fake shows only against the mixed events.
+
+##### `Note27Checks/` -- the checks of note 27
+
+```
+ProofOfConcept/StreamlinedStory/<Selection>/<Species>/<Proxy>/SineFitQA/<System>/Note27Checks/
+    CosineTerm/Canvas_q1VsEta              q1 of the fit with the cosine, each sample's chi2 against zero in its label
+    CosineTerm/Canvas_SideTermVsEta        p0 - c0, against B q1/(2 - A_pop^2)
+    CosineTerm/Canvas_BVsEta               B = 2<cos phi_AEE> of the candidates
+    Response/Canvas_r0VsEta                r0 from the profile spread, against the perfect detector's
+    P0VsP1Curve/Canvas_p0VsP1_<Sample>     the line, the parabola and the constrained fit, their numbers beside the frame
+    P0VsP1Curve/Canvas_C0Comparison        the intercepts, and their in-peak Data - control against plot 4
+    PopulationRatio/Canvas_RatioVsEta      (<R> - c0)/p1, against A_pop/2
+    PopulationRatio/Canvas_ApopVsEta       A_pop = 2<sin phi_AEE>, a constant fitted per sample
+```
+
+Every check of note 27 that the existing outputs allow, in one place: the full ring, the main view's samples (Data and its control, Mix. Jet or Rand. Jet, InPeak and OutOfPeak, and in `RandomJet/` the mixed events beside them), and the main fits of plot 3. Each slice's profile is read once (`Note27SliceOf`), over the bins its fit uses. A prediction is drawn beside its measurement as an X of the same colour and fill, without an error bar: it shares its error with the measurement (the side term, through $q_1$) or carries a far smaller one ($A_{\rm pop}/2$, the perfect detector's $r_0$). The measured $r_0$ has none either, since the spread of a bin's candidates is known far better than any constant it multiplies here.
+
+**The cosine term.** The fit $p_0+p_1\sin\varphi_{\rm AEE}+q_1\cos\varphi_{\rm AEE}$ (`kSineCosineModel`, in closed form) returns $q_1=\tfrac{3\pi}{4\alpha}\langle\sin\chi\tanh\eta_\Lambda\rangle$, zero under east-west balance and expected zero in mixed events, and its constant is the Fourier constant $c_0$ ([What the sine $p_0$ measures](#what-the-sine-p_0-measures)). The difference of the two constants, $p_0-c_0$, measures the side term directly, against its prediction $Bq_1/(2-A_{\rm pop}^2)$ with $A_{\rm pop}$ and $B$ of the slice's candidates. Its error is exact,
+
+$$\mathrm{Var}(p_0-c_0)=\mathrm{Var}(c_0)-\mathrm{Var}(p_0),$$
+
+because both fits are linear in the same bin means with the same weights, and the sine-only one is nested in the other. With $X=[X_r\,|\,x_c]$ and ${\rm cov}(y)=W^{-1}$, the covariance of the two estimates is $(X_r^{\rm T}WX_r)^{-1}X_r^{\rm T}WX\,(X^{\rm T}WX)^{-1}$, and $X_r^{\rm T}WX\,(X^{\rm T}WX)^{-1}$ only selects the shared parameters, so ${\rm cov}(p_0,c_0)=\mathrm{Var}(p_0)$. The measurement and its prediction share $q_1$, so their agreement tests the population weighting of the fit, not the noise. In toys with $B=0.15$ and $q_1=0.05$, the measured side term is $3.848\times10^{-3}$ against a predicted $3.846\times10^{-3}$, and its error matches the toys' spread.
+
+**The response.** $r_0=\tfrac{\alpha^2}{3}\overline{{\rm Var}_b(R)}$, from the sums of $w$, $wy$ and $wy^2$ that a `TProfile` keeps per bin (`ProfileFitBins`, made unbiased with $N_{\rm eff}/(N_{\rm eff}-1)$), with the family's $\alpha^2$ (`PocCell::k`$\,=\alpha^2/3$). Projections of profiles add those sums as they are, so the spread survives the macro's projections of the $(\varphi_{\rm AEE},\eta_{\rm Proxy},{\rm mass})$ map exactly (checked to $10^{-15}$). Against it stands the perfect detector's $1-\tfrac{\alpha^2}{6}(p_1^2+q_1^2)$, with the amplitudes of the fit with the cosine, which toys with isotropic decays reproduce to $10^{-4}$. Where the two part, the detector has changed the response, and the variance form is the one to use.
+
+**$p_0$ against $p_1$.** Three fits over each sample's slices (`FitNote27Curve`), with the error of $p_1$ and the covariance of $p_0$ and $p_1$ in each slice, through the effective variance
+
+$$V_i=\sigma_{p_0,i}^2+s_i^2\,\sigma_{p_1,i}^2-2\,s_i\,{\rm cov}_i(p_0,p_1),\qquad s_i=\frac{dp_0}{dp_1}\Big|_i .$$
+
+| Fit | Model | $s$ | What it reads |
+|---|---|---|---|
+| line | $C_0+C_1p_1$ | $C_1$ | the intercept of plot 5, with the covariance |
+| parabola | $C_0+C_1p_1+C_2p_1^2$ | $C_1+2C_2p_1$ | $C_2/C_0$ against $-\alpha^2/6$ for a ring alone (zero for even fakes alone), and $P_R=-6C_2/\alpha^2$ |
+| constrained | $C_1p_1+P_R\,r_0+E_0$ | $C_1$ | $P_R$ and $E_0$, with $r_0$ measured per slice, and their correlation |
+
+Each model is linear in its coefficients, so each step is a linear fit with the weights $1/V_i$ of the step before, from $1/\sigma_{p_0}^2$ on, until no coefficient moves by more than $10^{-6}$ of its error. The steps reweight rather than differentiate $V_i$, so the result is not the exact minimum of the $\chi^2$ with $V_i$ in it, but the slopes are of order $10^{-2}$ and the difference is small: toys with the leading particles' amplitudes ($|p_1|$ up to 2.3) put it within $0.05\,\sigma$, with unbiased pulls of unit spread for all three fits. The constrained fit tells $P_R$ from a flat $E_0$ only through the variation of $r_0$ across the slices, so the two are strongly anticorrelated, and the correlation is shown. Neither it nor the parabola removes even fakes that vary like $r_0$ ([The line through the points](#the-line-through-the-points)). Each fit's numbers carry PDG-scaled errors where its $\chi^2/{\rm ndf}>1$, said next to its $\chi^2$. A toy with an injected ring, $P_R=0.03$, gives $P_R=0.030\pm0.008$ from both the parabola and the constrained fit, and $C_2/C_0=-0.093\pm0.019$ against $-0.094$.
+
+`Canvas_C0Comparison` sets each sample's three intercepts side by side ($C_0$, or $P_R+E_0$: the level where $p_1=0$ and $r_0=1$), and their in-peak Data $-$ control (Mix. Jet, or Rand. Jet in `RandomJet/`) next to plot 4's condensed $\Delta p_0$. All are PDG-scaled, and each difference is in quadrature, as for every Data $-$ Mix. Jet.
+
+**The population ratio.** By the Parseval identity of note 27, in each slice $\langle R\rangle=c_0+\tfrac12A_{\rm pop}\,p_1+\tfrac12Bq_1+\dots$, so where $A_{\rm pop}$ is the same in every slice, the ratio $(\langle R\rangle-c_0)/p_1$ is flat at $A_{\rm pop}/2$, and the $\tanh$ of $\langle R\rangle(\eta_{\rm Proxy})$ is the sine's amplitude times a constant. $\langle R\rangle$ is the plain mean over the same bins, and $c_0$ and $p_1$ come from the fit with the cosine. The ratio is drawn only where $|p_1|\geq2\sigma$, since near zero it is $0/0$. Its error has two parts, at first order:
+
+- the bin means at fixed yields, which are independent, with $\langle R\rangle-c_0$ and $p_1$ both linear in them;
+- the yields' own multinomial fluctuation, which moves $\langle R\rangle$ by the spread of the bin means between the bins, $\sum_i(n_i/N)(y_i-\langle R\rangle)^2/N$, and leaves $c_0$ and $p_1$ alone (a linear fit of a model that holds in every bin is unbiased whatever its weights).
+
+The second part dominates, and $A_{\rm pop}/2$ shares it: the two agree more closely than the ratio's error bar, which is there to judge flatness. In toys the two parts together reproduce the spread of the ratio, as $2\sigma(\sin\varphi_{\rm AEE})/\sqrt N$ does that of $A_{\rm pop}$. `Canvas_ApopVsEta` tests the flatness on $A_{\rm pop}$ directly, with a constant per sample.
+
+Two limits. Note 27 asks for $A_{\rm pop}$ against $\eta_\Lambda$, which these slices cannot give: it needs a $(\varphi_{\rm AEE},\eta_\Lambda)$ count map from the consumer. And a ring changes the yields as well (note 27, "A polarization acts like an efficiency"): in a toy with $P_R=0.03$, $A_{\rm pop}$ was no longer flat in $\eta_{\rm Proxy}$ ($\chi^2/{\rm ndf}=3.9$ for a constant), so with a ring in the data the flatness tests more than the detector.
+
+##### `RandomJet/` -- the same story against random directions
+
+`RandomJet/` is the whole story again for the Default event selection, with random proxy directions as the control in place of the mixed events (`applyProxyDistortion`'s `forceRandJet`: isotropic in solid angle, then gated in $\eta$ like a jet). Its files carry `_forceRandJet` (`POC_RANDJET_TAG`) where the mixed events carry `_MixedEventProxies`: `ConsumerResults_<family>[_useRingZ]_forceRandJet_maxCent50.root` in OO, the same without the centrality tag in pp. Its odd columns are Rand. Jet, and every "Data $-$ Mix. Jet" reads "Data $-$ Rand. Jet". The single-borrow mixed events ride along as a **comparison** in `SineFitQA/` and `SineFitQA_Clean/`, never in plots 1 to 5: one more series on every parameter canvas, Data $-$ Mix. Jet beside Data $-$ Rand. Jet on `Canvas_DeltaR0VsEta` and `Canvas_DeltaR0`, and a third curve on `Canvas_EvenPartVsAbsEta`. A cell is drawn only where the OO random-direction file of its ring definition exists, since without it the folder would only repeat `Default/` (counted), and the selection takes its look from the `_forceRandJet` entry of `sysVariations` (warned and skipped without it). `EQD/` stays the Default selection's.
+
+**What it shows.** A random direction $\hat t$ is drawn independently of the $\Lambda$s, from a distribution symmetric under $\hat t\to-\hat t$: the half-turn $\varphi\to\varphi+\pi$ together with $\eta\to-\eta$, which leaves the uniform azimuth and the symmetric $\eta$ gate unchanged. And $\hat n=\hat t\times\vec p_\Lambda/|\hat t\times\vec p_\Lambda|$ flips with $\hat t$. Two consequences follow. Both are exact in expectation, and **both hold for any detector**, since the acceptance acts on the $\Lambda$ and its decay, never on $\hat t$:
+
+- **Integrated, or differential in any variable of the $\Lambda$ alone**: $E[\hat n\,|\,\Lambda]=0$ for every $\Lambda$, so $E[R\,|\,\Lambda,\hat p^*]=\tfrac{3}{\alpha}\,\hat p^*\cdot E[\hat n\,|\,\Lambda]=0$, and likewise for $R_z$, since $n_z$ flips too. The Rand. Jet columns of plots 1 and 2 vanish, and Data $-$ Rand. Jet is the data itself.
+- **Differential in $\eta_{\rm Proxy}$**: the directions of the slice at $-\eta$ are the half-turns of those at $+\eta$, drawn with the same probability for the same $\Lambda$s. $\varphi_{\rm AEE}$ belongs to the $\Lambda$ and its decay and does not change, while $R$ changes sign, so the profile $R(\varphi_{\rm AEE})$ of one slice is minus that of its mirror, bin by bin, populations included. The sine's $p_0$ and $p_1$ are therefore both **exactly odd** in $\eta_{\rm Proxy}$, and the even part of Rand. Jet's $R_0$ is zero, slice pair by slice pair.
+
+So Rand. Jet carries the kinematic sine of every slice, of the size of the data's (the toy of note 27 reproduced it with jets independent of the $\Lambda$s), and none of the even part. **Data $-$ Rand. Jet keeps the data's even part whole**: on `Canvas_EvenPartVsAbsEta` its curve lies on the data's. What it does subtract is an odd part, which the pair symmetrization and the line through `P0VsP1/` remove anyway, and which is not even the data's own odd part, since random directions have no near-side correlation with the $\Lambda$s.
+
+**What the mixed events remove instead.** A borrowed jet is not symmetric under $\hat t\to-\hat t$ at fixed $\Lambda$: it comes from the same mixing bin ($z_{\rm vtx}$, centrality, proxy $p_{\rm T}$), so its $\eta$ follows the event class, as the $\Lambda$s' $\eta$ does. That shared dependence gives the mixed events an even part, the share of the data's even part that the event class carries, which Data $-$ Mix. Jet removes and no random direction can. What neither removes is the share carried by the correlation of the own jet with its $\Lambda$s, in $\eta$ and on the near side in azimuth (note 26, "What mixing does not remove", and note 27, "What Data $-$ Mix measures").
+
+**What it is good for.** Random directions are therefore no subtraction baseline for the differentially fitted $R$. They are a null reference, and a closure test of the chain: their even part must vanish whatever the detector does, so an even part of Rand. Jet inconsistent with zero points at the slicing, the mirroring, or an $\eta$ gate that is not symmetric, never at the physics.
+
+> **TODO.** Point to the note section that derives the even part of each reference (own, borrowed, rotated and random jets), once it is written.
 
 #### `EQD/` -- the qualifying-exam set
 
@@ -1930,9 +2047,10 @@ ProofOfConcept/EQD/<Species>/<Proxy>/
     Canvas_3_SummaryRCorrected_OO         the three estimates, OO
     Canvas_4_SummaryRCorrected_OOAndPp    the same frame, with pp beside OO
     PurityCorrectedQA/                    plot 4 over each system's peak purity (QA only)
+    Rz/                                   the same set for R_z, and R against R_z (below)
 ```
 
-The set shown at the qualifying exam (Exame de Qualificacao de Doutorado): the Default selection's full ring, for every species and proxy. No number in it is new. Every value is the story's own, from the same single-borrow files (`DrawStoryIntegrated`, `DrawStorySineP0`), so the two folders cannot disagree.
+The set shown at the qualifying exam (Exame de Qualificacao de Doutorado): the Default selection's full ring and, in `Rz/`, its $R_z$, for every species and proxy. No number in it is new. Every value is the story's own, from the same single-borrow files (`DrawStoryIntegrated`, `DrawStorySineP0`), so the two folders cannot disagree.
 
 - **Plots 1 and 2** are plot 1 of the story, one system each. Zero is not forced into the frame, which zooms onto the points: for the full ring it is no reference anyway, since every level carries the acceptance fake. pp's windows are named after pp's own edges, which match OO's unless the run warned otherwise.
 - **Plots 3 and 4** set three estimates side by side, each system against its own baselines, over the value/sigma strip. Nothing is ever subtracted across systems.
@@ -1947,18 +2065,45 @@ The y axis reads $\langle R\rangle_{\rm Corrected}$: the baseline-subtracted rin
 
 **The build-up.** Plot 4 is plot 3 with pp added, two steps of one slide, so OO's points must not move between them. Horizontally they do not: `DrawPocPanels` keeps a value's slot even when it is empty, so plot 3 passes pp as missing and OO sits at the left slot of every column in both. Vertically they would, since both ranges (values and pulls) follow what is drawn, so `PocPanel::frameVals` holds values that enter the ranges without being drawn, and plot 3 gets pp's there. A key at the top left tells the systems apart by a plain circle, filled for OO and open for pp. Its height would move the frame too, so plot 3 lists OO alone but keeps the room of both rows (`PocPanelLook::keyRows`). The looks are the story's colours, one per estimate (the data's black, the mixed events' red, pp's azure), each with its own marker shape, filled for OO and open for pp.
 
-**Sized for slides.** The four main canvases take half the default left margin, and plots 3 and 4 also larger column labels, y title and pad title, with the note at the bottom right (room is kept for it under the points, as for the boxes at the top). These are a `PocPanelLook` of their own; every other canvas keeps the defaults.
+**Sized for slides.** The main canvases take half the default left margin, and the summaries (plots 3, 4, 7, 8 and 9) also larger column labels, y title and pad title, with the note at the bottom right (room is kept for it under the points, as for the boxes at the top). These are a `PocPanelLook` of their own; every other canvas keeps the defaults.
 
 **`PurityCorrectedQA/`** divides plot 4 by each system's bin-counting purity, $f_S=(N_P-s\,N_B)/N_P$ (`PocPurityPeak`), both values in the note. For the first column the division is exactly the sideband subtraction, $(R_P-R_B)/f_S=R_S-R_B$. The error adds the relative errors in quadrature, ignoring the counts that $f_S$ shares with the means. It brings OO and pp closer to one scale (the responses still differ), for reading magnitudes, not for showing.
+
+##### `Rz/` -- the same set for $R_z$, and $R$ against $R_z$
+
+```
+ProofOfConcept/EQD/<Species>/<Proxy>/Rz/
+    Canvas_5_IntegratedRz_OO              <R_z> of OO Data and Mix. Jet OO, InPeak and OutOfPeak
+    Canvas_6_IntegratedRz_pp              the same for pp
+    Canvas_7_SummaryRzCorrected_OO        the two integrated estimates, OO
+    Canvas_8_SummaryRzCorrected_OOAndPp   the same frame, with pp beside OO
+    PurityCorrectedQA/                    plot 8 over each system's peak purity (QA only)
+    Canvas_9_SummaryRVsRz_OOAndPp         both rings' integrated estimates over their own responses
+```
+
+Plots 5 to 8 are plots 1 to 4 for $R_z$, from the story's plot 2, numbered on so that no canvas shares a name with the full ring's. Two things differ. Plots 5 and 6 keep zero in the frame: $R_z$'s fake is nearly zero by construction ([Why it is cleaner](#why-it-is-cleaner)), so zero is where the mixed events should sit. And the summaries hold the two integrated estimates only, since the sine is not fitted for $R_z$: $\langle R_z\rangle$ is kinematically flat in $\varphi_{\rm AEE}$ ([What is expected to vanish](#what-is-expected-to-vanish-and-what-is-not)). Their Data $-$ Mix. Jet column is in quadrature, as for the full ring, with $R_z$'s own per-$\Lambda$ correlation in place of $\langle\cos\zeta\rangle$ ([What to expect](#what-to-expect)).
+
+**Plot 9** sets the two rings side by side on the only scale where they can agree: each integrated estimate of plots 4 and 8 over its own data's in-peak response, the [Corrections/](#corrections----kappa-and-the-corrected-ring) inversion as in the summaries,
+
+$$P=\frac{R_P-R_X}{3\langle uv\rangle_P-k\,R_PR_X},\qquad k=\begin{cases}\alpha^2/3 & R\\ 0 & R_z,\end{cases}$$
+
+with $X$ the sideband or the in-peak mixed events, and $3\langle uv\rangle_P=\kappa_z\langle n_z^2\rangle_P$ for $R_z$. The response must be the full one. $R_z/\langle n_z^2\rangle$ alone is its $\kappa_z=1$ shortcut, and against the raw $\Delta R$ it would leave both $\kappa_z$ and the full ring's $k\,R_PR_X$ in the comparison, the latter about $0.1$ at a fake of $0.8$. Both rings are filled on the same $\Lambda$s in the same windows, so one $f_S$ dilutes them alike: the y axis reads $P_R$ diluted by $f_S$, and there is no purity twin. There is no sine column either: $R_z$ has none, and the sine's response is known only slice by slice ($r_0$, `Note27Checks/Response/`), not for the condensed constant. In each column, each system's full ring stands beside its $R_z$, in the ring definitions' colours (grey and red, as in `Corrections/`), circles for $R$ and squares for $R_z$, filled for OO and open for pp.
+
+Even with the responses divided out, the two agree only under a condition on the ring itself. For an aligned ring $\vec P=P_R\,\hat n$, per candidate $E[R]=P_R$ and $E[R_z]=P_z\,n_z=P_R\,n_z^2$, so
+
+$$\frac{\langle R_z\rangle}{\langle n_z^2\rangle}=\frac{\langle P_R\,n_z^2\rangle}{\langle n_z^2\rangle},\qquad\text{against}\qquad\langle R\rangle=\langle P_R\rangle .$$
+
+$R_z$ weighs the ring amplitude by $n_z^2=\sin^2\theta_\Lambda\sin^2\chi$, and the two agree where $P_R$ does not vary like that weight, i.e. where the ring has no quadrupole in $\chi$ aligned with the beam (`LongitudinalRing.tex`). A gap between the two rings on plot 9 is therefore a residual of either fake, or that quadrupole: the plot alone cannot tell which.
 
 ### `PerV0Subtraction/` -- the paired subtraction and the error it saves
 
 ```
 PerV0Subtraction/<Family>/<Proxy>/{Integrated, VsMass, VsProxyPt, VsCentrality, VsEtaLambda}/
-    Canvas_ErrorGain_*           g = sigma_paired/sigma_indep
-    Canvas_Correlation_*         rho, beside <cos zeta> of the mixed events
-    Canvas_Subtraction_*         <D> with sigma_paired (Integrated/: also with sigma_indep)
-    Canvas_PopulationShift_*     <R>_Data - <R_own>, FakePairings only
+    Canvas_ErrorGain_*               g = sigma_paired/sigma_indep
+    Canvas_Correlation_*             rho, beside its isotropic-decay prediction (mixed events)
+    Canvas_Subtraction_*             <D> with sigma_paired (Integrated/: also with sigma_indep)
+    Canvas_PopulationShift_*         <R>_Data - <R_own>, FakePairings only
+    Canvas_TrueRingContamination_*   the fraction of a true ring the mixed events carry, mixed events only
 ```
 
 Reads the consumer's `PerV0Subtraction/<Proxy>/`, booked only in the files of a proxy distortion. There $D=R_{\rm own}-R_{\rm dist}$ is filled V0 by V0, so its profile error already carries the $-2\,\mathrm{Cov}(R_{\rm own},R_{\rm dist})$ that a quadrature sum of two separate runs leaves out. The distorted ring is not booked again: each object pairs entry by entry with its `Ring/<Proxy>/` counterpart in the same file.
@@ -1979,13 +2124,21 @@ $g$ is what the pairing alone buys, on one fixed set of candidates: below one wh
 
 #### What to expect
 
-For the full ring and a decay close to isotropic, $E[(\hat p^*\!\cdot\hat a)(\hat p^*\!\cdot\hat b)]=\tfrac13\,\hat a\cdot\hat b$ for any two unit vectors, so per $\Lambda$
+Every ring is a projection, $R=\frac{3}{\alpha}\,\hat p^*\!\cdot\vec e$, with $\vec e=\hat n$ for the full ring, $n_z\hat z$ for $R_z$ and $n_z\hat z_T$ for $R_z^T$, and the own and distorted rings of one $\Lambda$ share its $\hat p^*$. For a decay close to isotropic, $E[(\hat p^*\!\cdot\vec a)(\hat p^*\!\cdot\vec b)]=\tfrac13\,\vec a\cdot\vec b$ for any two vectors, so per $\Lambda$
 
-$$\mathrm{Cov}(R_{\rm own},R_{\rm dist})=\frac{3}{\alpha^2}\cos\zeta,\qquad\mathrm{Var}(R)=\frac{3}{\alpha^2},\qquad\text{hence}\qquad\rho=\langle\cos\zeta\rangle,$$
+$$\mathrm{Cov}(R_{\rm own},R_{\rm dist})=\frac{3}{\alpha^2}\,\vec e\cdot\vec e\,',\qquad\mathrm{Var}(R)=\frac{3}{\alpha^2}\,|\vec e|^2,\qquad\text{hence}\qquad\rho=\frac{\langle\vec e\cdot\vec e\,'\rangle}{\sqrt{\langle|\vec e|^2\rangle\langle|\vec e\,'|^2\rangle}} .$$
 
-with $\cos\zeta=\hat n_{\rm own}\cdot\hat n_{\rm dist}$, which `EventMixingQA/RingOverlap/<Proxy>/pCosZeta*` books for the mixed events. `Canvas_Correlation` draws the two side by side. The acceptance makes the decay anisotropic (that anisotropy is the fake itself), so $\rho$ may leave $\langle\cos\zeta\rangle$ at that level. For the longitudinal rings the same argument gives a ratio of $n_z$ moments that nothing books, so the overlay is drawn for the full ring only.
+For the full ring $|\hat n|=|\hat n'|=1$, and $\rho=\langle\cos\zeta\rangle$ with $\cos\zeta=\hat n_{\rm own}\cdot\hat n_{\rm dist}$. For $R_z$ it is $\rho_z=\langle n_zn_z'\rangle/\sqrt{\langle n_z^2\rangle\langle n_z'^2\rangle}$ ([The longitudinal rings' overlap](#the-longitudinal-rings-overlap)). `EventMixingQA/RingOverlap/<Proxy>/` books both for the mixed events, and `Canvas_Correlation` draws the prediction beside the measured $\rho$. For $R_z^T$ every moment would carry $|\hat z_T|^2=\sin^2\theta_\Lambda$, which is not booked, so its prediction is a counted skip. The acceptance makes the decay anisotropic (that anisotropy is the fake itself), so $\rho$ may leave its prediction at that level.
 
 The toy of the design discussion gives $\rho\simeq10^{-4}$ for the mixed events, hence $g\simeq1$: pairing buys nothing there, and quadrature was already right. A smudged proxy (0.02 rad) gives $\rho\simeq0.999$ and $g\simeq0.03$, a perpendicular one $\rho\simeq0$. The $\langle\cos\zeta\rangle$ of the mixed events grows with the proxy $p_{\rm T}$, which is why the differential folders exist.
+
+#### The true-ring contamination
+
+`Canvas_TrueRingContamination` reads the same overlap as a mean. Under the ansatz $\vec P=A\,\hat n_{\rm own}$ of a true ring anchored on the own jet (note 26), a ring sees $A\,\hat n_{\rm own}\cdot\vec e$ per candidate: $A$ in data and $A\cos\zeta$ in the mixed events for the full ring, $A\,n_z^2$ and $A\,n_zn_z'$ for $R_z$ and $R_z^T$ alike. The fraction of the true ring that the mixed events carry, and that Data $-$ MixedEv therefore subtracts, is
+
+$$\lambda=\frac{\langle\hat n_{\rm own}\cdot\vec e\,'\rangle}{\langle\hat n_{\rm own}\cdot\vec e\rangle}=\langle\cos\zeta\rangle\ \ \text{(full ring)},\qquad\lambda_z=\frac{\langle n_zn_z'\rangle}{\langle n_z^2\rangle}\ \ (R_z,\ R_z^T).$$
+
+$\lambda$ is a bias on the signal, where $\rho$ is about the error bars. The two share their numerator and coincide for the full ring, so there this canvas repeats the overlay of `Canvas_Correlation`: drawn anyway, it keeps one canvas with one meaning in every family. Only the mixed-event columns have it, so the integrated canvas lists those alone, without a redux twin. Both ratios take the numerator's standard error over the denominator, which [The longitudinal rings' overlap](#the-longitudinal-rings-overlap) shows to be safe. The canvas reuses this folder's reader, so it needs `doPerV0SubtractionQA` besides `doEventMixingQA`; a file without the folder is counted.
 
 #### Closures
 

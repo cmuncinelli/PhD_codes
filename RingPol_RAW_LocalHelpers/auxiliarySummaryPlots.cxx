@@ -45,6 +45,9 @@
 #include "TPaveText.h"
 #include "TPaveStats.h"
 #include "TGraphAsymmErrors.h"
+#include "TMatrixDSym.h" // The closed-form sine fit: normal equations and covariance (FitFixedScale)
+#include "TVectorD.h"
+#include "TDecompChol.h"
 #include <functional> // std::function, for the subset-selection predicates
 #include <cctype>     // std::isalnum, for canvas-safe names
 #include "TStyle.h"
@@ -107,6 +110,7 @@ struct LongitudinalRing {
     std::string fileTag;      // "_useRingZ": right after the family in the consumer config and file names
     std::string symbolSuffix; // "_{z}": appended to the ring symbol in display text
     std::string shortName;    // "Rz": used in canvas names
+    bool nzMomentsGiveRho;    // The n_z moments of EventMixingQA/RingOverlap/ give its isotropic-decay rho (R_z, not R_z^T: see the README)
 };
 
 struct FamilyConfig {
@@ -1541,52 +1545,232 @@ void DrawComparisonCanvas(const std::vector<ProfileBundle>& inputBundles,
 // Helper 3.5: constant-plus-odd fits (tanh of the eta dependence, sine of the AEE angle)
 // ---------------------------------------------------------
 
-/// @brief The odd functions of the models below, as evaluated in C++ (the seeding projection).
+/// @brief The odd functions of the models below, as evaluated in C++ (the seeding projection and the closed form).
 double PocOddTanh(double x) { return std::tanh(x); }
 double PocOddSin(double x) { return std::sin(x); }
 
 /**
- * @brief A model f(x) = p0 + p1 g(p2 x) with g odd: a constant plus an odd function of a scaled x.
+ * @brief A model f(x) = p0 + p1 g(p2 x) with g odd: a constant plus an odd function of a scaled x, and optionally a
+ *        cosine q1 cos(x), which is not odd.
  *
- * Every such model is exactly invariant under (p1, p2) -> (-p1, -p2), p0 untouched, which is what lets one fitter
- * serve them all (see OddPlusConstantFitter). The odd function, the starting scale and the range allowed to p2 differ.
+ * Two kinds, fitted differently:
+ *  - Free scale: p2 is a parameter, so the model is non-linear and Minuit fits it (OddPlusConstantFitter). Every such
+ *    model is exactly invariant under (p1, p2) -> (-p1, -p2), p0 untouched, which is what lets one fitter serve them all.
+ *  - Fixed scale: p2 = 1, not a parameter. The model is then linear in its parameters, and its fit has an exact solution
+ *    in closed form (FitFixedScale). Only these can take the cosine.
  */
-struct OddPlusConstantModel {
-    std::string name;          // "tanh", "sine": canvas titles and log messages
+struct ProfileFitModel {
+    std::string name;          // "tanh", "sine", ...: canvas titles and log messages
     std::string oddFunction;   // As written in a TF1 formula: "TMath::TanH", "TMath::Sin"
-    double (*odd)(double);     // The same function in C++, for the seeding projection
-    double p1Seed, p2Seed;     // Fallback amplitude (when the projection cannot be formed) and starting scale
-    double p2Min, p2Max;       // Range allowed to p2; p2Max <= p2Min leaves it free (then canonicalised onto p2 > 0)
+    std::string latexFunction; // As written in TLatex: "tanh", "sin"
+    double (*odd)(double);     // The same function in C++
+    double p1Seed, p2Seed;     // Free scale: fallback amplitude (when the projection cannot be formed) and starting scale
+    double p2Min, p2Max;       // Free scale: range allowed to p2; p2Max <= p2Min leaves it free (then canonicalised onto p2 > 0)
+    bool fixedScale;           // p2 = 1, not fitted: solved in closed form
+    bool withCosine;           // Adds q1 cos(x) (fixed scale only)
 };
 // R(eta_Proxy): p2 free, its seed from the orders of magnitude of the Toy Model fits.
-const OddPlusConstantModel kTanhModel = {"tanh", "TMath::TanH", &PocOddTanh, 1.0e-2, 0.5, 0., 0.};
-// R(phi_AEE): p2 confined to [0, 2]. On N bins over a full period, sin(p2 x) with p2 = N +/- 1 coincides with -/+sin(x)
-// at every bin centre, so a free frequency lands on such aliases (IMPROVE, which goes looking for other minima, did so
-// routinely). Keeping p2 positive also puts the whole sign of the modulation in p1, which may then be negative.
-const OddPlusConstantModel kSineModel = {"sine", "TMath::Sin", &PocOddSin, 1.0e-2, 1.0, 0., 2.};
+const ProfileFitModel kTanhModel = {"tanh", "TMath::TanH", "tanh", &PocOddTanh, 1.0e-2, 0.5, 0., 0., false, false};
+// R(phi_AEE), the main fit: the sine of phi_AEE is kinematic, and its frequency is 1 exactly, whatever the detector
+// (note 27). With p2 fixed the fit is linear in p0 and p1.
+const ProfileFitModel kSineModel = {"sine", "TMath::Sin", "sin", &PocOddSin, 0., 1., 0., 0., true, false};
+// R(phi_AEE) with the frequency free: the main fit until note 27, now the QA of the fixed one (FreeFrequencyQA/). p2 is
+// confined to [0, 2]. On N bins over a full period, sin(p2 x) with p2 = N +/- 1 coincides with -/+sin(x) at every bin
+// centre, so a free frequency lands on such aliases (IMPROVE, which goes looking for other minima, did so routinely).
+// Keeping p2 positive also puts the whole sign of the modulation in p1, which may then be negative.
+const ProfileFitModel kSineFreeModel = {"free-frequency sine", "TMath::Sin", "sin", &PocOddSin, 1.0e-2, 1.0, 0., 2., false, false};
+// R(phi_AEE) with q1 cos(phi_AEE) added: the diagnostic of note 27 (Note27Checks/). Its constant is the Fourier constant
+// c0, which lets the helicity efficiency back in, so it is never the estimator (note 27, "The side terms").
+const ProfileFitModel kSineCosineModel = {"sine + cosine", "TMath::Sin", "sin", &PocOddSin, 0., 1., 0., 0., true, true};
 
-/// @brief The TF1 formula of a model, with named parameters, so a fit box shows "p0", "p1" and "p2".
-std::string FormulaOf(const OddPlusConstantModel& model) {
-    return "[p0]+[p1]*" + model.oddFunction + "([p2]*x)";
+/// @brief The TF1 formula of a model, with named parameters, so a fit box shows "p0", "p1", "p2" and "q1".
+std::string FormulaOf(const ProfileFitModel& model) {
+    std::string formula = "[p0]+[p1]*" + model.oddFunction + (model.fixedScale ? "(x)" : "([p2]*x)");
+    if (model.withCosine) formula += "+[q1]*TMath::Cos(x)";
+    return formula;
 }
 
-/// @brief Outcome of one constant-plus-odd fit. Errors are magnitudes, already "sign-canonicalised".
-struct OddPlusConstantFitResult {
-    bool   hasParameters = false; // The minimiser returned parameters at all (drawable, even when not converged)
+/// @brief A model in TLatex, for the notes of the canvases: "p_{0} + p_{1} sin(x)", or "p_{0} + p_{1} sin[p_{2} (x)]"
+///        with a free scale.
+/// @param offset The offset's name (the presentation canvases call it R_{0}).
+std::string ModelLatex(const ProfileFitModel& model, const std::string& x, const std::string& offset = "p_{0}") {
+    std::string text = offset + " + p_{1} " + model.latexFunction + (model.fixedScale ? "(" + x + ")" : "[p_{2} (" + x + ")]");
+    if (model.withCosine) text += " + q_{1} cos(" + x + ")";
+    return text;
+}
+
+/// @brief Outcome of one fit of a ProfileFitModel. Errors are magnitudes, already "sign-canonicalised".
+struct ProfileFitResult {
+    bool   hasParameters = false; // The fit returned parameters at all (drawable, even when not converged)
     bool   valid = false;         // Fit converged with a usable covariance and at least one degree of freedom
-    int    status = -1;           // The fit status, for the log when it did not converge
+    int    status = -1;           // The fit status, for the log when it did not converge (0 for the closed form)
     double entries = 0.0;
     double chi2 = 0.0;
     int    ndf = 0;
     double p0 = 0.0, p0Low = 0.0, p0High = 0.0; // Offset: the x-even part of R
     double p0Hesse = 0.0;                        // Symmetric (parabolic) error of p0: the weight of every Delta p0 average
     double p1 = 0.0, p1Low = 0.0, p1High = 0.0; // Amplitude of the x-odd part (signed)
-    double p2 = 0.0, p2Low = 0.0, p2High = 0.0; // Scale of the x-odd part (slope for tanh, frequency for sine), > 0
+    double p1Hesse = 0.0;                        // Symmetric (parabolic) error of p1
+    double cov01 = 0.0;                          // Covariance of p0 and p1 (its sign follows p1's canonicalisation)
+    double p2 = 1.0, p2Low = 0.0, p2High = 0.0; // Scale of the x-odd part (slope for tanh, frequency for sine), > 0. A fixed
+                                                 // scale keeps the 1, with no error: it is not a measurement
+    double q1 = 0.0, q1Error = 0.0;             // Cosine amplitude (models with the cosine only)
+};
+
+/// @brief One bin of a profile as its chi2 fit uses it: centre, mean of R, weight 1/error^2, and the candidates behind it.
+struct ProfileFitBin {
+    double x, y, w;
+    double entries;  // Sum of the fill weights: the number of candidates, as the consumer fills without weights
+    double variance; // Var_b(R) of the bin's candidates, unbiased (times N_eff/(N_eff - 1))
 };
 
 /**
- * @brief Fits p0 + p1 g(p2 x) to one profile and returns the parameters; with an output directory, also writes the
- *        annotated canvas.
+ * @brief The bins of a profile that TProfile::Fit's chi2 uses: those with entries and a non-zero error, at their centres.
+ * The variance comes from the sums a TProfile keeps per bin (of w, w y and w y^2), which projections of profiles add up
+ * as they are: it is the spread of R itself, not the error of the bin's mean.
+ */
+std::vector<ProfileFitBin> ProfileFitBins(const TProfile* prof) {
+    std::vector<ProfileFitBin> bins;
+    const TArrayD* sumWY2 = prof->GetSumw2(); // For a profile: sum of w y^2 per bin
+    for (int i = 1; i <= prof->GetNbinsX(); ++i) {
+        const double e = prof->GetBinError(i);
+        const double sumW = prof->GetBinEntries(i);
+        if (sumW <= 0. || e <= 0.) continue;
+        const double mean = prof->GetBinContent(i);
+        const double nEff = prof->GetBinEffectiveEntries(i);
+        double variance = sumWY2->At(i) / sumW - mean * mean;
+        if (nEff > 1.) variance *= nEff / (nEff - 1.);
+        bins.push_back({prof->GetXaxis()->GetBinCenter(i), mean, 1. / (e * e), sumW, variance});
+    }
+    return bins;
+}
+
+/// @brief A weighted linear least-squares solution: the parameters, their covariance, and the chi2 at the minimum. Plain
+///        vectors, so it copies and assigns like a value (a TMatrixDSym refuses assignment between shapes).
+struct LinearFit {
+    bool valid = false;
+    std::vector<double> theta;
+    std::vector<std::vector<double>> cov; // [j][k]
+    double chi2 = 0.;
+    int ndf = 0;
+};
+
+/**
+ * @brief Weighted linear least squares, in closed form. For a model linear in its parameters, f(x) = sum_j theta_j b_j(x),
+ *        the chi2 = sum_i w_i (y_i - sum_j theta_j b_j(x_i))^2 is exactly quadratic in theta, and its minimum solves the
+ *        normal equations
+ *     A theta = c,   A_jk = sum_i w_i b_j(x_i) b_k(x_i),   c_j = sum_i w_i b_j(x_i) y_i,
+ *        with covariance A^-1 (half the inverse Hessian of the chi2). Both come from one Cholesky decomposition of A, the
+ *        method of ROOT's TLinearFitter (the fit TProfile::Fit runs on a "++" formula); written out so it can be read.
+ * @param basis basis[i][j] = b_j(x_i): one row per point, every row as long as theta.
+ * @return valid when the points leave at least one degree of freedom and A is positive definite.
+ */
+LinearFit SolveLinear(const std::vector<std::vector<double>>& basis, const std::vector<double>& y,
+                      const std::vector<double>& w) {
+    LinearFit out;
+    if (basis.empty()) return out;
+    const int nPar = static_cast<int>(basis.front().size());
+    out.ndf = static_cast<int>(basis.size()) - nPar;
+    if (out.ndf < 1) {
+        out.ndf = 0;
+        return out;
+    }
+    // Step 1: the normal equations. A is symmetric, so both of its triangles are set from one sum
+    TMatrixDSym a(nPar);
+    TVectorD theta(nPar); // Holds c, then the solution
+    for (int j = 0; j < nPar; ++j) {
+        double sumC = 0.;
+        for (size_t i = 0; i < basis.size(); ++i) sumC += w[i] * basis[i][j] * y[i];
+        theta(j) = sumC;
+        for (int k = 0; k <= j; ++k) {
+            double sumA = 0.;
+            for (size_t i = 0; i < basis.size(); ++i) sumA += w[i] * basis[i][j] * basis[i][k];
+            a(j, k) = sumA;
+            a(k, j) = sumA;
+        }
+    }
+    // Step 2: solve A theta = c and invert A, both through one Cholesky decomposition
+    TDecompChol cholesky(a);
+    TMatrixDSym inverse(nPar);
+    if (!cholesky.Decompose() || !cholesky.Solve(theta) || !cholesky.Invert(inverse)) return out;
+    out.theta.assign(theta.GetMatrixArray(), theta.GetMatrixArray() + nPar);
+    out.cov.assign(nPar, std::vector<double>(nPar));
+    for (int j = 0; j < nPar; ++j)
+        for (int k = 0; k < nPar; ++k) out.cov[j][k] = inverse(j, k);
+    // Step 3: the chi2 at the solution
+    for (size_t i = 0; i < basis.size(); ++i) {
+        double fit = 0.;
+        for (int j = 0; j < nPar; ++j) fit += out.theta[j] * basis[i][j];
+        out.chi2 += w[i] * (y[i] - fit) * (y[i] - fit);
+    }
+    out.valid = true;
+    return out;
+}
+
+/// @brief A fixed-scale model laid out on a profile: its fitted bins (ProfileFitBins), with one basis row each,
+///        (1, g(x)) or (1, g(x), cos(x)), and their means and weights, as SolveLinear takes them.
+struct FixedScaleDesign {
+    std::vector<ProfileFitBin> bins;
+    std::vector<std::vector<double>> basis;
+    std::vector<double> y, w;
+};
+
+FixedScaleDesign FixedScaleDesignOf(const TProfile* prof, const ProfileFitModel& model) {
+    FixedScaleDesign design;
+    design.bins = ProfileFitBins(prof);
+    for (const ProfileFitBin& bin : design.bins) {
+        design.basis.push_back({1., model.odd(bin.x)});
+        if (model.withCosine) design.basis.back().push_back(std::cos(bin.x));
+        design.y.push_back(bin.y);
+        design.w.push_back(bin.w);
+    }
+    return design;
+}
+
+/**
+ * @brief Fits a fixed-scale model, p0 + p1 g(x) [+ q1 cos(x)], to one profile by weighted least squares, in closed form.
+ *
+ * With p2 fixed the model is linear in (p0, p1 [, q1]), and SolveLinear gives its exact minimum and covariance. MIGRAD
+ * and HESSE converge to exactly this on the same chi2: a quadratic chi2 has one minimum and an exactly parabolic shape,
+ * so its Hesse errors are exact, and Minos, which maps the shape, returns the same symmetric errors. Nothing is lost by
+ * solving it directly, and there is no seed, no convergence, and no failure mode short of too few bins. At least one
+ * degree of freedom also makes A positive definite for these bases: three distinct centres in one period never share a
+ * value of sin(x), nor of the pair (sin(x), cos(x)).
+ *
+ * The bins are those of TProfile::Fit's chi2 (ProfileFitBins). Evaluating the sine at the bin centres puts its finite-bin
+ * factor, sin(w/2)/(w/2) for bins of width w (0.9984 for 32 bins over a period), into p1 (and q1), as the Minuit fits
+ * did; p0 is unaffected.
+ * @return valid when the bins leave at least one degree of freedom (status 0); otherwise no parameters, as a failed fit.
+ */
+ProfileFitResult FitFixedScale(TProfile* prof, const ProfileFitModel& model) {
+    ProfileFitResult out;
+    if (!prof || !model.fixedScale) return out;
+    out.entries = prof->GetEntries();
+    const FixedScaleDesign design = FixedScaleDesignOf(prof, model);
+    const LinearFit fit = SolveLinear(design.basis, design.y, design.w);
+    out.ndf = fit.ndf;
+    if (!fit.valid) return out;
+    out.chi2 = fit.chi2;
+    out.hasParameters = true;
+    out.valid = true;
+    out.status = 0;
+    out.p0 = fit.theta[0];
+    out.p0Hesse = std::sqrt(fit.cov[0][0]);
+    out.p0Low = out.p0High = out.p0Hesse;
+    out.p1 = fit.theta[1];
+    out.p1Hesse = std::sqrt(fit.cov[1][1]);
+    out.p1Low = out.p1High = out.p1Hesse;
+    out.cov01 = fit.cov[0][1];
+    if (model.withCosine) {
+        out.q1 = fit.theta[2];
+        out.q1Error = std::sqrt(fit.cov[2][2]);
+    }
+    return out;
+}
+
+/**
+ * @brief Fits a free-scale model, p0 + p1 g(p2 x), to one profile and returns the parameters; with an output
+ *        directory, also writes the annotated canvas. Fixed-scale models are linear and go to FitFixedScale.
  *
  * Fit configuration, and why:
  *  - The offset p0 carries the x-even part of R and the odd function the x-odd one. On an axis symmetric about zero
@@ -1603,7 +1787,7 @@ struct OddPlusConstantFitResult {
  *    (Minos behaves badly against a boundary, and a limit at p2 >= 0 is hit whenever the distribution is flat).
  *    Fitting free and then flipping both signs when p2 < 0 removes the redundancy exactly, and leaves p1 carrying the
  *    sign of the slope. The asymmetric errors swap sides under that flip, which is handled below.
- *    p2 bounded (sine): see kSineModel. The bound is far from the fundamental, so Minos never meets it in practice.
+ *    p2 bounded (sine): see kSineFreeModel. The bound is far from the fundamental, so Minos never meets it in practice.
  *
  *  - Minos ("E"), which is worth its cost here specifically. For small p2*x both odd functions degenerate to
  *    p1*p2*x, so only the PRODUCT is constrained and the p1/p2 contour becomes a long curved valley.
@@ -1616,7 +1800,7 @@ struct OddPlusConstantFitResult {
  *    whatever "Q" says, and which hunted the sine aliases. The valley is handled instead by the seeding above and by
  *    Minuit2 at strategy 2 (set once in the main function), whose more careful Hessian is what IMPROVE was standing in
  *    for. "S" returns the full result object, and "N0" keeps the fit from attaching or drawing anything: the annotated
- *    canvas attaches the function itself (see the comment at the fit call), and OddPlusConstantCurve draws a result
+ *    canvas attaches the function itself (see the comment at the fit call), and ModelCurve draws a result
  *    on any other canvas.
  *
  * @param prof       Profile to fit. Empty bins carry zero error and are skipped by the chi2 method.
@@ -1627,14 +1811,14 @@ struct OddPlusConstantFitResult {
  * @note Bins are means with SEM errors, so a chi2 fit with those errors is the correct method here.
  *       A likelihood option would be wrong: these are not Poisson counts.
  */
-OddPlusConstantFitResult OddPlusConstantFitter(TProfile* prof,
-                                               const OddPlusConstantModel& model,
-                                               const ProfileConfig& profConfig,
-                                               const VariationConfig& varConfig,
-                                               const std::string& canvasName,
-                                               TDirectory* outDir) {
-    OddPlusConstantFitResult out;
-    if (!prof) return out;
+ProfileFitResult OddPlusConstantFitter(TProfile* prof,
+                                       const ProfileFitModel& model,
+                                       const ProfileConfig& profConfig,
+                                       const VariationConfig& varConfig,
+                                       const std::string& canvasName,
+                                       TDirectory* outDir) {
+    ProfileFitResult out;
+    if (!prof || model.fixedScale) return out; // A fixed scale leaves no [p2] in the formula: FitFixedScale fits those
 
     out.entries = prof->GetEntries();
 
@@ -1685,6 +1869,8 @@ OddPlusConstantFitResult OddPlusConstantFitter(TProfile* prof,
         out.p0Hesse = res->ParError(0); // p0 is nearly orthogonal to p1 and p2, so the parabolic error describes it well
         out.p1Low  = res->HasMinosError(1) ? std::abs(res->LowerError(1)) : res->ParError(1);
         out.p1High = res->HasMinosError(1) ? std::abs(res->UpperError(1)) : res->ParError(1);
+        out.p1Hesse = res->ParError(1);
+        out.cov01 = res->CovMatrix(0, 1);
         out.p2Low  = res->HasMinosError(2) ? std::abs(res->LowerError(2)) : res->ParError(2);
         out.p2High = res->HasMinosError(2) ? std::abs(res->UpperError(2)) : res->ParError(2);
         // Flipping a parameter's sign mirrors its error interval, so the low and high sides swap; the magnitudes
@@ -1692,6 +1878,7 @@ OddPlusConstantFitResult OddPlusConstantFitter(TProfile* prof,
         if (out.p2 < 0.0) {
             out.p1 = -out.p1;
             out.p2 = -out.p2;
+            out.cov01 = -out.cov01; // cov(p0, -p1)
             std::swap(out.p1Low, out.p1High);
             std::swap(out.p2Low, out.p2High);
         }
@@ -1805,10 +1992,14 @@ OddPlusConstantFitResult OddPlusConstantFitter(TProfile* prof,
 
 /// @brief A fitted curve, for drawing over a profile (caller owns it). Dashed when the fit did not converge, so an
 ///        unconverged result can still be seen next to the converged ones without being mistaken for one.
-TF1* OddPlusConstantCurve(const OddPlusConstantModel& model, const OddPlusConstantFitResult& fit,
-                          const std::string& name, double xLo, double xHi, int color) {
+TF1* ModelCurve(const ProfileFitModel& model, const ProfileFitResult& fit, const std::string& name, double xLo, double xHi,
+                int color) {
     TF1* f = new TF1(name.c_str(), FormulaOf(model).c_str(), xLo, xHi);
-    f->SetParameters(fit.p0, fit.p1, fit.p2);
+    // By name: which parameters the formula has depends on the model
+    f->SetParameter("p0", fit.p0);
+    f->SetParameter("p1", fit.p1);
+    if (!model.fixedScale) f->SetParameter("p2", fit.p2);
+    if (model.withCosine) f->SetParameter("q1", fit.q1);
     f->SetLineColor(color);
     f->SetLineStyle(fit.valid ? 1 : 2);
     f->SetLineWidth(2);
@@ -3006,8 +3197,8 @@ SigExtractPoint DrawSigExtractSystematics(FileCache& cache,
 // code path. Files are built from these tags, never matched against them, so "_useRingZ" being a prefix
 // of "_useRingZT" is harmless here (see IsLongitudinalSuffix for the one place that matches).
 const std::vector<LongitudinalRing> LONGITUDINAL_RINGS = {
-    {"RingZ",  "_useRingZ",  "_{z}",     "Rz"},   // R_z = P_z n_z
-    {"RingZT", "_useRingZT", "_{z}^{T}", "RzT"}}; // R_z^T = R_z minus its helicity term
+    {"RingZ",  "_useRingZ",  "_{z}",     "Rz",  true},   // R_z = P_z n_z
+    {"RingZT", "_useRingZT", "_{z}^{T}", "RzT", false}}; // R_z^T = R_z minus its helicity term
 
 // Display style of each longitudinal definition, shared by every cross-definition canvas so a definition looks the
 // same everywhere. Indexed like LONGITUDINAL_RINGS (modulo 2); the full ring is always kGray + 2 with marker 24.
@@ -3742,7 +3933,8 @@ void DrawCheapRingVsLongitudinal(FileCache& cache, TDirectory* fileRoot, const s
  *
  * Errors are first order, with the full derivative. The data and fake rings are separate consumer runs,
  * added in quadrature, although the mixed events reuse the data's Lambdas: their per-V0 correlation is
- * rho ~ <cos zeta>, measured at 1e-3 to 1e-4, so quadrature over-covers negligibly (PerV0Subtraction/ measures rho).
+ * rho ~ <cos zeta> (rho_z for the longitudinal rings), measured at 1e-3 to 1e-4 for the full ring, so quadrature
+ * over-covers negligibly (PerV0Subtraction/ measures rho).
  * The error of 3<u v> is propagated; its covariance with R_d is not -- there is no <R u v> profile. That is
  * safe: every term in it carries dP/dD = -P/D, so the dropped term is at most ~2 P sigma_D/sigma_R ~ 10^-3
  * of the leading one.
@@ -4319,9 +4511,14 @@ std::string PocCentralityLabel() {
 
 /// @brief Single-borrow mixed events. The tag sits right after the family and ring tags, before the selection tag.
 const std::string POC_MIXED_TAG = "_MixedEventProxies";
+/// @brief Random proxy directions (applyProxyDistortion's forceRandJet: isotropic, then gated in eta like a jet), in
+///        the mixed events' place in the file names. Only StreamlinedStory/'s RandomJet selection reads them.
+const std::string POC_RANDJET_TAG = "_forceRandJet";
 
-/// @brief One event selection: its output folder and its file tag (between the mixing tag and the centrality tag).
-struct PocSelection { std::string folder, tag; };
+/// @brief One event selection: its output folder, its file tag (between the control's tag and the centrality tag), and
+///        the control the data is set against, by its file tag: the mixed events everywhere but in StreamlinedStory/'s
+///        RandomJet selection (STORY_SELECTIONS).
+struct PocSelection { std::string folder, tag, controlTag = POC_MIXED_TAG; };
 const std::vector<PocSelection> POC_SELECTIONS = {{"Default", ""}, {"AnalysisCuts", "_analysisCuts"}};
 
 /// @brief (value, error). A negative error marks a missing value: never drawn, never parked at zero.
@@ -4335,7 +4532,8 @@ ValErr PocMean(const CandidateMoments& m) {
 
 /// @brief a - b for independent samples (disjoint candidates, or separate consumer runs): errors in quadrature.
 /// @note  Data - MixedEv also goes through here, although the mixed events reuse the data's Lambdas: their per-V0
-///        correlation, rho ~ <cos zeta> ~ 1e-3 to 1e-4 (PerV0Subtraction/ measures it), makes quadrature over-cover negligibly.
+///        correlation, rho ~ <cos zeta> ~ 1e-3 to 1e-4 (rho_z for the longitudinal rings; PerV0Subtraction/ measures it),
+///        makes quadrature over-cover negligibly.
 ValErr PocDiff(const ValErr& a, const ValErr& b) {
     if (a.second < 0. || b.second < 0.) return kPocMissing;
     return {a.first - b.first, std::hypot(a.second, b.second)};
@@ -4437,7 +4635,10 @@ bool LoadMassBinnedSample(FileCache& cache, const std::string& file, const std::
 
 /// @brief One (selection, family, ring definition, proxy) cell of ProofOfConcept/: its files, its formula and its labels.
 struct PocCell {
+    // mixedFile and ppMixedFile hold the selection's control: the mixed events, or the random directions in RandomJet
     std::string dataFile, mixedFile, ppFile, ppMixedFile; // Empty pp paths: no pp reference requested
+    // The single-borrow mixed events where they are not the control (RandomJet), as a comparison; empty otherwise
+    std::string comparisonFile, ppComparisonFile;
     std::string proxy;
     double k = 0.;       // alpha^2/3 for the full ring, 0 for the longitudinal rings (see CorrectRing)
     std::string ringSym; // "R", "R_{z}", ...: the y titles
@@ -4449,20 +4650,24 @@ struct PocCell {
  * @brief The files, formula and ring symbol of one (selection, family, ring definition) cell; the caller sets the proxy,
  *        the title head and the folder. Shared by ProofOfConcept/ and StreamlinedStory/, so both read the same files.
  *
- * Files: <consumerDir>/ConsumerResults_<family><ringTag>[_MixedEventProxies]<selectionTag><centralityTag><resampleTag>.root,
- * and the pp references <ppRefDir>/ConsumerResults_<family><ringTag>[_MixedEventProxies]<selectionTag><resampleTag>.root
- * (minimum bias), as the consumer configs are named.
- * @param resampleTag Only on the two mixed-event files: "" (single borrow) or MIXED_RESAMPLES_TAG.
+ * Files: <consumerDir>/ConsumerResults_<family><ringTag>[<controlTag>]<selectionTag><centralityTag><resampleTag>.root,
+ * and the pp references <ppRefDir>/ConsumerResults_<family><ringTag>[<controlTag>]<selectionTag><resampleTag>.root
+ * (minimum bias), as the consumer configs are named. The control's tag is the selection's (POC_MIXED_TAG but in
+ * RandomJet); where it is not the mixed events', their single-borrow files are the cell's comparison.
+ * @param resampleTag Only on the two control files: "" (single borrow) or MIXED_RESAMPLES_TAG.
  */
 PocCell PocMakeCell(const std::string& consumerDir, const std::string& ppRefDir, const PocSelection& sel,
                     const FamilyConfig& fam, const LongitudinalRing* lr, const std::string& resampleTag = "") {
     const std::string stem = "/ConsumerResults_" + fam.dataSuffix + (lr ? lr->fileTag : std::string());
+    const bool mixedIsControl = (sel.controlTag == POC_MIXED_TAG);
     PocCell cell;
     cell.dataFile  = consumerDir + stem + sel.tag + POC_CENTRALITY_TAG + ".root";
-    cell.mixedFile = consumerDir + stem + POC_MIXED_TAG + sel.tag + POC_CENTRALITY_TAG + resampleTag + ".root";
+    cell.mixedFile = consumerDir + stem + sel.controlTag + sel.tag + POC_CENTRALITY_TAG + resampleTag + ".root";
+    if (!mixedIsControl) cell.comparisonFile = consumerDir + stem + POC_MIXED_TAG + sel.tag + POC_CENTRALITY_TAG + ".root";
     if (!ppRefDir.empty()) { // Empty pp paths: no pp reference requested
         cell.ppFile      = ppRefDir + stem + sel.tag + ".root";
-        cell.ppMixedFile = ppRefDir + stem + POC_MIXED_TAG + sel.tag + resampleTag + ".root";
+        cell.ppMixedFile = ppRefDir + stem + sel.controlTag + sel.tag + resampleTag + ".root";
+        if (!mixedIsControl) cell.ppComparisonFile = ppRefDir + stem + POC_MIXED_TAG + sel.tag + ".root";
     }
     // Exact inversion for the full ring (k = alpha^2/3), linear for the longitudinal rings (k = 0)
     cell.k       = lr ? 0. : fam.alphaSq / 3.;
@@ -4507,7 +4712,8 @@ void DrawPocCategorical(const std::vector<std::string>& labels, const std::vecto
  * The money plot sets the data's mass peak against the three places a ring should not be: the combinatorial background
  * (the sideband), and the mass peaks of the mixed events and of pp. Its differences are all from Data InPeak:
  *   InPeak - OutOfPeak         disjoint regions: quadrature is exact
- *   InPeak: Data - MixedEv     same Lambdas, per-candidate correlation <cos zeta> ~ 1e-3: quadrature (see the slice fits)
+ *   InPeak: Data - MixedEv     same Lambdas, per-candidate correlation <cos zeta> ~ 1e-3 (rho_z for R_z): quadrature
+ *                              (see the slice fits)
  *   InPeak: Data - pp          separate systems: quadrature is exact
  * Its KappaEff panel: Data InPeak - OutOfPeak, InPeak Data - MixedEv, and the cheap pp subtraction InPeak Data - pp,
  * all three with the data's in-peak response: what subtracting each baseline would give. All of them keep the
@@ -5077,7 +5283,8 @@ void DrawPocAeeMassMosaics(FileCache& cache, TDirectory* fileRoot, const PocCell
 // -------------------------------------------------------------------------------------------------
 // ProofOfConcept slice fits: constant-plus-odd fits per slice, the fitted samples side by side
 // -------------------------------------------------------------------------------------------------
-// AEE/RingVsPhiAEE/  R(phi_AEE) in eta_Proxy slices, sine fits (p0 + p1 sin(p2 x)), parameters vs eta_Proxy
+// AEE/RingVsPhiAEE/  R(phi_AEE) in eta_Proxy slices, sine fits (p0 + p1 sin(x), the frequency fixed to 1, see
+//                    kSineModel), parameters vs eta_Proxy; FreeFrequencyQA/ the same with p0 + p1 sin(p2 x), compared
 // EtaFits/Integrated R(eta_Proxy) over every phi_AEE, tanh fits (p0 + p1 tanh(p2 x)), one point per sample
 // EtaFits/VsPhiAEE/  R(eta_Proxy) in phi_AEE slices, tanh fits, parameters vs phi_AEE
 // Every fit is on one mass region of one file (PocFitGroup), from the consumer's ...VsMassRegion bookings: the OO group
@@ -5086,11 +5293,12 @@ void DrawPocAeeMassMosaics(FileCache& cache, TDirectory* fileRoot, const PocCell
 // slices). The fitted candidates are those of the peak window or the sideband alone, so every Delta p0 is diluted by
 // the peak's purity, as the InPeak differences are.
 // Parameter differences (Reference - Control) are drawn for p0 only: p0 is close to the plain mean of the profile and
-// decouples from the odd part, while p2 is unconstrained wherever p1 is consistent with zero.
+// decouples from the odd part, while a free p2 is unconstrained wherever p1 is consistent with zero.
 // Errors of a difference: the samples are disjoint (pp, the sideband) or share Lambdas whose per-candidate R are nearly
 // uncorrelated (MixedEv: the correlation is <n.n'> = <cos zeta>, measured at 1e-3 to 1e-4), so the two fits are treated
 // as independent. Every p0 and Delta p0 carries the symmetric (Hesse) error of p0: p0 hardly correlates with p1 and p2,
-// so its Minos sides are nearly equal, and a symmetric error is what the constant fits below can weight with.
+// so its Minos sides are nearly equal, and a symmetric error is what the constant fits below can weight with. (The
+// fixed-frequency sine is a linear fit, whose errors are symmetric and exact: see FitFixedScale.)
 // Condensing: each p0, Delta p0 and p1 series gets a constant fitted across the slices (the inverse-variance weighted
 // mean, in closed form, see PocFitConstant); p1 with the mean of its two Minos sides. SymmetrizationQA/ repeats it on
 // the pair averages (slice and mirror slice), which cancel any part odd in the sliced axis exactly, whatever the
@@ -5160,7 +5368,8 @@ struct PocSlice {
     int first = 0, last = 0; // Bins of the sliced axis, inclusive
     double lo = 0., hi = 0.;
     std::string label;
-    bool shown = true;       // Drawn on its own (Overlay/, PerSlice/); every slice is fitted and condensed either way
+    bool shown = true;       // Drawn on its own (Overlay/, PerSlice/); every fitted slice is condensed either way
+    bool fitted = true;      // Fitted and condensed; false for a slice drawn for display only (see PocEtaSlices)
 };
 
 /// @brief The same slices of one system: one profile per slice (nullptr where absent or empty).
@@ -5187,13 +5396,13 @@ bool PocOccupiedRange(const TProfile* prof, double& lo, double& hi) {
 
 /// @brief p2 is drawn only where p1 is at least 2 sigma from zero (the error on the side of zero): elsewhere p2 is
 ///        unconstrained, and its formally valid error carries no information.
-bool PocScaleIsConstrained(const OddPlusConstantFitResult& f) {
+bool PocScaleIsConstrained(const ProfileFitResult& f) {
     const double errTowardZero = (f.p1 > 0.) ? f.p1Low : f.p1High;
     return std::abs(f.p1) >= 2. * errTowardZero;
 }
 
 /// @brief p0 of a minus p0 of b, with the symmetric (Hesse) errors in quadrature (see the block comment above).
-ValErr PocP0Difference(const OddPlusConstantFitResult& a, const OddPlusConstantFitResult& b) {
+ValErr PocP0Difference(const ProfileFitResult& a, const ProfileFitResult& b) {
     return {a.p0 - b.p0, std::hypot(a.p0Hesse, b.p0Hesse)};
 }
 
@@ -5481,31 +5690,37 @@ void DrawPocAsymSeries(const std::vector<PocAsymSeries>& series, double xLo, dou
 
 
 /// @brief One fit result per (system, slice), indexed [system][slice].
-using PocSliceFitTable = std::vector<std::vector<OddPlusConstantFitResult>>;
+using PocSliceFitTable = std::vector<std::vector<ProfileFitResult>>;
 
-/// @brief Fits every slice of every system with one model (fit only, nothing drawn). A system without that slice keeps
-///        an invalid result. Kept apart from the drawing so one set of fits can be drawn in several views.
-PocSliceFitTable PocFitSlices(const std::vector<PocSystemSlices>& systems, size_t nSlices, const OddPlusConstantModel& model,
-                              const std::string& stem) {
+/// @brief Fits every fitted slice of every system with one model (fit only, nothing drawn): in closed form for a fixed
+///        scale (FitFixedScale), by Minuit otherwise. A system without that slice, and a display-only slice, keep an
+///        invalid result. Kept apart from the drawing so one set of fits can be drawn in several views.
+PocSliceFitTable PocFitSlices(const std::vector<PocSystemSlices>& systems, const std::vector<PocSlice>& slices,
+                              const ProfileFitModel& model, const std::string& stem) {
     const ProfileConfig pc{};
-    PocSliceFitTable fits(systems.size(), std::vector<OddPlusConstantFitResult>(nSlices));
+    PocSliceFitTable fits(systems.size(), std::vector<ProfileFitResult>(slices.size()));
     for (size_t s = 0; s < systems.size(); ++s)
-        for (size_t k = 0; k < nSlices; ++k)
-            if (TProfile* prof = systems[s].profiles[k]) // No output directory; the name only has to be unique among live functions
-                fits[s][k] = OddPlusConstantFitter(prof, model, pc, systems[s].cfg,
-                                                   Form("fitPoc_%s_%zu_%zu", stem.c_str(), s, k), nullptr);
+        for (size_t k = 0; k < slices.size(); ++k) {
+            TProfile* prof = systems[s].profiles[k];
+            if (!prof || !slices[k].fitted) continue;
+            // No output directory; the name only has to be unique among live functions
+            fits[s][k] = model.fixedScale ? FitFixedScale(prof, model)
+                                          : OddPlusConstantFitter(prof, model, pc, systems[s].cfg,
+                                                                  Form("fitPoc_%s_%zu_%zu", stem.c_str(), s, k), nullptr);
+        }
     return fits;
 }
 
 /**
  * @brief Draws the fits of every slice of every system (PocFitSlices) and writes: PerSlice/Canvas_<stem>SliceXX (the
- *        systems with their fitted curves, for the shown slices, if writePerSlice), Canvas_{p0,p1,p2,RedChi2}Vs<stem>
- *        (one series per system, every slice) and Canvas_p0DiffVs<stem> (Reference - each control), the p0 and Delta p0
- *        canvases with a constant fitted per series. SymmetrizationQA/ holds the same two on the pair averages
- *        (Canvas_*_Symmetrized, constant fitted over |x|) and their odd parts (Canvas_*_OddPart, p1's included, constant
- *        fitted). systems[0] is the reference of the differences.
+ *        systems with their fitted curves, for the shown slices, if writePerSlice; a display-only slice without curves),
+ *        Canvas_{p0,p1,RedChi2}Vs<stem> (one series per system, every fitted slice), Canvas_p2Vs<stem> for a free scale,
+ *        and Canvas_p0DiffVs<stem> (Reference - each control), the p0 and Delta p0 canvases with a constant fitted per
+ *        series. SymmetrizationQA/ holds the same two on the pair averages (Canvas_*_Symmetrized, constant fitted over
+ *        |x|) and their odd parts (Canvas_*_OddPart, p1's included, constant fitted). systems[0] is the reference of the
+ *        differences.
  * @return The condensed p0 and p1 of every system and Delta p0 of every control, plain, symmetrised and odd part
- *         (empty fits where a series has no value), always over every slice.
+ *         (empty fits where a series has no value), always over every fitted slice.
  *
  * @param fits              [system][slice], aligned with systems.
  * @param fitXTitle         x title of the fitted profiles (the axis within a slice).
@@ -5516,7 +5731,7 @@ PocSliceFitTable PocFitSlices(const std::vector<PocSystemSlices>& systems, size_
  */
 PocSliceFitSummary DrawPocSliceFits(TDirectory* fileRoot, const std::string& dirPath, const std::string& head, const std::string& stem,
                       const std::vector<PocSlice>& slices, const std::vector<PocSystemSlices>& systems,
-                      const PocSliceFitTable& fits, const OddPlusConstantModel& model, const std::string& fitXTitle,
+                      const PocSliceFitTable& fits, const ProfileFitModel& model, const std::string& fitXTitle,
                       const std::string& sliceXTitle, const std::string& yTitle, bool curveOnOccupied,
                       bool writePerSlice = true) {
     const size_t nS = slices.size(), nSys = systems.size();
@@ -5531,8 +5746,11 @@ PocSliceFitSummary DrawPocSliceFits(TDirectory* fileRoot, const std::string& dir
             if (!prof) continue;
             const auto& f = fits[s][k];
             VariationConfig cfg = systems[s].cfg;
-            if (f.valid)
-                cfg.legendLabel += Form(": p_{0}=%.2e, p_{1}=%.2e, p_{2}=%.3g", f.p0, f.p1, f.p2);
+            if (!slices[k].fitted) // Drawn to be looked at; its own fitted slices are the ones it merges
+                cfg.legendLabel += ": not fitted";
+            else if (f.valid)
+                cfg.legendLabel += Form(": p_{0}=%.2e, p_{1}=%.2e", f.p0, f.p1) +
+                                   (model.fixedScale ? std::string() : std::string(Form(", p_{2}=%.3g", f.p2)));
             else if (f.hasParameters) // Drawn dashed, and left out of the parameter canvases
                 cfg.legendLabel += Form(": not converged (status %d)", f.status);
             else
@@ -5540,7 +5758,7 @@ PocSliceFitSummary DrawPocSliceFits(TDirectory* fileRoot, const std::string& dir
             bundles.push_back({prof, cfg});
             double lo = prof->GetXaxis()->GetXmin(), hi = prof->GetXaxis()->GetXmax();
             if (f.hasParameters && (!curveOnOccupied || PocOccupiedRange(prof, lo, hi)))
-                curves.push_back(OddPlusConstantCurve(model, f, Form("fPoc_%s_%zu_%zu", stem.c_str(), s, k), lo, hi, cfg.color));
+                curves.push_back(ModelCurve(model, f, Form("fPoc_%s_%zu_%zu", stem.c_str(), s, k), lo, hi, cfg.color));
         }
         if (bundles.empty()) continue;
         DrawComparisonCanvas(bundles, Form("Canvas_%sSlice%02zu", stem.c_str(), k),
@@ -5569,7 +5787,7 @@ PocSliceFitSummary DrawPocSliceFits(TDirectory* fileRoot, const std::string& dir
             p1Vals[s][k] = {f.p1, 0.5 * (f.p1Low + f.p1High)};
             p0[s].points.push_back({x, w, f.p0, f.p0Hesse, f.p0Hesse});
             p1[s].points.push_back({x, w, f.p1, f.p1Low, f.p1High});
-            if (PocScaleIsConstrained(f)) p2[s].points.push_back({x, w, f.p2, f.p2Low, f.p2High});
+            if (!model.fixedScale && PocScaleIsConstrained(f)) p2[s].points.push_back({x, w, f.p2, f.p2Low, f.p2High});
         }
         if (s == 0) continue; // Data - Data is zero by construction
         std::vector<ValErr> d(nS, kPocMissing);
@@ -5602,8 +5820,9 @@ PocSliceFitSummary DrawPocSliceFits(TDirectory* fileRoot, const std::string& dir
     DrawPocAsymSeries(p0, xLo, xHi, "Canvas_p0Vs" + stem, fitName + ": p0 (offset), constant fitted per series", fileRoot,
                       dirPath, sliceXTitle, "p0", true, p0Fits);
     DrawPocAsymSeries(p1, xLo, xHi, "Canvas_p1Vs" + stem, fitName + ": p1 (amplitude)", fileRoot, dirPath, sliceXTitle, "p1", true);
-    DrawPocAsymSeries(p2, xLo, xHi, "Canvas_p2Vs" + stem, fitName + ": p2 (scale; only where |p1| #geq 2#sigma)", fileRoot,
-                      dirPath, sliceXTitle, "p2", false);
+    if (!model.fixedScale) // A fixed scale would only draw its 1 in every slice
+        DrawPocAsymSeries(p2, xLo, xHi, "Canvas_p2Vs" + stem, fitName + ": p2 (scale; only where |p1| #geq 2#sigma)", fileRoot,
+                          dirPath, sliceXTitle, "p2", false);
     DrawPocAsymSeries(chi2, xLo, xHi, "Canvas_RedChi2Vs" + stem, fitName + ": #chi^{2}/ndf", fileRoot, dirPath, sliceXTitle,
                       "#chi^{2}/ndf", false);
     if (!p0Diff.empty())
@@ -5671,6 +5890,59 @@ PocSliceFitSummary DrawPocSliceFits(TDirectory* fileRoot, const std::string& dir
     return summary;
 }
 
+/**
+ * @brief FreeFrequencyQA/: the sine fits with the frequency fixed (p2 = 1, the main fit) set against those with it free
+ *        (kSineFreeModel), slice by slice, one series per system:
+ *   Canvas_DeltaChi2Vs<stem>  chi2(p2 = 1) - chi2(p2 free). The fixed model is the free one at p2 = 1, so this is the
+ *                             likelihood-ratio test of p2 = 1: distributed as a chi2 with one degree of freedom where
+ *                             p2 = 1 holds (mean 1 per slice), and negative only where the free fit stopped short of its
+ *                             minimum. Each series' sum over its slices, whose mean is their number, in its label.
+ *   Canvas_p0ShiftVs<stem>    p0(p2 = 1) - p0(p2 free), in units of the fixed fit's error of p0
+ *   Canvas_p1ShiftVs<stem>    the same for p1
+ * The shifts carry no error bars: both fits share every candidate, so their difference is known far better than either
+ * error, and the canvases only ask how far, in the main fit's own errors, freeing p2 moves a parameter. Slices where
+ * both fits converged only.
+ */
+void DrawPocFrequencyComparison(TDirectory* fileRoot, const std::string& dirPath, const std::string& head,
+                                const std::string& stem, const std::vector<PocSlice>& slices,
+                                const std::vector<PocSystemSlices>& systems, const PocSliceFitTable& fixedFits,
+                                const PocSliceFitTable& freeFits, const std::string& sliceXTitle) {
+    if (slices.empty()) return;
+    std::vector<PocAsymSeries> deltaChi2, p0Shift, p1Shift;
+    for (size_t s = 0; s < systems.size() && s < fixedFits.size() && s < freeFits.size(); ++s) {
+        const VariationConfig& cfg = systems[s].cfg;
+        PocAsymSeries chi2Series{cfg, {}}, p0Series{PocRelabel(cfg, cfg.legendLabel), {}}, p1Series{PocRelabel(cfg, cfg.legendLabel), {}};
+        double sum = 0.;
+        int nSlices = 0;
+        for (size_t k = 0; k < slices.size(); ++k) {
+            const ProfileFitResult& fixedFit = fixedFits[s][k];
+            const ProfileFitResult& freeFit = freeFits[s][k];
+            if (!fixedFit.valid || !freeFit.valid) continue;
+            const double x = 0.5 * (slices[k].lo + slices[k].hi), w = slices[k].hi - slices[k].lo;
+            const double delta = fixedFit.chi2 - freeFit.chi2;
+            chi2Series.points.push_back({x, w, delta, 0., 0.});
+            sum += delta;
+            ++nSlices;
+            if (fixedFit.p0Hesse > 0.) p0Series.points.push_back({x, w, (fixedFit.p0 - freeFit.p0) / fixedFit.p0Hesse, 0., 0.});
+            if (fixedFit.p1Hesse > 0.) p1Series.points.push_back({x, w, (fixedFit.p1 - freeFit.p1) / fixedFit.p1Hesse, 0., 0.});
+        }
+        chi2Series.cfg = PocRelabel(cfg, cfg.legendLabel + Form(": sum %.1f over %d slices", sum, nSlices));
+        deltaChi2.push_back(chi2Series);
+        p0Shift.push_back(p0Series);
+        p1Shift.push_back(p1Series);
+    }
+    const double xLo = slices.front().lo, xHi = slices.back().hi;
+    DrawPocAsymSeries(deltaChi2, xLo, xHi, "Canvas_DeltaChi2Vs" + stem,
+                      head + ": #chi^{2}(p_{2} = 1) - #chi^{2}(p_{2} free), mean 1 per slice where p_{2} = 1", fileRoot,
+                      dirPath, sliceXTitle, "#Delta#chi^{2}", true);
+    DrawPocAsymSeries(p0Shift, xLo, xHi, "Canvas_p0ShiftVs" + stem,
+                      head + ": p_{0}(p_{2} = 1) - p_{0}(p_{2} free), in units of #sigma_{p_{0}}(p_{2} = 1)", fileRoot,
+                      dirPath, sliceXTitle, "#Deltap_{0} / #sigma_{p_{0}}", true);
+    DrawPocAsymSeries(p1Shift, xLo, xHi, "Canvas_p1ShiftVs" + stem,
+                      head + ": p_{1}(p_{2} = 1) - p_{1}(p_{2} free), in units of #sigma_{p_{1}}(p_{2} = 1)", fileRoot,
+                      dirPath, sliceXTitle, "#Deltap_{1} / #sigma_{p_{1}}", true);
+}
+
 /// @brief One file's <R> vs (phi_AEE, eta_Proxy) map, FakePolDrivers/PhiAEE/<Proxy>/p2dRingObservableVsPhiAEEVsProxyEta.
 TProfile2D* PocFetchAeeEtaMap(FileCache& cache, const std::string& file, const std::string& proxy) {
     if (file.empty() || !cache.Open(file, false)) return nullptr; // Absent config: only counted
@@ -5728,13 +6000,16 @@ const int POC_ETA_SLICES_PER_SIDE = 5;
  * @brief The eta_Proxy slices of AEE/RingVsPhiAEE/ and StreamlinedStory/: single bins of the fine axis, never merged
  *        ones, so no slice straddles the acceptance edge or rebins across it.
  *
- * - The centre slice merges the two bins around zero, [-w, w].
- * - Each remaining bin of the acceptance is a slice of its own, mirrored (bin b and nBins + 1 - b), so the slices pair
- *   up at +/- eta. The fits and their condensed values use them all.
+ * - Each bin of the acceptance is a slice of its own, mirrored (bin b and nBins + 1 - b), so the slices pair up at
+ *   +/- eta. The fits and their condensed values use them all.
+ * - The two bins around zero are also merged into a centre slice, [-w, w], for display only (fitted = false): R(phi_AEE)
+ *   turns over with the sign of eta_Proxy, so a fit across zero would mix two opposite modulations, and its p0 would no
+ *   longer be the even part note 27 describes. The merged slice is what "zero" looks like on the Overlay/ and PerSlice/
+ *   canvases; the fits take its two bins apart, on their own sides of zero.
  * - The range comes from the data's occupancy, so jets and the leading particle each get theirs: the outermost filled
  *   bin of each side is dropped (it holds the acceptance edge, which falls inside it), and the narrower side sets both.
- * - shownPerSide of them per side, evenly spaced from the outside in, and the centre slice are marked shown: the ones
- *   drawn on their own (0: all of them).
+ * - shownPerSide of them per side, evenly spaced from the outside in (the two around zero aside, which the centre slice
+ *   stands for), and the centre slice are marked shown: the ones drawn on their own (0: all of them).
  * Needs an axis symmetric about zero with zero on a bin edge; anything else is refused with a warning.
  */
 std::vector<PocSlice> PocEtaSlices(const TProfile2D* data, const std::string& what, int shownPerSide = POC_ETA_SLICES_PER_SIDE) {
@@ -5759,8 +6034,8 @@ std::vector<PocSlice> PocEtaSlices(const TProfile2D* data, const std::string& wh
         return out;
     }
     const int start = std::max(firstNeg, mirror(lastPos)) + 1; // The narrower side, its edge bin dropped
-    const int stop  = nb / 2 - 1;                              // Short of the centre slice (bins nb/2 and nb/2 + 1)
-    const int nAvail = stop - start + 1;
+    const int stop  = nb / 2;                                  // The last bin below zero; nb/2 + 1 is its mirror
+    const int nAvail = stop - start;                           // Those that may be shown: all but the one at zero
     // The shown bins of the negative side (their mirrors follow): evenly spaced from the outside in
     std::set<int> shownBins;
     if (nAvail > 0) {
@@ -5770,11 +6045,13 @@ std::vector<PocSlice> PocEtaSlices(const TProfile2D* data, const std::string& wh
     }
     auto single = [&](int b, bool shown) {
         return PocSlice{b, b, ax->GetBinLowEdge(b), ax->GetBinUpEdge(b),
-                        Form("#eta in [%+.2f, %+.2f)", ax->GetBinLowEdge(b), ax->GetBinUpEdge(b)), shown};
+                        Form("#eta in [%+.2f, %+.2f)", ax->GetBinLowEdge(b), ax->GetBinUpEdge(b)), shown, true};
     };
-    for (int b = start; b <= stop; ++b) out.push_back(single(b, shownBins.count(b) > 0)); // Ascending eta
+    // Ascending eta, the centre slice between the two bins it merges, so that k and nSlices - 1 - k still mirror
+    // each other (PocMirrorOf)
+    for (int b = start; b <= stop; ++b) out.push_back(single(b, shownBins.count(b) > 0));
     out.push_back({nb / 2, nb / 2 + 1, ax->GetBinLowEdge(nb / 2), ax->GetBinUpEdge(nb / 2 + 1),
-                   Form("#eta in [%+.2f, %+.2f)", ax->GetBinLowEdge(nb / 2), ax->GetBinUpEdge(nb / 2 + 1)), true});
+                   Form("#eta in [%+.2f, %+.2f)", ax->GetBinLowEdge(nb / 2), ax->GetBinUpEdge(nb / 2 + 1)), true, false});
     for (int b = stop; b >= start; --b) out.push_back(single(mirror(b), shownBins.count(b) > 0));
     return out;
 }
@@ -5817,22 +6094,34 @@ std::vector<PocSystemSlices> PocSliceSamples(FileCache& cache, const TProfile2D*
     return systems;
 }
 
-/// @brief The sine fits of DrawPocAeeVsPhi, condensed per fit group (empty where the group has no reference sample).
+/// @brief The sine fits of DrawPocAeeVsPhi with one model, condensed per fit group (empty where the group has no
+///        reference sample).
 struct PocSineFits {
+    const ProfileFitModel* model = &kSineModel;
     PocSliceFitSummary group[kPocFitGroups];
+};
+
+/// @brief Both sine fits of DrawPocAeeVsPhi: the main one (p2 = 1) and the free-frequency QA.
+struct PocSineModelFits {
+    PocSineFits fixed, freeFrequency;
 };
 
 /**
  * @brief AEE/RingVsPhiAEE/: R(phi_AEE) of every fitted sample (PocFitGroup) in the eta_Proxy slices of PocEtaSlices,
- *        the shown ones overlaid per sample (Overlay/Canvas_<Sample>), then sine-fitted in every slice with the
+ *        the shown ones overlaid per sample (Overlay/Canvas_<Sample>), then sine-fitted in every fitted slice with the
  *        parameters vs eta_Proxy (DrawPocSliceFits). pp's own group goes to PpOwnBaselines/.
+ * FreeFrequencyQA/ in each: the same fits with the frequency free (kSineFreeModel), as DrawPocSliceFits draws them, and
+ * the two compared slice by slice (DrawPocFrequencyComparison).
  *
  * The slices come from the data's all-candidates map, so every sample, region and group is sliced alike; each region
  * map must share its binning edge by edge. A group whose reference has no map is skipped (its differences need it).
- * @return The condensed p0, p1 and Delta p0 of each group's sine fits, for the summaries and Redux/.
+ * @param writeQaPerSlice FreeFrequencyQA/PerSlice/, one canvas per shown slice (the main PerSlice/ is always written).
+ * @return The condensed p0, p1 and Delta p0 of each group's sine fits, both models, for the summaries and Redux/.
  */
-PocSineFits DrawPocAeeVsPhi(FileCache& cache, TDirectory* fileRoot, const PocCell& cell, const PocStyles& st) {
-    PocSineFits out;
+PocSineModelFits DrawPocAeeVsPhi(FileCache& cache, TDirectory* fileRoot, const PocCell& cell, const PocStyles& st,
+                                 bool writeQaPerSlice) {
+    PocSineModelFits out;
+    out.freeFrequency.model = &kSineFreeModel;
     TProfile2D* ref = PocFetchAeeEtaMap(cache, cell.dataFile, cell.proxy);
     if (!ref) return out; // Counted by the fetch
     const std::vector<PocSlice> slices = PocEtaSlices(ref, cell.head + " AEE eta slices");
@@ -5861,10 +6150,18 @@ PocSineFits DrawPocAeeVsPhi(FileCache& cache, TDirectory* fileRoot, const PocCel
                                          cell.proxy + "} slices",
                                      EnsureDir(fileRoot, dirPath + "/Overlay"), ProfileConfig{}, phiName, yTitle);
         }
-        if (!systems.empty())
-            out.group[g] = DrawPocSliceFits(fileRoot, dirPath, cell.head, "Eta", slices, systems,
-                                            PocFitSlices(systems, slices.size(), kSineModel, "Eta"), kSineModel, phiName,
-                                            "#eta_{" + cell.proxy + "}", yTitle, false);
+        if (!systems.empty()) {
+            const std::string etaName = "#eta_{" + cell.proxy + "}";
+            const PocSliceFitTable fits = PocFitSlices(systems, slices, kSineModel, "Eta");
+            out.fixed.group[g] = DrawPocSliceFits(fileRoot, dirPath, cell.head, "Eta", slices, systems, fits, kSineModel, phiName,
+                                                  etaName, yTitle, false);
+            const PocSliceFitTable freeFits = PocFitSlices(systems, slices, kSineFreeModel, "EtaFree");
+            out.freeFrequency.group[g] = DrawPocSliceFits(fileRoot, dirPath + "/FreeFrequencyQA", cell.head, "Eta", slices, systems,
+                                                          freeFits, kSineFreeModel, phiName, etaName, yTitle, false,
+                                                          writeQaPerSlice);
+            DrawPocFrequencyComparison(fileRoot, dirPath + "/FreeFrequencyQA", cell.head, "Eta", slices, systems, fits, freeFits,
+                                       etaName);
+        }
         for (TH1* h : owned) delete h;
     }
     delete ref;
@@ -5874,7 +6171,7 @@ PocSineFits DrawPocAeeVsPhi(FileCache& cache, TDirectory* fileRoot, const PocCel
 /// @brief What DrawPocEtaFits hands the summaries and Redux/: the integrated tanh fit of each sample of each fit group
 ///        (invalid where absent, at the sample's PocFitGroup position) and the condensed fits in phi_AEE slices (OO group).
 struct PocEtaFitResults {
-    OddPlusConstantFitResult integrated[kPocFitGroups][kPocMaxGroupSamples];
+    ProfileFitResult integrated[kPocFitGroups][kPocMaxGroupSamples];
     PocSliceFitSummary vsPhi;
 };
 
@@ -5917,14 +6214,14 @@ PocEtaFitResults DrawPocEtaFits(FileCache& cache, TDirectory* fileRoot, const Po
             for (int s = 0; s < nSmp; ++s) {
                 const VariationConfig& cfg = samples[s].cfg;
                 if (!profs[s] || profs[s]->GetEntries() < 1.) continue;
-                OddPlusConstantFitResult& f = results.integrated[g][s];
+                ProfileFitResult& f = results.integrated[g][s];
                 f = OddPlusConstantFitter(profs[s], kTanhModel, pc, cfg, "Canvas_TanhFit_" + CanvasSafe(cfg.legendLabel),
                                           EnsureDir(fileRoot, dirPath + "/PerSystem"));
                 bundles.push_back({profs[s], cfg});
                 double lo = 0., hi = 0.;
                 // Drawn whenever the fit returned parameters, as on its PerSystem canvas; dashed if it did not converge
                 if (f.hasParameters && PocOccupiedRange(profs[s], lo, hi))
-                    curves.push_back(OddPlusConstantCurve(kTanhModel, f, Form("fPocEtaInt_%d_%d", g, s), lo, hi, cfg.color));
+                    curves.push_back(ModelCurve(kTanhModel, f, Form("fPocEtaInt_%d_%d", g, s), lo, hi, cfg.color));
                 if (!f.valid && f.hasParameters) bundles.back().config.legendLabel += Form(" (not converged, status %d)", f.status);
                 labels.push_back(cfg.legendLabel);
                 chi2Pts.push_back({cfg, (f.ndf > 0) ? f.chi2 / f.ndf : 0., 0., 0.});
@@ -6008,7 +6305,7 @@ PocEtaFitResults DrawPocEtaFits(FileCache& cache, TDirectory* fileRoot, const Po
     }
     if (!systems.empty())
         results.vsPhi = DrawPocSliceFits(fileRoot, cell.dirPath + "/EtaFits/VsPhiAEE", cell.head, "PhiAEE", slices, systems,
-                                         PocFitSlices(systems, slices.size(), kTanhModel, "PhiAEE"), kTanhModel, etaName,
+                                         PocFitSlices(systems, slices, kTanhModel, "PhiAEE"), kTanhModel, etaName,
                                          "#phi_{#Lambda}-#phi_{p}^{*}", yTitle, true);
     for (TH1* h : owned) delete h;
     delete ref;
@@ -6035,6 +6332,8 @@ PocEtaFitResults DrawPocEtaFits(FileCache& cache, TDirectory* fileRoot, const Po
 // SymmetrizationQA/ repeats the estimates with the pair-symmetrised Delta p0.
 // PpBaselineQA/ splits the cheap pp subtraction's departure from the mixed-event one, exactly, into the fake mismatch
 // between the two systems and pp's own residual (see PocBuildSummary).
+// FreeFrequencyQA/ at <Selection>/<Family>/ repeats every canvas above that holds a sine (all but PpBaselineQA/), in
+// the same layout, with the free-frequency sine of AEE/RingVsPhiAEE/FreeFrequencyQA/ in place of the main one.
 // Errors: InPeak differences as in Integrated/ (quadrature); condensed Delta p0 with the PDG-scaled error; conversions
 // with the response's error; the purity from Poisson counts. The estimates share almost all their Lambdas, so their
 // mutual agreement is expected at a level tighter than their error bars: it is not a chi2 test.
@@ -6477,6 +6776,7 @@ struct PocSummaryData {
     std::vector<VariationConfig> levelCfgs;
     std::vector<ValErr> levels;
     std::vector<PocSummaryEntry> entries[2]; // [0] plain Delta p0, [1] pair-symmetrised (SymmetrizationQA/)
+    std::string sineName = "sine";           // The sine model's name, for the keys (FreeFrequencyQA/ draws the free one)
     // PpBaselineQA, R units (exact decomposition) and P units (each system against its own mixed events)
     ValErr cheapMinusMixed = kPocMissing, fakeMismatch = kPocMissing, ppResidual = kPocMissing;
     ValErr pOwnData = kPocMissing, pOwnPp = kPocMissing, responseRatio = kPocMissing;
@@ -6507,6 +6807,7 @@ PocSummaryData PocBuildSummary(FileCache& cache, const PocCell& cell, const PocS
     PocSummaryData out;
     out.proxy = cell.proxy;
     out.head = cell.head;
+    out.sineName = sine.model->name;
     RegionSample dReg, mReg, pReg, pmReg;
     if (!LoadRegionSample(cache, cell.dataFile, cell.proxy, dReg)) return out; // Counted or warned by the loader
     const bool hM  = LoadRegionSample(cache, cell.mixedFile, cell.proxy, mReg);
@@ -6596,7 +6897,7 @@ PocSummaryData PocBuildSummary(FileCache& cache, const PocCell& cell, const PocS
             PocSummaryEntry eSine{bl.tag + ":#Deltap_{0},sine(InPeak)", PocMethodStyle(base, POC_MARKER_SINE)};
             eSine.tag = bl.tag + "_Sine";
             eSine.column = fitColumn;
-            eSine.method = "sine";
+            eSine.method = sine.model->name;
             sliceEntry(sine.group[0], bl.sample, sym == 1, eSine);
             entries.push_back(eSine);
             PocSummaryEntry eTanh{bl.tag + ":#Deltap_{0},tanh(InPeak)", PocMethodStyle(base, POC_MARKER_TANH)};
@@ -6624,7 +6925,7 @@ PocSummaryData PocBuildSummary(FileCache& cache, const PocCell& cell, const PocS
             if (const PocCondensed* c = PocFindCondensed(sine.group[g].p1, smp.cfg.legendLabel))
                 if (c->oddPart.valid) amp[0] = {c->oddPart.value, c->oddPart.ScaledError()};
             // Tanh: the integrated fit's amplitude, with the mean of its two Minos sides
-            const OddPlusConstantFitResult& f = eta.integrated[g][i];
+            const ProfileFitResult& f = eta.integrated[g][i];
             if (f.valid) amp[1] = {f.p1, 0.5 * (f.p1Low + f.p1High)};
             // The sample's own response, from its region of its file
             std::vector<ValErr> scaled = {kPocMissing, kPocMissing};
@@ -6655,9 +6956,10 @@ PocSummaryData PocBuildSummary(FileCache& cache, const PocCell& cell, const PocS
  * @brief Writes the summaries of one <Selection>/<Family>/ folder: the main canvases into each proxy's own folder,
  *        then SymmetrizationQA/, PurityCorrected/ (and its SymmetrizationQA/) and PpBaselineQA/ at the family level,
  *        every proxy's canvases next to each other.
+ * @param fitsOnly Leave out PpBaselineQA/, which holds no fit: for the FreeFrequencyQA/ twin, built on the free sine.
  */
 void DrawPocSummaries(TDirectory* fileRoot, const std::string& rootPath, const std::vector<PocSummaryData>& data,
-                      const std::string& ringSym) {
+                      const std::string& ringSym, bool fitsOnly = false) {
     const std::string sym = "<" + ringSym + ">";
     // Pad titles carry the proxy and the data's centrality, so a pad stands on its own (on a slide, say)
     auto padTitle = [](const PocSummaryData& d, const std::string& what) {
@@ -6706,8 +7008,8 @@ void DrawPocSummaries(TDirectory* fileRoot, const std::string& rootPath, const s
                 pn.vals.push_back(vals[i][m]);
             }
         }
-        pn.markerLegend = {{"sine, odd part over #eta slices", POC_MARKER_SINE}, {"tanh, integrated", POC_MARKER_TANH}};
-        pn.note = "PDG-error: sine p_{1}, #frac{1}{2}[p_{1}(+#eta) - p_{1}(-#eta)] condensed over the slices";
+        pn.markerLegend = {{d.sineName + ", odd part over #eta slices", POC_MARKER_SINE}, {"tanh, integrated", POC_MARKER_TANH}};
+        pn.note = "PDG-error: " + d.sineName + " p_{1}, #frac{1}{2}[p_{1}(+#eta) - p_{1}(-#eta)] condensed over the slices";
         return pn;
     };
     auto levelPanel = [&](const PocSummaryData& d) {
@@ -6743,7 +7045,7 @@ void DrawPocSummaries(TDirectory* fileRoot, const std::string& rootPath, const s
     }
     // pp baseline QA
     for (const auto& d : data) {
-        if (!d.valid) continue;
+        if (!d.valid || fitsOnly) continue;
         const std::string dir = rootPath + "/PpBaselineQA";
         const std::string ratio = (d.responseRatio.second >= 0.)
                                       ? std::string(Form(", 3<u v>_{pp}/3<u v>_{data} = %.3f #pm %.3f", d.responseRatio.first,
@@ -6780,6 +7082,8 @@ void DrawPocSummaries(TDirectory* fileRoot, const std::string& rootPath, const s
 //   PurityCorrected/                      the P canvases divided by the system's bin-counting purity. For the sideband
 //                                         that is Sig. - Sideband: subtracted for the integrated values, and for the fits
 //                                         the division, which is the same thing in R units (see PocBuildSummary).
+//   ../FreeFrequencyQA/Redux/             the fit canvases again (main, SymmetrizationQA/ and PurityCorrected/), with
+//                                         the free-frequency sine
 // The fits are those of pp's own group (PocFitGroup) on the right. Errors as in the summaries: disjoint regions and
 // separate runs in quadrature (exact), the same Lambdas of the mixed events in quadrature (accepted, see Integrated/).
 
@@ -6788,6 +7092,7 @@ void DrawPocSummaries(TDirectory* fileRoot, const std::string& rootPath, const s
 struct PocReduxData {
     bool valid = false;
     std::string proxy, head;
+    const ProfileFitModel* sineModel = &kSineModel; // The sine's model, for the keys and the note
     ValErr levels[2][3], estR[2][2], estP[2][2], estPure[2][2]; // Integrated: [system][sample or estimate]
     // The fits, [which][system][sample or estimate][method]: which 0 plain, 1 the pair-symmetrised sine; method 0 sine,
     // 1 tanh (the same in both flavours)
@@ -6816,6 +7121,7 @@ PocReduxData PocBuildRedux(FileCache& cache, const PocCell& cell, const PocStyle
     PocReduxData out;
     out.proxy = cell.proxy;
     out.head = cell.head;
+    out.sineModel = sine.model;
     double scaleOfData = -1.;
     for (int sys = 0; sys < 2; ++sys) {
         const std::vector<PocFitSample> samples = PocFitGroup(cell, st, sys); // [0] InPeak, [1] OutOfPeak, [2] MixEv InPeak
@@ -6854,7 +7160,7 @@ PocReduxData PocBuildRedux(FileCache& cache, const PocCell& cell, const PocStyle
         CorrectionInputs resp;
         const bool hResp = InputsOfSample(in, resp); // The system's in-peak response, for every conversion
         const PocSliceFitSummary& sineSum = sine.group[sys];
-        const OddPlusConstantFitResult* tanhFits = eta.integrated[sys];
+        const ProfileFitResult* tanhFits = eta.integrated[sys];
         for (int which = 0; which < 2; ++which) {
             // Levels: the condensed sine p0 (PDG-scaled) and the integrated tanh p0 (Hesse)
             for (int i = 0; i < 3; ++i) {
@@ -6891,8 +7197,9 @@ PocReduxData PocBuildRedux(FileCache& cache, const PocCell& cell, const PocStyle
 }
 
 /// @brief Writes the Redux canvases of one <Selection>/<Family>/ folder, every proxy's next to each other.
+/// @param fitsOnly Only the canvases with fits: for the FreeFrequencyQA/ twin, built on the free sine.
 void DrawPocRedux(TDirectory* fileRoot, const std::string& rootPath, const std::vector<PocReduxData>& data,
-                  const PocStyles& st, const std::string& ringSym) {
+                  const PocStyles& st, const std::string& ringSym, bool fitsOnly = false) {
     const std::string sym = "<" + ringSym + ">";
     // The two systems' looks: OO from the data's mass-region styles, pp from its own colour with the same markers.
     // Every pad title names its system ("Data", not "OO Data": the same code runs on pp wagons), the data's centrality
@@ -6930,10 +7237,12 @@ void DrawPocRedux(TDirectory* fileRoot, const std::string& rootPath, const std::
 
     // ---- Fits: the same columns, sine and tanh side by side in each ----
     const int markers[2] = {POC_MARKER_SINE, POC_MARKER_TANH};
-    const std::string pdgNote = "PDG-error: sine, condensed over the #eta slices, #sigma #times #sqrt{#chi^{2}/ndf} if > 1";
-    auto fitDecor = [&](PocPanel& pn) {
-        pn.markerLegend = {{"sine, #eta slices", POC_MARKER_SINE}, {"tanh, integrated", POC_MARKER_TANH}};
-        pn.note = pdgNote;
+    auto pdgNote = [](const PocReduxData& d) {
+        return "PDG-error: " + d.sineModel->name + ", condensed over the #eta slices, #sigma #times #sqrt{#chi^{2}/ndf} if > 1";
+    };
+    auto fitDecor = [&](const PocReduxData& d, PocPanel& pn) {
+        pn.markerLegend = {{d.sineModel->name + ", #eta slices", POC_MARKER_SINE}, {"tanh, integrated", POC_MARKER_TANH}};
+        pn.note = pdgNote(d);
     };
     auto symSuffix = [](int which) { return which ? std::string(", pair-symmetrised sine") : std::string(); };
     auto fitLevelPanel = [&](const PocReduxData& d, int which, int sys) {
@@ -6947,11 +7256,11 @@ void DrawPocRedux(TDirectory* fileRoot, const std::string& rootPath, const std::
                 pn.cfgs.push_back(PocMethodStyle(levelCfgs[sys][i], markers[m]));
                 pn.vals.push_back(d.fitLevels[which][sys][i][m]);
             }
-        fitDecor(pn);
+        fitDecor(d, pn);
         // The two models, written out on the pad: the fitted offset is only meaningful with its model in view
         const std::string eta = "#eta_{" + d.proxy + "}";
-        pn.note = "sine: " + sym + " = p_{0} + p_{1} sin[p_{2} (#phi_{#Lambda}-#phi_{p}^{*})], in " + eta + " slices\n" +
-                  "tanh: " + sym + " = p_{0} + p_{1} tanh(p_{2} " + eta + ")\n" + pdgNote;
+        pn.note = d.sineModel->name + ": " + sym + " = " + ModelLatex(*d.sineModel, "#phi_{#Lambda}-#phi_{p}^{*}") + ", in " +
+                  eta + " slices\n" + "tanh: " + sym + " = p_{0} + p_{1} tanh(p_{2} " + eta + ")\n" + pdgNote(d);
         return pn;
     };
     auto fitEstimatePanel = [&](const PocReduxData& d, int which, int sys, int unit) {
@@ -6967,7 +7276,7 @@ void DrawPocRedux(TDirectory* fileRoot, const std::string& rootPath, const std::
                 pn.cfgs.push_back(PocMethodStyle(levelCfgs[sys][e + 1], markers[m]));
                 pn.vals.push_back(v[sys][e][m]);
             }
-        fitDecor(pn);
+        fitDecor(d, pn);
         return pn;
     };
 
@@ -6976,12 +7285,14 @@ void DrawPocRedux(TDirectory* fileRoot, const std::string& rootPath, const std::
     const std::string symTag = ", pair-symmetrised sine p_{0}";
     for (const auto& d : data) {
         if (!d.valid) continue;
-        DrawPocPanels({levelPanel(d, 0), levelPanel(d, 1)}, "Canvas_IntegratedLevels_" + d.proxy,
-                      d.head + ": integrated " + sym + ", OO against pp", fileRoot, dir, true);
-        DrawPocPanels({estimatePanel(d, 0, 0), estimatePanel(d, 1, 0)}, "Canvas_IntegratedEstimatesR_" + d.proxy,
-                      d.head + ": integrated estimates (R units), OO against pp", fileRoot, dir, true);
-        DrawPocPanels({estimatePanel(d, 0, 1), estimatePanel(d, 1, 1)}, "Canvas_IntegratedEstimatesP_" + d.proxy,
-                      d.head + ": integrated estimates of P_{R}, diluted by f_{S}, OO against pp", fileRoot, dir, true);
+        if (!fitsOnly) {
+            DrawPocPanels({levelPanel(d, 0), levelPanel(d, 1)}, "Canvas_IntegratedLevels_" + d.proxy,
+                          d.head + ": integrated " + sym + ", OO against pp", fileRoot, dir, true);
+            DrawPocPanels({estimatePanel(d, 0, 0), estimatePanel(d, 1, 0)}, "Canvas_IntegratedEstimatesR_" + d.proxy,
+                          d.head + ": integrated estimates (R units), OO against pp", fileRoot, dir, true);
+            DrawPocPanels({estimatePanel(d, 0, 1), estimatePanel(d, 1, 1)}, "Canvas_IntegratedEstimatesP_" + d.proxy,
+                          d.head + ": integrated estimates of P_{R}, diluted by f_{S}, OO against pp", fileRoot, dir, true);
+        }
         DrawPocPanels({fitLevelPanel(d, 0, 0), fitLevelPanel(d, 0, 1)}, "Canvas_FitLevels_" + d.proxy,
                       d.head + ": fitted offsets p_{0}, OO against pp", fileRoot, dir, true);
         DrawPocPanels({fitEstimatePanel(d, 0, 0, 0), fitEstimatePanel(d, 0, 1, 0)}, "Canvas_FitEstimatesR_" + d.proxy,
@@ -7003,7 +7314,7 @@ void DrawPocRedux(TDirectory* fileRoot, const std::string& rootPath, const std::
         for (const auto& d : data) {
             if (!d.valid) continue;
             const std::string pureDir = dir + "/PurityCorrected" + (which ? "/SymmetrizationQA" : "");
-            if (!which)
+            if (!which && !fitsOnly)
                 DrawPocPanels({estimatePanel(d, 0, 2), estimatePanel(d, 1, 2)}, "Canvas_IntegratedEstimatesP_" + d.proxy,
                               d.head + ": integrated estimates of P_{S} (purity-corrected), OO against pp", fileRoot, pureDir, true);
             DrawPocPanels({fitEstimatePanel(d, which, 0, 2), fitEstimatePanel(d, which, 1, 2)}, "Canvas_FitEstimatesP_" + d.proxy,
@@ -7233,6 +7544,8 @@ void DrawProofOfConcept(FileCache& cache, TDirectory* fileRoot, const std::strin
 
                 std::vector<PocSummaryData> summaries; // One per proxy, drawn after the loop so their canvases sit together
                 std::vector<PocReduxData> reduxes;     // Likewise, for Redux/
+                std::vector<PocSummaryData> freeSummaries; // The same with the free-frequency sine, for FreeFrequencyQA/
+                std::vector<PocReduxData> freeReduxes;
                 for (const auto& proxy : PROXIES) {
                     cell.proxy   = proxy;
                     cell.head    = famFolder + ", " + proxy + ", " + sel.folder + " (" + centralityLabel + ")";
@@ -7245,14 +7558,19 @@ void DrawProofOfConcept(FileCache& cache, TDirectory* fileRoot, const std::strin
                     DrawPocDifferential(cache, fileRoot, cell, st, "Centrality");
                     DrawPocDifferential(cache, fileRoot, cell, st, "ProxyPt");
                     DrawPocAeeMassMosaics(cache, fileRoot, cell, st, !gPocPerBinNominalOnly || isNominal);
-                    const PocSineFits sine = DrawPocAeeVsPhi(cache, fileRoot, cell, st);
+                    const PocSineModelFits sine = DrawPocAeeVsPhi(cache, fileRoot, cell, st, !gPocPerBinNominalOnly || isNominal);
                     const PocEtaFitResults eta = DrawPocEtaFits(cache, fileRoot, cell, st);
-                    summaries.push_back(PocBuildSummary(cache, cell, st, sine, eta));
-                    reduxes.push_back(PocBuildRedux(cache, cell, st, sine, eta));
+                    summaries.push_back(PocBuildSummary(cache, cell, st, sine.fixed, eta));
+                    reduxes.push_back(PocBuildRedux(cache, cell, st, sine.fixed, eta));
+                    freeSummaries.push_back(PocBuildSummary(cache, cell, st, sine.freeFrequency, eta));
+                    freeReduxes.push_back(PocBuildRedux(cache, cell, st, sine.freeFrequency, eta));
                 }
                 const std::string rootPath = "ProofOfConcept/" + sel.folder + "/" + famFolder;
                 DrawPocSummaries(fileRoot, rootPath, summaries, cell.ringSym);
                 DrawPocRedux(fileRoot, rootPath, reduxes, st, cell.ringSym);
+                // FreeFrequencyQA/: every summary and Redux/ canvas that holds a sine, with the free-frequency one
+                DrawPocSummaries(fileRoot, rootPath + "/FreeFrequencyQA", freeSummaries, cell.ringSym, true);
+                DrawPocRedux(fileRoot, rootPath + "/FreeFrequencyQA", freeReduxes, st, cell.ringSym, true);
                 allCells.push_back({sel.folder, fam.familyName, static_cast<int>(def), summaries});
             }
     DrawPocMasters(fileRoot, allCells, families);
@@ -7261,13 +7579,14 @@ void DrawProofOfConcept(FileCache& cache, TDirectory* fileRoot, const std::strin
 // ===============================
 // StreamlinedStory: the analysis in five plots, for every selection, species and proxy
 // ===============================
-// Layout: ProofOfConcept/StreamlinedStory/<Selection>/<Species>/<Proxy>/. Each plot sets the full ring against R_z or
+// Layout: ProofOfConcept/StreamlinedStory/<Selection>/<Species>/<Proxy>/, <Selection> one of STORY_SELECTIONS (Default,
+// AnalysisCuts, RandomJet; RandomJet/ is described at the end of this comment). Each plot sets the full ring against R_z or
 // fits it, so the story is keyed by species rather than by family and ring definition. The canvases are numbered so
 // they list in story order, whatever the browser sorts by:
 //   Canvas_1_IntegratedR   <R> of four samples, the columns OO Data, Mix. Jet OO, pp Data and Mix. Jet pp, each with
 //                          its InPeak and OutOfPeak side by side (filled and open markers), dashed lines between columns
 //   Canvas_2_IntegratedRz  the same for R_z
-//   Canvas_3_SineP0R       the sine p0 of the full ring: p0 + p1 sin(p2 phi_AEE) fitted in every eta_Proxy bin of the
+//   Canvas_3_SineP0R       the sine p0 of the full ring: p0 + p1 sin(phi_AEE) fitted in every eta_Proxy bin of the
 //                          acceptance, p0 condensed over the bins (inverse-variance mean, PocFitConstant), plain error;
 //                          _PDG with the PDG-scaled errors, and each constant's chi2/ndf in a panel beside it;
 //                          _InMinusOut[_PDG] the two levels' difference per column, as for plots 1 and 2
@@ -7290,23 +7609,54 @@ void DrawProofOfConcept(FileCache& cache, TDirectory* fileRoot, const std::strin
 //   PerSlice/Canvas_EtaSliceXX_{InPeak,OutOfPeak}  Data and Mix. Jet with their sine curves, the model in a box
 //   Canvas_R0VsEta_{InPeak,OutOfPeak}             R_0 per eta_Proxy bin, Data against Mix. Jet, nothing fitted
 //   Canvas_DeltaR0VsEta                           in-peak Data - Mix. Jet per bin, with the constant fitted to it
+//   Canvas_EvenPartVsAbsEta                       the even part 1/2 [y(eta) + y(-eta)] over |eta_Proxy| of the data's
+//                                                 in-peak R_0 and of each in-peak Delta R_0, a constant fitted to each
 //   Canvas_DeltaR0                                the system's two condensed Delta R_0: InPeak - OutOfPeak and in-peak
-//                                                 Data - Mix. Jet, both bin by bin (plots 4_1 and 4), PDG errors
+//                                                 Data - Mix. Jet, both bin by bin (plots 4_1 and 4), PDG errors (a third,
+//                                                 Data - the comparison, in RandomJet/)
+// FreeFrequencyQA/ repeats plots 3 to 5 (single borrow) with the sine's frequency free, p0 + p1 sin(p2 phi_AEE), the main
+// fit until note 27; SineFitQA/<System>/FreeFrequencyQA/ holds its fits, and the two fits compared slice by slice.
+// SineFitQA/<System>/Note27Checks/ holds the checks of note 27 on the main view's samples (see DrawNote27Checks).
 // The keys name the mass windows by their mass (StoryMassKeyOf); a system's own canvases name its own windows.
+// RandomJet/ is the whole story again for the Default event selection, with random proxy directions (POC_RANDJET_TAG)
+// as the control in place of the mixed events: its odd columns are Rand. Jet, every "Data - Mix. Jet" reads "Data -
+// Rand. Jet", and it has no _10Resamples files (its twins are skipped and counted). The single-borrow mixed events ride
+// along as a comparison in its SineFitQA/ and SineFitQA_Clean/ (not in plots 1 to 5): one more series on every
+// parameter canvas, Data - Mix. Jet beside Data - Rand. Jet, and a third curve on Canvas_EvenPartVsAbsEta. A random
+// direction leaves p0 odd in eta_Proxy, so Data - Rand. Jet keeps the data's even part whole (see the README,
+// "RandomJet/").
 
 /// @brief The two systems as the story names them: the centrality-selected heavy-ion data, and the pp reference.
 const std::string STORY_SYSTEM[2] = {"OO", "pp"};
 /// @brief The story's name for the mixed-event proxies (the rest of the macro still calls them "MixedEv Jet").
 const std::string STORY_MIXED_LABEL = "Mix. Jet";
+/// @brief The story's name for the random proxy directions, the control of RandomJet/ (elsewhere "Rand Jet").
+const std::string STORY_RANDOM_LABEL = "Rand. Jet";
 /// @brief The longitudinal ring of plot 2, by its LONGITUDINAL_RINGS name.
 const std::string STORY_LONG_RING = "RingZ";
 
+/// @brief The story's selections: ProofOfConcept/'s, then RandomJet, the Default event selection against random
+///        directions. RandomJet stays out of POC_SELECTIONS, so the rest of ProofOfConcept/ (and its masters, which
+///        compare selections) never takes it for an event selection. The first entry is the one EQD/ is drawn for.
+const std::vector<PocSelection> STORY_SELECTIONS = [] {
+    std::vector<PocSelection> selections = POC_SELECTIONS;
+    selections.push_back({"RandomJet", "", POC_RANDJET_TAG});
+    return selections;
+}();
+
 /// @brief The story's labels and looks, built in the main function from the macro's own configs: one colour per column
-///        (its system's), one marker per mass region (massVariations': filled InPeak, open OutOfPeak).
-///        Columns: 0 OO Data, 1 Mix. Jet OO, 2 pp Data, 3 Mix. Jet pp (the odd ones are the mixed events).
+///        (its system's), one marker per mass region (massVariations': filled InPeak, open OutOfPeak). One set per
+///        control (DrawStreamlinedStory picks it by the selection's control tag).
+///        Columns: 0 OO Data, 1 <control> OO, 2 pp Data, 3 <control> pp (the odd ones are the control: Mix. Jet, or
+///        Rand. Jet in RandomJet/).
 struct StoryStyles {
     std::string column[4];
     VariationConfig in[4], out[4];             // Each column's InPeak and OutOfPeak
+    std::string control = STORY_MIXED_LABEL;   // The control in titles and notes: "Data - <control>"
+    // The comparison beside a control other than the mixed events (RandomJet/), [system]: the mixed events' column name
+    // and looks, from the mixed set. Unused where the mixed events are the control (PocCell has no comparison file there)
+    std::string comparisonColumn[2];
+    VariationConfig comparisonIn[2], comparisonOut[2];
     VariationConfig resampledIn, resampledOut; // The mixed columns of the _10Resamples twins
     std::string resampledTag;                  // " (10 resamp.)", read from MIXED_RESAMPLES_TAG
     // The sigma the consumer's mass windows are set in (PeakWindowNSigma, SidebandInnerNSigma, SidebandOuterNSigma):
@@ -7504,7 +7854,7 @@ StoryIntegratedResult DrawStoryIntegrated(FileCache& cache, TDirectory* fileRoot
         }
         const std::string suffix = resampled ? StoryTwinSuffix() : "";
         if (resampled && !v.AnyMixed()) {
-            CountSkip("StreamlinedStory, Canvas_" + stem + suffix, "no resampled mixed events", cell.dirPath);
+            CountSkip("StreamlinedStory, Canvas_" + stem + suffix, "no resampled " + ss.control + " files", cell.dirPath);
             continue;
         }
         const std::string what = StorySamplesText(cell.proxy);
@@ -7529,7 +7879,8 @@ struct PocLineFit {
 
 /**
  * @brief Fits p0 = C_0 + C_1 p1 to one sample's converged sine fits, one point per eta_Proxy slice, with the errors of
- *        both coordinates: x = p1 with its Minos errors, y = p0 with its Hesse error.
+ *        both coordinates: x = p1 with its errors (symmetric and exact for the fixed frequency, Minos for a free one),
+ *        y = p0 with its Hesse error.
  *
  * Why this chi2, and why no orthogonal-distance regression (ODR). With Gaussian errors on both coordinates, ODR
  * minimises sum_i [(x_i - u_i)^2/sx_i^2 + (y_i - C_0 - C_1 u_i)^2/sy_i^2] over the line and the unknown true abscissae
@@ -7540,21 +7891,21 @@ struct PocLineFit {
  * n - 2 degrees of freedom, so chi2/ndf still tests the model and sets the PDG scale. ROOT projects the x interval
  * through the function, ((f(x+exh) - f(x-exl))/2)^2, which for a line is C_1^2 times the mean of the two Minos errors,
  * squared; ey is taken on the side facing the line (both sides are equal here).
- * Neglected: the p0-p1 covariance within each sine fit, small because the constant and the odd sine are nearly
- * orthogonal over the symmetric phi_AEE axis (see OddPlusConstantFitter).
+ * Neglected: the p0-p1 covariance within each sine fit (ProfileFitResult::cov01), small because the constant and the odd
+ * sine are nearly orthogonal over the symmetric phi_AEE axis (see OddPlusConstantFitter).
  *
  * Seeds: the weighted least-squares line without the x errors (closed form), which the x errors only perturb.
  * At least three points, so that a degree of freedom is left, and two distinct p1 values, so that a slope exists.
  * @param name Unique among live functions (the TF1 registers itself under it).
  */
-PocLineFit FitP0VsP1(const std::vector<OddPlusConstantFitResult>& sliceFits, const std::string& name) {
+PocLineFit FitP0VsP1(const std::vector<ProfileFitResult>& sliceFits, const std::string& name) {
     PocLineFit out;
 
     // Step 1: the points, their x extent, and the sums of the closed-form seeds
     TGraphAsymmErrors points;
     double sw = 0., swx = 0., swy = 0., swxx = 0., swxy = 0.;
     double xLo = 1e300, xHi = -1e300;
-    for (const OddPlusConstantFitResult& fit : sliceFits) {
+    for (const ProfileFitResult& fit : sliceFits) {
         if (!fit.valid || !(fit.p0Hesse > 0.)) continue;
         const int iPoint = points.GetN();
         points.SetPoint(iPoint, fit.p1, fit.p0);
@@ -7605,8 +7956,8 @@ PocLineFit FitP0VsP1(const std::vector<OddPlusConstantFitResult>& sliceFits, con
  * Each point: x = p1 with its Minos errors, y = p0 with its Hesse error (the error every p0 is condensed with, as on
  * Canvas_p0VsEta). Converged fits only. Colour and marker follow the slice's eta, as on the Overlay/ canvases
  * (EtaSliceColor: blue below zero and red above, deeper further out; open markers below zero, filled above, a diamond
- * for the central slice), so an antisymmetric p1 shows up as the two hues on opposite sides of x = 0. A colour bar in
- * the right margin maps the colours back to eta.
+ * for a slice centred on zero, keyed only where one is drawn: PocEtaSlices fits none), so an antisymmetric p1 shows up
+ * as the two hues on opposite sides of x = 0. A colour bar in the right margin maps the colours back to eta.
  *
  * @param dirPath Where the canvases go (created if missing).
  * @param head    Start of every canvas title (cell and system).
@@ -7630,11 +7981,13 @@ void DrawStoryP0VsP1(TDirectory* fileRoot, const std::string& dirPath, const std
         // Step 1: the converged slices, and a frame that holds them with their errors. Starting the extremes at zero
         // keeps the origin in frame, so both zero lines are always drawn and a line through the origin can be judged.
         std::vector<size_t> used;
+        bool anyCentral = false; // A slice centred on zero, drawn as a diamond
         double xLo = 0., xHi = 0., yLo = 0., yHi = 0.;
         for (size_t iSlice = 0; iSlice < slices.size() && iSlice < fits[iSys].size(); ++iSlice) {
-            const OddPlusConstantFitResult& fit = fits[iSys][iSlice];
+            const ProfileFitResult& fit = fits[iSys][iSlice];
             if (!fit.valid) continue;
             used.push_back(iSlice);
+            anyCentral = anyCentral || std::abs(0.5 * (slices[iSlice].lo + slices[iSlice].hi)) < 1e-9;
             xLo = std::min(xLo, fit.p1 - fit.p1Low);
             xHi = std::max(xHi, fit.p1 + fit.p1High);
             yLo = std::min(yLo, fit.p0 - fit.p0Hesse);
@@ -7711,7 +8064,7 @@ void DrawStoryP0VsP1(TDirectory* fileRoot, const std::string& dirPath, const std
 
         // Step 3: the points, one graph each, since every slice has its own colour and marker
         for (size_t iSlice : used) {
-            const OddPlusConstantFitResult& fit = fits[iSys][iSlice];
+            const ProfileFitResult& fit = fits[iSys][iSlice];
             const double centre = 0.5 * (slices[iSlice].lo + slices[iSlice].hi);
             TGraphAsymmErrors* point = new TGraphAsymmErrors(1);
             point->SetName(Form("%s_slice%zu", name.c_str(), iSlice));
@@ -7742,14 +8095,15 @@ void DrawStoryP0VsP1(TDirectory* fileRoot, const std::string& dirPath, const std
             text->SetBit(kCanDelete);
             text->Draw();
         }
+        const int nShapes = anyCentral ? 3 : 2;
         TLegend* key = new TLegend(kLeft, 1. - kTop + 0.005, 1. - kRight, 0.880);
-        key->SetNColumns(3);
+        key->SetNColumns(nShapes);
         key->SetBorderSize(0);
         key->SetFillStyle(0);
         key->SetTextSize(0.028);
         const std::pair<std::string, int> shapes[3] = {{etaName + " < 0", 24}, {etaName + " > 0", 20}, {"central bin", 33}};
         const int shades[3] = {EtaSliceColor(-etaMax, etaMax), EtaSliceColor(etaMax, etaMax), EtaSliceColor(0., etaMax)};
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < nShapes; ++i) {
             TLegendEntry* entry = key->AddEntry(static_cast<TObject*>(nullptr), shapes[i].first.c_str(), "p");
             entry->SetMarkerStyle(shapes[i].second);
             entry->SetMarkerColor(shades[i]);
@@ -7829,15 +8183,737 @@ void DrawStoryP0VsP1(TDirectory* fileRoot, const std::string& dirPath, const std
     }
 }
 
+// ===============================
+// Note27Checks: the checks of note 27 on the sine fits of the story
+// ===============================
+// SineFitQA/<System>/Note27Checks/: every check of note 27 that the existing outputs allow (its appendix "Open items and
+// data checks"), on the main view's samples (Data and its control, Mix. Jet or Rand. Jet, InPeak and OutOfPeak, and the
+// comparison where there is one), full ring only, in this one place:
+//   CosineTerm/       Canvas_q1VsEta           q1 of the fit with the cosine, p0 + p1 sin(phi) + q1 cos(phi), per slice,
+//                                              with each sample's chi2 against q1 = 0. q1 = (3 pi/4 alpha)<n_rho> vanishes
+//                                              under east-west balance, and is expected zero in mixed events
+//                     Canvas_SideTermVsEta     p0 - c0, the main fit's constant minus the Fourier constant c0 of the fit
+//                                              with the cosine, against B q1/(2 - A_pop^2) (note 27, eq. fitconstant):
+//                                              the helicity efficiency's side term, which the main fit keeps out
+//                     Canvas_BVsEta            B = 2<cos phi_AEE> of the slice's candidates, largely the HEE seen in phi_AEE
+//   Response/         Canvas_r0VsEta           the response of the constant to a ring measured from the profile's spread,
+//                                              r0 = (alpha^2/3) <Var_b(R)>_b, against the perfect detector's
+//                                              1 - (alpha^2/6)(p1^2 + q1^2) (note 27, eq. r0boxed)
+//   P0VsP1Curve/      Canvas_p0VsP1_<Sample>   p0 against p1 with the three fits of note 27: the line, the free parabola
+//                                              (C_2/C_0 against -alpha^2/6) and the constrained p0 = C_1 p1 + P_R r0 + E_0
+//                     Canvas_C0Comparison      each sample's intercept from the three, and their in-peak Data - control
+//                                              against plot 4's condensed Delta p0
+//   PopulationRatio/  Canvas_RatioVsEta        (<R> - c0)/p1 against A_pop/2 (note 27, eq. tanhfromsine): flat at A_pop/2
+//                                              when the population asymmetry is the same in every slice
+//                     Canvas_ApopVsEta         A_pop = 2<sin phi_AEE>, with a constant fitted per sample, whose chi2 tests
+//                                              that same asymmetry
+// A prediction is drawn beside its measurement as an X of the same colour and fill (Note27PredictionLook), with no error
+// bar: it shares its statistical error with the measurement (the side term, through q1) or carries a far smaller one
+// (A_pop/2, and r0 for a perfect detector). r0 has none either: the spread of a bin's candidates is known far better
+// than any constant it multiplies here. Plot 5 keeps its straight line (FitP0VsP1): these fits are checks, not yet the
+// estimate.
+
+/// @brief One eta_Proxy slice of one sample, as the checks of note 27 read it from the slice's profile alone.
+struct Note27Slice {
+    bool valid = false;
+    // The fit with the cosine, p0 + p1 sin + q1 cos: its constant is the Fourier constant c0 (note 27, eq. fitconstant)
+    double c0 = 0., c0Error = 0., p1 = 0., p1Error = 0., q1 = 0., q1Error = 0.;
+    double r0 = 0.;                     // (alpha^2/3) <Var_b(R)>_b, the equal-weight mean over the phi_AEE bins
+    double aPop = 0., aPopError = 0.;   // 2<sin phi_AEE> of the slice's candidates
+    double b = 0., bError = 0.;         // 2<cos phi_AEE>
+    double ratio = 0., ratioError = 0.; // (<R> - c0)/p1, <R> the plain mean of the slice
+};
+
+/**
+ * @brief Reads one slice's profile for Note27Checks/: the fit with the cosine (kSineCosineModel, in closed form), the
+ *        measured response, the population's first harmonics, and the ratio of note 27, eq. tanhfromsine.
+ *
+ * Every number is over the fitted bins (ProfileFitBins), at their centres, the plain mean included, so all of them see
+ * the same candidates. A_pop and B carry the error of a sample mean, 2 sigma(sin)/sqrt(N) and 2 sigma(cos)/sqrt(N).
+ * The ratio's error has two parts, to first order:
+ *  - the bin means at fixed yields, which are independent: <R> - c0 and p1 are both linear in them, <R> through the
+ *    yields n_i/N and the fit's parameters through the rows of A^-1 b(x_i) w_i (SolveLinear), with Var(y_i) = 1/w_i;
+ *  - the yields themselves (multinomial), which move <R> by the spread of the bin means between the bins,
+ *    Var(<R>) = sum_i (n_i/N)(y_i - <R>)^2 / N, and leave c0 and p1 alone (a linear fit of a model that holds in every
+ *    bin is unbiased whatever its weights).
+ * The second part dominates, and A_pop/2 shares it: the ratio and A_pop/2 agree more closely than the ratio's error bar,
+ * which is there to judge its flatness. Both parts reproduce the spread of toys (isotropic decays, an efficiency in
+ * phi_AEE alone), as does A_pop's.
+ * @param k alpha^2/3 of the family (PocCell::k).
+ */
+Note27Slice Note27SliceOf(const TProfile* prof, double k) {
+    Note27Slice out;
+    if (!prof) return out;
+    const FixedScaleDesign design = FixedScaleDesignOf(prof, kSineCosineModel);
+    const LinearFit fit = SolveLinear(design.basis, design.y, design.w);
+    if (!fit.valid) return out;
+    out.c0 = fit.theta[0];
+    out.c0Error = std::sqrt(fit.cov[0][0]);
+    out.p1 = fit.theta[1];
+    out.p1Error = std::sqrt(fit.cov[1][1]);
+    out.q1 = fit.theta[2];
+    out.q1Error = std::sqrt(fit.cov[2][2]);
+
+    // The population, the plain mean and the response, over the same bins
+    double nTotal = 0., sumSin = 0., sumCos = 0., sumSin2 = 0., sumCos2 = 0., sumR = 0., sumVariance = 0.;
+    for (const ProfileFitBin& bin : design.bins) {
+        const double sinX = std::sin(bin.x), cosX = std::cos(bin.x);
+        nTotal += bin.entries;
+        sumSin += bin.entries * sinX;
+        sumCos += bin.entries * cosX;
+        sumSin2 += bin.entries * sinX * sinX;
+        sumCos2 += bin.entries * cosX * cosX;
+        sumR += bin.entries * bin.y;
+        sumVariance += bin.variance;
+    }
+    const size_t nBins = design.bins.size();
+    out.r0 = k * sumVariance / nBins;
+    const double meanSin = sumSin / nTotal, meanCos = sumCos / nTotal;
+    out.aPop = 2. * meanSin;
+    out.aPopError = 2. * std::sqrt(std::max(0., sumSin2 / nTotal - meanSin * meanSin) / nTotal);
+    out.b = 2. * meanCos;
+    out.bError = 2. * std::sqrt(std::max(0., sumCos2 / nTotal - meanCos * meanCos) / nTotal);
+
+    // The ratio and its error: the bin means at fixed yields, then the yields
+    const double plainMean = sumR / nTotal;
+    const double excess = plainMean - out.c0; // <R> - c0
+    out.ratio = excess / out.p1;
+    double variance = 0., betweenBins = 0.;
+    for (size_t i = 0; i < nBins; ++i) {
+        double dC0 = 0., dP1 = 0.; // dc0/dy_i and dp1/dy_i
+        for (int l = 0; l < 3; ++l) {
+            dC0 += fit.cov[0][l] * design.basis[i][l];
+            dP1 += fit.cov[1][l] * design.basis[i][l];
+        }
+        dC0 *= design.w[i];
+        dP1 *= design.w[i];
+        const double dRatio = (design.bins[i].entries / nTotal - dC0) / out.p1 - excess * dP1 / (out.p1 * out.p1);
+        variance += dRatio * dRatio / design.w[i];
+        betweenBins += design.bins[i].entries * (design.bins[i].y - plainMean) * (design.bins[i].y - plainMean) / nTotal;
+    }
+    variance += betweenBins / (nTotal * out.p1 * out.p1);
+    out.ratioError = std::sqrt(variance);
+    out.valid = true;
+    return out;
+}
+
+/// @brief The look of a prediction drawn beside its sample's measurement: the same colour, and an X of the same fill as
+///        the sample's marker (filled 47, open 46), so the two read as a pair without sharing a marker.
+VariationConfig Note27PredictionLook(const VariationConfig& cfg, const std::string& label) {
+    static const std::set<int> kOpenMarkers = {4, 24, 25, 26, 27, 28, 30, 32, 35, 36, 37, 38, 40, 42, 44, 46};
+    VariationConfig look = PocRelabel(cfg, label);
+    look.markerStyle = kOpenMarkers.count(cfg.markerStyle) ? 46 : 47;
+    return look;
+}
+
+/// @brief One slice's point for the fits of p0 against p1: the main fit's p0 and p1 with their covariance, and r0.
+struct Note27CurvePoint { double eta, p1, p1Error, p0, p0Error, cov01, r0; };
+
+/// @brief The three fits of p0 against p1 of note 27 (subsec. "p0 against p1: a parabola, not a line"), in this order.
+enum class Note27Curve { kLine, kParabola, kConstrained };
+
+/**
+ * @brief Fits p0 against p1 over the slices of one sample, with the errors of both and their covariance in each slice,
+ *        by the effective variance of note 27:
+ *     V_i = sigma_p0^2 + s_i^2 sigma_p1^2 - 2 s_i cov(p0, p1),   s_i = dp0/dp1 at slice i.
+ * The models are linear in their coefficients (theta, in this order):
+ *     line          p0 = C_0 + C_1 p1               (C_0, C_1)        s = C_1
+ *     parabola      p0 = C_0 + C_1 p1 + C_2 p1^2    (C_0, C_1, C_2)   s = C_1 + 2 C_2 p1
+ *     constrained   p0 = C_1 p1 + P_R r0 + E_0      (C_1, P_R, E_0)   s = C_1, r0 measured (Note27SliceOf) and exact
+ * so each step is a linear fit (SolveLinear) with the weights 1/V_i of the step before, from 1/sigma_p0^2 on, until no
+ * coefficient moves by more than 1e-6 of its error. The steps reweight; they do not differentiate V_i, which depends on
+ * the coefficients through s_i alone, so the result is not the exact minimum of the chi2 with V_i in it. With slopes of
+ * order C_1 ~ 10^-2 (note 27) the x terms of V_i are small: in toys with the leading particles' amplitudes (|p1| up to
+ * 2.3) the two stay within 0.05 sigma, with unbiased pulls of unit spread for all three fits.
+ * @return The last step (its chi2 with the settled weights); invalid when a step fails or the weights never settle.
+ */
+LinearFit FitNote27Curve(const std::vector<Note27CurvePoint>& points, Note27Curve curve) {
+    std::vector<std::vector<double>> basis;
+    std::vector<double> p0s, weights;
+    for (const Note27CurvePoint& pt : points) {
+        if (curve == Note27Curve::kLine) basis.push_back({1., pt.p1});
+        else if (curve == Note27Curve::kParabola) basis.push_back({1., pt.p1, pt.p1 * pt.p1});
+        else basis.push_back({pt.p1, pt.r0, 1.});
+        p0s.push_back(pt.p0);
+        weights.push_back(1. / (pt.p0Error * pt.p0Error));
+    }
+    LinearFit fit;
+    const int kMaxSteps = 100;
+    for (int step = 0; step < kMaxSteps; ++step) {
+        const LinearFit next = SolveLinear(basis, p0s, weights);
+        if (!next.valid) return LinearFit{};
+        bool settled = fit.valid;
+        for (size_t j = 0; settled && j < next.theta.size(); ++j)
+            settled = std::abs(next.theta[j] - fit.theta[j]) <= 1e-6 * std::sqrt(next.cov[j][j]);
+        fit = next;
+        if (settled) return fit;
+        for (size_t i = 0; i < points.size(); ++i) {
+            const Note27CurvePoint& pt = points[i];
+            const double slope = (curve == Note27Curve::kLine)     ? fit.theta[1]
+                               : (curve == Note27Curve::kParabola) ? fit.theta[1] + 2. * fit.theta[2] * pt.p1
+                                                                   : fit.theta[0];
+            const double v = pt.p0Error * pt.p0Error + slope * slope * pt.p1Error * pt.p1Error - 2. * slope * pt.cov01;
+            weights[i] = 1. / ((v > 0.) ? v : pt.p0Error * pt.p0Error); // v > 0 for any valid covariance (Cauchy-Schwarz)
+        }
+    }
+    return LinearFit{};
+}
+
+/// @brief The PDG scale of a fit, sqrt(chi2/ndf) where it exceeds 1, else 1.
+double Note27PdgScale(const LinearFit& fit) { return (fit.ndf > 0 && fit.chi2 > fit.ndf) ? std::sqrt(fit.chi2 / fit.ndf) : 1.; }
+
+/// @brief The intercept of a fit of p0 against p1, its even level where p1 = 0 and the response is 1: C_0 for the line
+///        and the parabola, P_R + E_0 for the constrained fit (the error from their covariance). Unscaled error.
+ValErr Note27Intercept(const LinearFit& fit, Note27Curve curve) {
+    if (!fit.valid) return kPocMissing;
+    if (curve != Note27Curve::kConstrained) return {fit.theta[0], std::sqrt(fit.cov[0][0])};
+    return {fit.theta[1] + fit.theta[2], std::sqrt(std::max(0., fit.cov[1][1] + fit.cov[2][2] + 2. * fit.cov[1][2]))};
+}
+
+/// @brief "value #pm error" on one power of ten (PocNumberText), bracketed when the power is shown.
+std::string PocValueText(double value, double error) {
+    const PocNumberText num(value, error);
+    const std::string pair = num.Of(value) + " #pm " + num.Of(error);
+    return num.exponent ? "(" + pair + ")" + num.Power() : pair;
+}
+
+/**
+ * @brief Note27Checks/P0VsP1Curve/Canvas_p0VsP1_<Sample>: one sample's p0 against p1, one point per slice (open for
+ *        eta_Proxy < 0, filled above), with the line, the parabola and the constrained fit (FitNote27Curve), and their
+ *        numbers beside the frame.
+ * The line and the parabola are drawn across the frame. The constrained fit depends on the slice through r0, so it is
+ * drawn through its value at each slice, in order of p1. The numbers carry PDG-scaled errors where a fit's chi2/ndf > 1,
+ * said next to its chi2.
+ * @param k alpha^2/3 of the family: the parabola's C_2/C_0 is -k/2 = -alpha^2/6 for a ring alone, and P_R = -2 C_2/k.
+ */
+void DrawNote27Curves(TDirectory* fileRoot, const std::string& dirPath, const std::string& head, const std::string& label,
+                      const std::vector<Note27CurvePoint>& points, const LinearFit (&fits)[3], double k,
+                      const std::string& etaName) {
+    const std::string name = "Canvas_p0VsP1_" + CanvasSafe(label);
+    // Layout: the frame on the left; the key and the numbers in a wide right margin, so neither can sit on a point
+    const double kLeft = 0.10, kRight = 0.38, kBottom = 0.12, kTop = 0.13;
+    const int kColor[3] = {kGray + 2, kAzure + 2, kOrange + 7}, kLineStyle[3] = {2, 1, 1};
+    const char* kName[3] = {"line", "parabola", "constrained"};
+
+    // Step 1: the curves, then a frame holding them, the points with their errors, and the origin
+    double xLo = 0., xHi = 0., yLo = 0., yHi = 0.;
+    for (const Note27CurvePoint& pt : points) {
+        xLo = std::min(xLo, pt.p1 - pt.p1Error);
+        xHi = std::max(xHi, pt.p1 + pt.p1Error);
+        yLo = std::min(yLo, pt.p0 - pt.p0Error);
+        yHi = std::max(yHi, pt.p0 + pt.p0Error);
+    }
+    const double xPad = (xHi - xLo > 1e-12) ? 0.1 * (xHi - xLo) : 0.05;
+    const double xMin = xLo - xPad, xMax = xHi + xPad;
+    TGraph* curves[3] = {nullptr, nullptr, nullptr};
+    const int kSteps = 100;
+    for (int c = 0; c < 2; ++c) { // The line and the parabola, across the frame
+        if (!fits[c].valid) continue;
+        curves[c] = new TGraph(kSteps + 1);
+        for (int iStep = 0; iStep <= kSteps; ++iStep) {
+            const double x = xMin + (xMax - xMin) * iStep / kSteps;
+            curves[c]->SetPoint(iStep, x, fits[c].theta[0] + fits[c].theta[1] * x + (c == 1 ? fits[c].theta[2] * x * x : 0.));
+        }
+    }
+    if (fits[2].valid) { // The constrained fit, at each slice in order of p1
+        std::vector<const Note27CurvePoint*> byP1;
+        for (const Note27CurvePoint& pt : points) byP1.push_back(&pt);
+        std::sort(byP1.begin(), byP1.end(), [](const Note27CurvePoint* a, const Note27CurvePoint* b) { return a->p1 < b->p1; });
+        curves[2] = new TGraph(static_cast<int>(byP1.size()));
+        for (size_t i = 0; i < byP1.size(); ++i)
+            curves[2]->SetPoint(static_cast<int>(i), byP1[i]->p1,
+                                fits[2].theta[0] * byP1[i]->p1 + fits[2].theta[1] * byP1[i]->r0 + fits[2].theta[2]);
+    }
+    for (TGraph* curve : curves) // Drawn as plain lines, which ROOT clips at the pad and not at the frame: kept inside it
+        if (curve)
+            for (int i = 0; i < curve->GetN(); ++i) {
+                yLo = std::min(yLo, curve->GetY()[i]);
+                yHi = std::max(yHi, curve->GetY()[i]);
+            }
+    const double yPad = (yHi - yLo > 1e-12) ? 0.1 * (yHi - yLo) : 0.05;
+    const double yMin = yLo - yPad, yMax = yHi + yPad;
+
+    // Step 2: the canvas, its frame and the two zero lines, then the curves under the points
+    TCanvas* canvas = new TCanvas(name.c_str(), (head + ", " + label + ": p0 vs p1, the fits of note 27").c_str(), 1100, 700);
+    canvas->SetMargin(kLeft, kRight, kBottom, kTop);
+    canvas->SetGridx();
+    canvas->SetGridy();
+    TH1F* frame = canvas->DrawFrame(xMin, yMin, xMax, yMax); // Owned by the canvas
+    frame->SetTitle(";p_{1} (sine amplitude);p_{0} (sine offset)");
+    frame->GetXaxis()->SetTitleSize(0.045);
+    frame->GetYaxis()->SetTitleSize(0.045);
+    frame->GetYaxis()->SetTitleOffset(1.0);
+    for (int axis = 0; axis < 2; ++axis) {
+        TLine* zero = axis ? new TLine(0., yMin, 0., yMax) : new TLine(xMin, 0., xMax, 0.);
+        zero->SetLineStyle(2);
+        zero->SetLineWidth(1);
+        zero->SetBit(kCanDelete); // Deleted with the canvas
+        zero->Draw();
+    }
+    TLegend* key = new TLegend(1. - kRight + 0.02, 0.66, 0.99, 1. - kTop);
+    key->SetBorderSize(0);
+    key->SetFillStyle(0);
+    key->SetTextSize(0.026);
+    for (int c = 0; c < 3; ++c) {
+        if (!curves[c]) continue;
+        curves[c]->SetLineColor(kColor[c]);
+        curves[c]->SetLineStyle(kLineStyle[c]);
+        curves[c]->SetLineWidth(2);
+        curves[c]->SetBit(kCanDelete);
+        curves[c]->Draw("L");
+        key->AddEntry(curves[c], kName[c], "l");
+    }
+
+    // Step 3: the points, open below eta_Proxy = 0 and filled above
+    for (int side = 0; side < 2; ++side) {
+        TGraphAsymmErrors* graph = new TGraphAsymmErrors();
+        graph->SetName(Form("%s_%s", name.c_str(), side ? "positive" : "negative"));
+        for (const Note27CurvePoint& pt : points) {
+            if ((pt.eta > 0.) != (side == 1)) continue;
+            const int i = graph->GetN();
+            graph->SetPoint(i, pt.p1, pt.p0);
+            graph->SetPointError(i, pt.p1Error, pt.p1Error, pt.p0Error, pt.p0Error);
+        }
+        if (graph->GetN() == 0) { // Not drawn, so not the canvas's to delete
+            delete graph;
+            continue;
+        }
+        graph->SetMarkerStyle(side ? 20 : 24);
+        graph->SetMarkerSize(1.2);
+        graph->SetBit(kCanDelete);
+        graph->Draw("P");
+        key->AddEntry(graph, (etaName + (side ? " > 0" : " < 0")).c_str(), "pe");
+    }
+    key->SetBit(kCanDelete);
+    key->Draw();
+
+    // Step 4: the titles over the frame, and the numbers beside it, each fit in its curve's colour
+    const double xMid = 0.5 * (kLeft + 1. - kRight);
+    TLatex* title = new TLatex(xMid, 0.945, (label + ": p_{0} vs p_{1}, the fits of note 27").c_str());
+    TLatex* subtitle = new TLatex(xMid, 0.900, (head + ", one point per " + etaName + " bin").c_str());
+    title->SetTextSize(0.036);
+    subtitle->SetTextSize(0.026);
+    for (TLatex* text : {title, subtitle}) {
+        text->SetNDC();
+        text->SetTextAlign(21);
+        text->SetBit(kCanDelete);
+        text->Draw();
+    }
+    TPaveText* box = new TPaveText(1. - kRight + 0.02, kBottom, 0.99, 0.65, "NDC");
+    box->SetFillColor(kWhite);
+    box->SetBorderSize(1);
+    box->SetTextSize(0.022);
+    box->SetTextAlign(12);
+    auto addLine = [&](const std::string& text, int c) { box->AddText(text.c_str())->SetTextColor(kColor[c]); };
+    auto chi2Line = [&](int c) {
+        const double scale = Note27PdgScale(fits[c]);
+        addLine(Form("  #chi^{2}/ndf = %.1f/%d", fits[c].chi2, fits[c].ndf) +
+                    (scale > 1. ? std::string(Form(", errors #times %.2f (PDG)", scale)) : std::string()), c);
+    };
+    auto parameter = [&](int c, int j) { return PocValueText(fits[c].theta[j], Note27PdgScale(fits[c]) * std::sqrt(fits[c].cov[j][j])); };
+    if (fits[0].valid) {
+        addLine("line: p_{0} = C_{0} + C_{1} p_{1}", 0);
+        addLine("  C_{0} = " + parameter(0, 0), 0);
+        addLine("  C_{1} = " + parameter(0, 1), 0);
+        chi2Line(0);
+    }
+    if (fits[1].valid) {
+        const double scale = Note27PdgScale(fits[1]);
+        const double c0 = fits[1].theta[0], c2 = fits[1].theta[2];
+        addLine("parabola: p_{0} = C_{0} + C_{1} p_{1} + C_{2} p_{1}^{2}", 1);
+        addLine("  C_{0} = " + parameter(1, 0), 1);
+        addLine("  C_{2} = " + parameter(1, 2), 1);
+        if (c0 != 0.) { // The ratio's error to first order, from the covariance of C_0 and C_2
+            const double ratio = c2 / c0;
+            const double ratioError = scale * std::sqrt(std::max(0., fits[1].cov[2][2] - 2. * ratio * fits[1].cov[0][2] +
+                                                                         ratio * ratio * fits[1].cov[0][0])) / std::abs(c0);
+            addLine("  C_{2}/C_{0} = " + PocValueText(ratio, ratioError) + Form(" (ring alone: %.3f)", -0.5 * k), 1);
+        }
+        addLine("  P_{R} = -6 C_{2}/#alpha^{2} = " + PocValueText(-2. * c2 / k, 2. * scale * std::sqrt(fits[1].cov[2][2]) / k), 1);
+        chi2Line(1);
+    }
+    if (fits[2].valid) {
+        const double rho = fits[2].cov[1][2] / std::sqrt(fits[2].cov[1][1] * fits[2].cov[2][2]);
+        const ValErr level = Note27Intercept(fits[2], Note27Curve::kConstrained);
+        addLine("constrained: p_{0} = C_{1} p_{1} + P_{R} r_{0} + E_{0}", 2);
+        addLine("  P_{R} = " + parameter(2, 1), 2);
+        addLine("  E_{0} = " + parameter(2, 2), 2);
+        addLine(Form("  #rho(P_{R}, E_{0}) = %.3f", rho), 2);
+        addLine("  P_{R} + E_{0} = " + PocValueText(level.first, Note27PdgScale(fits[2]) * level.second), 2);
+        addLine("  C_{1} = " + parameter(2, 0), 2);
+        chi2Line(2);
+    }
+    box->SetBit(kCanDelete);
+    box->Draw();
+    EnsureDir(fileRoot, dirPath)->cd();
+    canvas->Write();
+    delete canvas; // And everything drawn on it
+}
+
+/**
+ * @brief Note27Checks/ of one fit group of the story (see the block comment above), from the main view's samples, their
+ *        main sine fits and their profiles. The full ring only: the longitudinal rings have no sine (note 27, "The
+ *        longitudinal ring has no sine"), and their k is 0.
+ * @param fits        The main fits (kSineModel), [sample][slice], as plot 3 condenses them.
+ * @param dataInLabel The in-peak data and control, by label: the two whose intercepts are compared with plot 4.
+ * @param mixInLabel
+ * @param controlName The control in the titles (StoryStyles::control: Mix. Jet, or Rand. Jet).
+ * @param plot4Delta  Plot 4's condensed in-peak Data - control (nullptr: missing).
+ */
+void DrawNote27Checks(TDirectory* fileRoot, const std::string& dirPath, const std::string& head, const PocCell& cell,
+                      const std::vector<PocSlice>& slices, const std::vector<PocSystemSlices>& systems,
+                      const PocSliceFitTable& fits, const std::string& dataInLabel, const std::string& mixInLabel,
+                      const std::string& controlName, const PocConstantFit* plot4Delta, const std::string& etaName) {
+    if (slices.empty() || !(cell.k > 0.)) return;
+    const std::string phiName = "#phi_{#Lambda}-#phi_{p}^{*}";
+    const std::string ring = cell.ringSym;
+    const double xLo = slices.front().lo, xHi = slices.back().hi;
+
+    // Step 1: every fitted slice of every sample, read once
+    std::vector<std::vector<Note27Slice>> reads(systems.size());
+    for (size_t s = 0; s < systems.size(); ++s)
+        for (size_t iSlice = 0; iSlice < slices.size(); ++iSlice)
+            reads[s].push_back(slices[iSlice].fitted ? Note27SliceOf(systems[s].profiles[iSlice], cell.k) : Note27Slice{});
+    auto centreOf = [&](size_t iSlice) { return 0.5 * (slices[iSlice].lo + slices[iSlice].hi); };
+    auto widthOf = [&](size_t iSlice) { return slices[iSlice].hi - slices[iSlice].lo; };
+
+    // Step 2: CosineTerm/
+    std::vector<PocAsymSeries> q1Series, sideSeries, bSeries;
+    for (size_t s = 0; s < systems.size(); ++s) {
+        const VariationConfig& cfg = systems[s].cfg;
+        PocAsymSeries q1{cfg, {}}, side{PocRelabel(cfg, cfg.legendLabel + ": p_{0} - c_{0}"), {}};
+        PocAsymSeries sidePredicted{Note27PredictionLook(cfg, cfg.legendLabel + ": B q_{1}/(2 - A_{pop}^{2})"), {}};
+        PocAsymSeries population{PocRelabel(cfg, cfg.legendLabel), {}};
+        double chi2Zero = 0.;
+        int nZero = 0;
+        for (size_t iSlice = 0; iSlice < slices.size(); ++iSlice) {
+            const Note27Slice& read = reads[s][iSlice];
+            if (!read.valid) continue;
+            const double x = centreOf(iSlice), width = widthOf(iSlice);
+            q1.points.push_back({x, width, read.q1, read.q1Error, read.q1Error});
+            chi2Zero += read.q1 * read.q1 / (read.q1Error * read.q1Error);
+            ++nZero;
+            population.points.push_back({x, width, read.b, read.bError, read.bError});
+            const ProfileFitResult& mainFit = fits[s][iSlice];
+            if (!mainFit.valid) continue;
+            // Both fits are linear in the same bin means with the same weights, and the main one is nested in the one with
+            // the cosine, so their covariance is Var(p0), and Var(p0 - c0) = Var(c0) - Var(p0) exactly
+            const double sideError = std::sqrt(std::max(0., read.c0Error * read.c0Error - mainFit.p0Hesse * mainFit.p0Hesse));
+            side.points.push_back({x, width, mainFit.p0 - read.c0, sideError, sideError});
+            sidePredicted.points.push_back({x, width, read.b * read.q1 / (2. - read.aPop * read.aPop), 0., 0.});
+        }
+        q1.cfg = PocRelabel(cfg, cfg.legendLabel + Form(": #chi^{2}(q_{1} = 0) = %.1f/%d", chi2Zero, nZero));
+        q1Series.push_back(q1);
+        sideSeries.push_back(side);
+        sideSeries.push_back(sidePredicted);
+        bSeries.push_back(population);
+    }
+    const std::string cosineDir = dirPath + "/CosineTerm";
+    DrawPocAsymSeries(q1Series, xLo, xHi, "Canvas_q1VsEta",
+                      head + ": q_{1} of p_{0} + p_{1} sin(" + phiName + ") + q_{1} cos(" + phiName + "), zero under east-west balance",
+                      fileRoot, cosineDir, etaName, "q_{1}", true);
+    DrawPocAsymSeries(sideSeries, xLo, xHi, "Canvas_SideTermVsEta",
+                      head + ": p_{0} - c_{0}, the constant without the cosine minus with it, and B q_{1}/(2 - A_{pop}^{2}) (X)",
+                      fileRoot, cosineDir, etaName, "p_{0} - c_{0}", true);
+    DrawPocAsymSeries(bSeries, xLo, xHi, "Canvas_BVsEta", head + ": B = 2<cos(" + phiName + ")> of the candidates", fileRoot,
+                      cosineDir, etaName, "B", true);
+
+    // Step 3: Response/
+    std::vector<PocAsymSeries> responseSeries;
+    for (size_t s = 0; s < systems.size(); ++s) {
+        const VariationConfig& cfg = systems[s].cfg;
+        PocAsymSeries measured{PocRelabel(cfg, cfg.legendLabel + ": (#alpha^{2}/3) <Var_{b}(" + ring + ")>_{b}"), {}};
+        PocAsymSeries perfect{Note27PredictionLook(cfg, cfg.legendLabel + ": 1 - (#alpha^{2}/6)(p_{1}^{2} + q_{1}^{2})"), {}};
+        for (size_t iSlice = 0; iSlice < slices.size(); ++iSlice) {
+            const Note27Slice& read = reads[s][iSlice];
+            if (!read.valid) continue;
+            measured.points.push_back({centreOf(iSlice), widthOf(iSlice), read.r0, 0., 0.});
+            perfect.points.push_back({centreOf(iSlice), widthOf(iSlice), 1. - 0.5 * cell.k * (read.p1 * read.p1 + read.q1 * read.q1), 0., 0.});
+        }
+        responseSeries.push_back(measured);
+        responseSeries.push_back(perfect);
+    }
+    DrawPocAsymSeries(responseSeries, xLo, xHi, "Canvas_r0VsEta",
+                      head + ": the response of the sine's constant to a ring, measured and for a perfect detector (X)", fileRoot,
+                      dirPath + "/Response", etaName, "r_{0}", false);
+
+    // Step 4: PopulationRatio/. The ratio only where p1 is 2 sigma clear of zero: near zero it is 0/0, and its error bars
+    // would set the frame
+    std::vector<PocAsymSeries> ratioSeries, aPopSeries;
+    std::vector<PocConstantFit> aPopFits;
+    for (size_t s = 0; s < systems.size(); ++s) {
+        const VariationConfig& cfg = systems[s].cfg;
+        PocAsymSeries ratio{PocRelabel(cfg, cfg.legendLabel + ": (<" + ring + "> - c_{0})/p_{1}"), {}};
+        PocAsymSeries half{Note27PredictionLook(cfg, cfg.legendLabel + ": A_{pop}/2"), {}};
+        PocAsymSeries aPop{PocRelabel(cfg, cfg.legendLabel), {}};
+        std::vector<ValErr> aPopVals;
+        for (size_t iSlice = 0; iSlice < slices.size(); ++iSlice) {
+            const Note27Slice& read = reads[s][iSlice];
+            if (!read.valid) continue;
+            const double x = centreOf(iSlice), width = widthOf(iSlice);
+            aPop.points.push_back({x, width, read.aPop, read.aPopError, read.aPopError});
+            aPopVals.push_back({read.aPop, read.aPopError});
+            if (std::abs(read.p1) < 2. * read.p1Error) continue;
+            ratio.points.push_back({x, width, read.ratio, read.ratioError, read.ratioError});
+            half.points.push_back({x, width, 0.5 * read.aPop, 0., 0.});
+        }
+        ratioSeries.push_back(ratio);
+        ratioSeries.push_back(half);
+        aPopSeries.push_back(aPop);
+        aPopFits.push_back(PocFitConstant(aPopVals));
+    }
+    const std::string populationDir = dirPath + "/PopulationRatio";
+    DrawPocAsymSeries(ratioSeries, xLo, xHi, "Canvas_RatioVsEta",
+                      head + ": (<" + ring + "> - c_{0})/p_{1} where |p_{1}| #geq 2#sigma, flat at A_{pop}/2 (X) for one asymmetry",
+                      fileRoot, populationDir, etaName, "(<" + ring + "> - c_{0})/p_{1}", true);
+    DrawPocAsymSeries(aPopSeries, xLo, xHi, "Canvas_ApopVsEta",
+                      head + ": A_{pop} = 2<sin(" + phiName + ")> of the candidates, a constant fitted per sample", fileRoot,
+                      populationDir, etaName, "A_{pop}", true, aPopFits);
+
+    // Step 5: P0VsP1Curve/, one canvas per sample, keeping each fit's intercept (PDG-scaled) for the comparison
+    const Note27Curve kCurves[3] = {Note27Curve::kLine, Note27Curve::kParabola, Note27Curve::kConstrained};
+    const char* kCurveName[3] = {"line", "parabola", "constrained fit"};
+    const std::string curveDir = dirPath + "/P0VsP1Curve";
+    std::vector<std::vector<ValErr>> intercepts(systems.size(), std::vector<ValErr>(3, kPocMissing));
+    for (size_t s = 0; s < systems.size(); ++s) {
+        const std::string& label = systems[s].cfg.legendLabel;
+        std::vector<Note27CurvePoint> points;
+        for (size_t iSlice = 0; iSlice < slices.size(); ++iSlice) {
+            const ProfileFitResult& f = fits[s][iSlice];
+            const Note27Slice& read = reads[s][iSlice];
+            if (f.valid && read.valid) points.push_back({centreOf(iSlice), f.p1, f.p1Hesse, f.p0, f.p0Hesse, f.cov01, read.r0});
+        }
+        if (points.empty()) {
+            CountSkip("StreamlinedStory, Note27Checks p0 vs p1 of " + label, "no converged sine fit", curveDir);
+            continue;
+        }
+        LinearFit curveFits[3];
+        for (int c = 0; c < 3; ++c) {
+            curveFits[c] = FitNote27Curve(points, kCurves[c]);
+            if (!curveFits[c].valid) {
+                CountSkip(std::string("StreamlinedStory, Note27Checks ") + kCurveName[c] + " of " + label,
+                          "too few slices for its coefficients, or its weights never settled", curveDir);
+                continue;
+            }
+            const ValErr level = Note27Intercept(curveFits[c], kCurves[c]);
+            intercepts[s][c] = {level.first, Note27PdgScale(curveFits[c]) * level.second};
+        }
+        DrawNote27Curves(fileRoot, curveDir, head, label, points, curveFits, cell.k, etaName);
+    }
+
+    // Step 6: Canvas_C0Comparison. Left, each sample's three intercepts; right, the in-peak Data - control of each, in
+    // quadrature, against plot 4's condensed Delta p0
+    const int kMarker[3] = {20, 21, 22}; // Circle, square, triangle: alike in size, unlike the small diamond
+    const std::vector<std::pair<std::string, int>> curveKey = {{"line: C_{0}", kMarker[0]}, {"parabola: C_{0}", kMarker[1]},
+                                                               {"constrained: P_{R} + E_{0}", kMarker[2]}};
+    PocPanel samplesPanel;
+    samplesPanel.title = "Intercepts of p_{0} against p_{1}";
+    samplesPanel.yTitle = "intercept";
+    samplesPanel.zeroLine = true;
+    samplesPanel.markerLegend = curveKey;
+    samplesPanel.fitKeyToText = true;
+    samplesPanel.note = "PDG-scaled errors where #chi^{2}/ndf > 1";
+    int dataIn = -1, mixIn = -1;
+    for (size_t s = 0; s < systems.size(); ++s) {
+        const VariationConfig& cfg = systems[s].cfg;
+        if (cfg.legendLabel == dataInLabel) dataIn = static_cast<int>(s);
+        if (cfg.legendLabel == mixInLabel) mixIn = static_cast<int>(s);
+        samplesPanel.labels.push_back(cfg.legendLabel);
+        for (int c = 0; c < 3; ++c) {
+            samplesPanel.cfgs.push_back(PocMethodStyle(cfg, kMarker[c]));
+            samplesPanel.vals.push_back(intercepts[s][c]);
+            samplesPanel.columnOf.push_back(static_cast<int>(s));
+        }
+    }
+    PocPanel deltaPanel;
+    deltaPanel.title = "In-peak Data - " + controlName;
+    deltaPanel.yTitle = "Data - " + controlName;
+    deltaPanel.zeroLine = true;
+    deltaPanel.fitKeyToText = true;
+    deltaPanel.note = "PDG-scaled errors; the intercepts' difference in quadrature";
+    deltaPanel.labels = {"plot 4: condensed #Deltap_{0}", "#Delta of the intercepts"};
+    const VariationConfig dataInLook = (dataIn >= 0) ? systems[dataIn].cfg : VariationConfig{};
+    deltaPanel.markerLegend = {{"condensed #Deltap_{0}", dataInLook.markerStyle}};
+    deltaPanel.markerLegend.insert(deltaPanel.markerLegend.end(), curveKey.begin(), curveKey.end());
+    deltaPanel.cfgs.push_back(dataInLook);
+    deltaPanel.vals.push_back((plot4Delta && plot4Delta->valid) ? ValErr{plot4Delta->value, plot4Delta->ScaledError()} : kPocMissing);
+    deltaPanel.columnOf.push_back(0);
+    for (int c = 0; c < 3; ++c) {
+        const bool both = dataIn >= 0 && mixIn >= 0 && intercepts[dataIn][c].second >= 0. && intercepts[mixIn][c].second >= 0.;
+        deltaPanel.cfgs.push_back(PocMethodStyle(dataInLook, kMarker[c]));
+        deltaPanel.vals.push_back(both ? ValErr{intercepts[dataIn][c].first - intercepts[mixIn][c].first,
+                                                std::hypot(intercepts[dataIn][c].second, intercepts[mixIn][c].second)}
+                                       : kPocMissing);
+        deltaPanel.columnOf.push_back(1);
+    }
+    DrawPocPanels({samplesPanel, deltaPanel}, "Canvas_C0Comparison",
+                  head + ": the intercepts of p_{0} against p_{1}, and their Data - " + controlName + " against plot 4", fileRoot, curveDir);
+}
+
 /// @brief What EQD/ takes from plots 4 and 4_1 of the story (single borrow), by value: each system's condensed Delta R_0.
 struct StorySineResult {
     PocConstantFit deltaMixed[2], deltaInOut[2]; // [system]: in-peak Data - Mix. Jet (plot 4), InPeak - OutOfPeak (plot 4_1)
 };
 
+/// @brief What plots 3 to 5 of the story draw, for one sine model, [column][region: 0 InPeak, 1 OutOfPeak][twin] (the
+///        data columns serve both twins). Never copied: the pointers point into its own summaries.
+struct StorySinePlots {
+    const PocConstantFit* p0[4][2][2] = {};   // The condensed p0 of each sample
+    PocSliceFitSummary summaries[2][2];       // [group][view: 0 without the resampled mixed events, 1 with]
+    const PocConstantFit* deltaP0[2][2] = {}; // [group][twin]: the condensed in-peak Data - Mix. Jet
+    const PocConstantFit* deltaInOut[2] = {}; // [group]: the data's InPeak - OutOfPeak, bin by bin then condensed (plot 4_1)
+    PocLineFit p0Lines[4][2][2];              // As p0: each sample's p0 = C_0 + C_1 p1 (invalid: none)
+};
+
+/**
+ * @brief Plots 3 to 5 of the story (see the block comment and DrawStorySineP0) for one sine model, from what
+ *        DrawStorySineP0 condensed, into dirPath.
+ * @param model  The sine model: its name opens every title, and the model is written out in the notes.
+ * @param nTwins 2 for both twins, 1 for the single-borrow one alone.
+ */
+void DrawStorySinePlots(TDirectory* fileRoot, const std::string& dirPath, const PocCell& cell, const StoryStyles& ss,
+                        const StoryMassKey& key, const StorySinePlots& sp, const ProfileFitModel& model, int nTwins) {
+    const std::string phiName = "#phi_{#Lambda}-#phi_{p}^{*}";
+    const std::string etaName = "#eta_{" + cell.proxy + "}";
+    const std::string yTitle  = "<" + cell.ringSym + ">";
+    const std::string sine = model.name; // "sine", or "free-frequency sine" for the QA
+    const std::string modelNote = "per " + etaName + " bin: " + yTitle + " = " + ModelLatex(model, phiName);
+    for (int twin = 0; twin < nTwins; ++twin) {
+        const bool resampled = (twin == 1);
+        StoryColumns plain, pdg, redChi2;
+        for (int col = 0; col < 4; ++col)
+            for (int region = 0; region < 2; ++region) {
+                const PocConstantFit* f = sp.p0[col][region][twin];
+                if (!f || !f->valid) continue;
+                ValErr* plainRow = region ? plain.out : plain.in; // The region's slots on each canvas
+                ValErr* pdgRow   = region ? pdg.out : pdg.in;
+                ValErr* chi2Row  = region ? redChi2.out : redChi2.in;
+                plainRow[col] = {f->value, f->error};
+                pdgRow[col]   = {f->value, f->ScaledError()};
+                if (f->ndf > 0) chi2Row[col] = {f->chi2 / f->ndf, 0.}; // No error bar: it is a fit quality
+            }
+        const std::string suffix = resampled ? StoryTwinSuffix() : "";
+        if (resampled && !plain.AnyMixed()) {
+            CountSkip("StreamlinedStory, Canvas_3_SineP0R" + suffix, "no resampled " + ss.control + " files", dirPath);
+            continue;
+        }
+        const std::string what = StorySamplesText(cell.proxy);
+        PocPanel plainPanel = StoryRegionsPanel(ss, key, plain, resampled, what + ": " + sine + " p_{0}", "p_{0}");
+        plainPanel.note = modelNote;
+        DrawPocPanels({plainPanel}, "Canvas_3_SineP0R" + suffix, cell.head + ": " + sine + " p_{0} of every sample", fileRoot, dirPath,
+                      false, false);
+        PocPanel pdgPanel = StoryRegionsPanel(ss, key, pdg, resampled, what + ": " + sine + " p_{0}, PDG errors", "p_{0}");
+        pdgPanel.note = modelNote + "\nPDG-error: #sigma #times #sqrt{#chi^{2}/ndf} where #chi^{2}/ndf > 1";
+        PocPanel qualityPanel = StoryRegionsPanel(ss, key, redChi2, resampled, what + ": #chi^{2}/ndf of the constants", "#chi^{2}/ndf");
+        qualityPanel.zeroLine = false;
+        DrawPocPanels({pdgPanel, qualityPanel}, "Canvas_3_SineP0R_PDG" + suffix,
+                      cell.head + ": " + sine + " p_{0} of every sample, PDG errors", fileRoot, dirPath, false, false);
+        // InPeak - OutOfPeak of the condensed p0, per column, as plots 1 and 2 do with their means: the difference of
+        // the two levels (disjoint candidates, so quadrature is exact). Plot 4_1 has the data's difference formed bin by
+        // bin instead: the two weigh the bins differently (equal when the regions' errors are proportional bin by bin),
+        // and only that one has a chi2/ndf, which says whether the two regions share their eta dependence.
+        PocPanel inOutPanel = StoryInMinusOutPanel(ss, plain, resampled, what + ": " + sine + " p_{0}, InPeak - OutOfPeak", "#Deltap_{0}");
+        inOutPanel.note = modelNote;
+        DrawPocPanels({inOutPanel}, "Canvas_3_SineP0R_InMinusOut" + suffix,
+                      cell.head + ": " + sine + " p_{0}, InPeak - OutOfPeak", fileRoot, dirPath, false, false);
+        PocPanel inOutPdgPanel = StoryInMinusOutPanel(ss, pdg, resampled, what + ": " + sine + " p_{0}, InPeak - OutOfPeak, PDG errors",
+                                                      "#Deltap_{0}");
+        inOutPdgPanel.note = modelNote + "\nPDG-error: #sigma #times #sqrt{#chi^{2}/ndf} where #chi^{2}/ndf > 1, per region";
+        DrawPocPanels({inOutPdgPanel}, "Canvas_3_SineP0R_InMinusOut_PDG" + suffix,
+                      cell.head + ": " + sine + " p_{0}, InPeak - OutOfPeak, PDG errors", fileRoot, dirPath, false, false);
+
+        // Plot 4: Delta p0 bin by bin, then the constant, for both systems
+        ValErr deltaPlain[2] = {kPocMissing, kPocMissing}, deltaPdg[2] = {kPocMissing, kPocMissing};
+        ValErr deltaChi2[2] = {kPocMissing, kPocMissing};
+        for (int g = 0; g < 2; ++g) {
+            const PocConstantFit* f = sp.deltaP0[g][twin];
+            if (!f || !f->valid) continue;
+            deltaPlain[g] = {f->value, f->error};
+            deltaPdg[g]   = {f->value, f->ScaledError()};
+            if (f->ndf > 0) deltaChi2[g] = {f->chi2 / f->ndf, 0.};
+        }
+        const std::string deltaNote = "#Deltap_{0} = p_{0}(Data) - p_{0}(" + ss.control + ") in each " + etaName + " bin\n" +
+                                      "both in " + key.peak;
+        PocPanel deltaPanel = StoryDeltaPanel(ss, deltaPlain, resampled, what + ": " + sine + " #Deltap_{0}, InPeak", "#Deltap_{0}");
+        deltaPanel.note = deltaNote;
+        DrawPocPanels({deltaPanel}, "Canvas_4_SineDeltaP0R" + suffix, cell.head + ": " + sine + " #Deltap_{0}, Data - " + ss.control,
+                      fileRoot, dirPath, false, false);
+        PocPanel deltaPdgPanel = StoryDeltaPanel(ss, deltaPdg, resampled, what + ": " + sine + " #Deltap_{0}, PDG errors", "#Deltap_{0}");
+        deltaPdgPanel.note = deltaNote + "\nPDG-error: #sigma #times #sqrt{#chi^{2}/ndf} where #chi^{2}/ndf > 1";
+        PocPanel deltaQualityPanel = StoryDeltaPanel(ss, deltaChi2, resampled, what + ": #chi^{2}/ndf of the constants",
+                                                     "#chi^{2}/ndf");
+        deltaQualityPanel.zeroLine = false;
+        DrawPocPanels({deltaPdgPanel, deltaQualityPanel}, "Canvas_4_SineDeltaP0R_PDG" + suffix,
+                      cell.head + ": " + sine + " #Deltap_{0}, Data - " + ss.control + ", PDG errors", fileRoot, dirPath,
+                      false, false);
+
+        // Plot 4_1: plot 4's two columns, each followed by its system's data InPeak - OutOfPeak, also bin by bin. The data
+        // column is the same in both twins.
+        ValErr pairPlain[4], pairPdg[4], pairChi2[4];
+        std::fill_n(pairPlain, 4, kPocMissing);
+        std::fill_n(pairPdg, 4, kPocMissing);
+        std::fill_n(pairChi2, 4, kPocMissing);
+        for (int g = 0; g < 2; ++g)
+            for (int k = 0; k < 2; ++k) {
+                const PocConstantFit* f = k ? sp.deltaInOut[g] : sp.deltaP0[g][twin];
+                if (!f || !f->valid) continue;
+                pairPlain[2 * g + k] = {f->value, f->error};
+                pairPdg[2 * g + k]   = {f->value, f->ScaledError()};
+                if (f->ndf > 0) pairChi2[2 * g + k] = {f->chi2 / f->ndf, 0.};
+            }
+        const std::string pairNote = "#Deltap_{0} in each " + etaName + " bin: Data - " + ss.control + " both in " + key.peak +
+                                     "\nInPeak - OutOfPeak: " + key.peak + " minus " + key.sideband;
+        PocPanel pairPanel = StoryDeltaInOutPanel(ss, pairPlain, resampled, what + ": " + sine + " #Deltap_{0}", "#Deltap_{0}");
+        pairPanel.note = pairNote;
+        DrawPocPanels({pairPanel}, "Canvas_4_1_SineDeltaP0R" + suffix,
+                      cell.head + ": " + sine + " #Deltap_{0}, Data - " + ss.control + " and InPeak - OutOfPeak", fileRoot,
+                      dirPath, false, false);
+        PocPanel pairPdgPanel = StoryDeltaInOutPanel(ss, pairPdg, resampled, what + ": " + sine + " #Deltap_{0}, PDG errors", "#Deltap_{0}");
+        pairPdgPanel.note = pairNote + "\nPDG-error: #sigma #times #sqrt{#chi^{2}/ndf} where #chi^{2}/ndf > 1";
+        PocPanel pairQualityPanel = StoryDeltaInOutPanel(ss, pairChi2, resampled, what + ": #chi^{2}/ndf of the constants",
+                                                         "#chi^{2}/ndf");
+        pairQualityPanel.zeroLine = false;
+        DrawPocPanels({pairPdgPanel, pairQualityPanel}, "Canvas_4_1_SineDeltaP0R_PDG" + suffix,
+                      cell.head + ": " + sine + " #Deltap_{0}, Data - " + ss.control + " and InPeak - OutOfPeak, PDG errors",
+                      fileRoot, dirPath, false, false);
+
+        // Plot 5: each sample's line p0 = C_0 + C_1 p1 over the eta_Proxy bins. C_0 is p0 where the sine vanishes, and
+        // C_1 the slope of the leak. Both panels on one canvas, so a level is read next to the leak it was freed of.
+        StoryColumns c0Plain, c1Plain, c0Pdg, c1Pdg, lineChi2;
+        for (int col = 0; col < 4; ++col)
+            for (int region = 0; region < 2; ++region) {
+                const PocLineFit& lineFit = sp.p0Lines[col][region][twin];
+                if (!lineFit.valid) continue;
+                const double scale = lineFit.PdgScale();
+                (region ? c0Plain.out : c0Plain.in)[col] = {lineFit.c0, lineFit.c0Error};
+                (region ? c1Plain.out : c1Plain.in)[col] = {lineFit.c1, lineFit.c1Error};
+                (region ? c0Pdg.out : c0Pdg.in)[col]     = {lineFit.c0, scale * lineFit.c0Error};
+                (region ? c1Pdg.out : c1Pdg.in)[col]     = {lineFit.c1, scale * lineFit.c1Error};
+                (region ? lineChi2.out : lineChi2.in)[col] = {lineFit.chi2 / lineFit.ndf, 0.}; // valid implies ndf > 0
+            }
+        const std::string lineNote = "per sample: p_{0} = C_{0} + C_{1} p_{1} over the " + etaName + " bins";
+        PocPanel c0Panel = StoryRegionsPanel(ss, key, c0Plain, resampled, what + ": C_{0}, p_{0} at zero sine", "C_{0}");
+        c0Panel.note = lineNote;
+        PocPanel c1Panel = StoryRegionsPanel(ss, key, c1Plain, resampled, what + ": C_{1}, slope of p_{0} in p_{1}", "C_{1}");
+        DrawPocPanels({c0Panel, c1Panel}, "Canvas_5_SineInterceptR" + suffix,
+                      cell.head + ": " + sine + " p_{0} = C_{0} + C_{1} p_{1} of every sample", fileRoot, dirPath, false, false);
+        PocPanel c0PdgPanel = StoryRegionsPanel(ss, key, c0Pdg, resampled, what + ": C_{0}, PDG errors", "C_{0}");
+        c0PdgPanel.note = lineNote + "\nPDG-error: #sigma #times #sqrt{#chi^{2}/ndf} where #chi^{2}/ndf > 1";
+        PocPanel c1PdgPanel = StoryRegionsPanel(ss, key, c1Pdg, resampled, what + ": C_{1}, PDG errors", "C_{1}");
+        PocPanel lineQualityPanel = StoryRegionsPanel(ss, key, lineChi2, resampled, what + ": #chi^{2}/ndf of the lines",
+                                                      "#chi^{2}/ndf");
+        lineQualityPanel.zeroLine = false;
+        DrawPocPanels({c0PdgPanel, c1PdgPanel, lineQualityPanel}, "Canvas_5_SineInterceptR_PDG" + suffix,
+                      cell.head + ": " + sine + " p_{0} = C_{0} + C_{1} p_{1} of every sample, PDG errors", fileRoot, dirPath,
+                      false, false);
+    }
+}
+
 /**
  * @brief Plots 3, 4 and 5 of the story (see the block comment): the sine p0 of every sample, condensed over the
- *        eta_Proxy bins; the in-peak Data - Mix. Jet difference of p0, formed bin by bin and then condensed; and each
- *        sample's line p0 = C_0 + C_1 p1 over the same bins.
+ *        eta_Proxy bins; the in-peak Data - control difference of p0 (the control: Mix. Jet, or Rand. Jet in RandomJet/),
+ *        formed bin by bin and then condensed; and each sample's line p0 = C_0 + C_1 p1 over the same bins. The sine is
+ *        the main fit, p0 + p1 sin(phi_AEE) (kSineModel); the plots themselves are drawn by DrawStorySinePlots.
  *
  * Plot 4 subtracts before condensing: the eta dependence that p0 keeps, much the same in the data and in its mixed
  * events, cancels bin by bin, so the constant fitted to the differences has a far smaller chi2/ndf than the levels'
@@ -7845,16 +8921,25 @@ struct StorySineResult {
  * (PocP0Difference: the mixed events share the data's Lambdas, with per-candidate correlations ~1e-3).
  *
  * Two fit groups, each led by its in-peak data (the reference of the Delta p0 canvases in SineFitQA/<System>/): OO and
- * pp, each with its data, its mixed events and its resampled mixed events, in both mass regions, fitted once. Every
+ * pp, each with its data, its control and its resampled control, in both mass regions, fitted once. A control other than
+ * the mixed events has no resampled files, and brings the single-borrow mixed events along as a comparison: fitted in
+ * the same group, drawn in SineFitQA/ and SineFitQA_Clean/, never in plots 3 to 5. Every
  * bin of the acceptance is a slice (PocEtaSlices), so the fits use all the statistics. The slices come from the OO
  * data's all-candidates map, as in AEE/RingVsPhiAEE/, so every sample of both groups is sliced alike.
  * The fits are drawn twice: SineFitQA/<System>/ without the resampled mixed events, which would crowd every parameter
  * canvas, and SineFitQA/<System>/With<N>Resamples/ with everything (no PerSlice/ there: it would repeat the first).
  * Each view's P0VsP1/ holds p0 against p1 for each of its own samples (DrawStoryP0VsP1), so every sample appears once.
  * SineFitQA_Clean/<System>/ redraws the main view's fits for presentation (see the block comment), the windows named
- * after the system's own.
+ * after the system's own, with Canvas_EvenPartVsAbsEta: the even parts in eta_Proxy of the data's R_0 and of each Delta
+ * R_0, which tell what a subtraction removes from the part of p0 that survives integration over eta_Proxy.
+ * FreeFrequencyQA/: the main view's samples fitted again with the frequency free (kSineFreeModel), single borrow only.
+ * SineFitQA/<System>/FreeFrequencyQA/ holds those fits (DrawPocSliceFits), their P0VsP1/, and the two fits compared slice
+ * by slice (DrawPocFrequencyComparison); <Proxy>/FreeFrequencyQA/ holds plots 3 to 5 from them. EQD/ and SineFitQA_Clean/
+ * take the main fit alone.
+ * SineFitQA/<System>/Note27Checks/: the checks of note 27 on the main view's samples (DrawNote27Checks).
  * @param keys          The mass windows' names, [system]: the story's canvases carry every column, so OO's name them.
- * @param writePerSlice SineFitQA/<System>/PerSlice/ and SineFitQA_Clean/<System>/PerSlice/, one canvas per shown slice.
+ * @param writePerSlice SineFitQA/<System>/PerSlice/, its FreeFrequencyQA/PerSlice/ and SineFitQA_Clean/<System>/PerSlice/,
+ *                      one canvas per shown slice.
  * @return The single-borrow Delta R_0 of each system, for EQD/.
  */
 StorySineResult DrawStorySineP0(FileCache& cache, TDirectory* fileRoot, const PocCell (&cells)[2], const StoryStyles& ss,
@@ -7872,41 +8957,64 @@ StorySineResult DrawStorySineP0(FileCache& cache, TDirectory* fileRoot, const Po
     const std::string phiName = "#phi_{#Lambda}-#phi_{p}^{*}";
     const std::string etaName = "#eta_{" + cell.proxy + "}";
     const std::string yTitle  = "<" + cell.ringSym + ">";
-    // The condensed p0 of each sample, [column][region: 0 InPeak, 1 OutOfPeak][twin]: the data columns serve both twins
-    const PocConstantFit* p0[4][2][2] = {};
-    PocSliceFitSummary summaries[2][2]; // [group][view: 0 without the resampled mixed events, 1 with]: owns what p0 points to
-    const PocConstantFit* deltaP0[2][2] = {}; // [group][twin]: the condensed in-peak Data - Mix. Jet, from the same summaries
-    const PocConstantFit* deltaInOut[2] = {}; // [group]: the data's InPeak - OutOfPeak, bin by bin then condensed (plot 4_1)
-    PocLineFit p0Lines[4][2][2];              // [column][region][twin], as p0: each sample's p0 = C_0 + C_1 p1 (invalid: none)
+    // What plots 3 to 5 draw, [model]: 0 the main fit (p2 = 1, both twins), 1 the free-frequency QA (single borrow)
+    StorySinePlots plots[2];
+    const ProfileFitModel* const models[2] = {&kSineModel, &kSineFreeModel};
     const std::string fullView = "With" + ResampleCountOf(MIXED_RESAMPLES_TAG) + "Resamples";
     for (int g = 0; g < 2; ++g) { // 0 OO, 1 pp
         const int dataCol = 2 * g, mixCol = 2 * g + 1;
         const std::string& dataFile    = g ? cell.ppFile : cell.dataFile;
         const std::string& mixedFile   = g ? cell.ppMixedFile : cell.mixedFile;
         const std::string& resampFile  = g ? cells[1].ppMixedFile : cells[1].mixedFile;
-        // The samples, the in-peak data first, each with the (column, region, twin) its p0 goes back to
-        struct StorySample { int column; bool inPeak, resampled; const std::string& file; };
-        const StorySample plan[6] = {{dataCol, true, false, dataFile},    {dataCol, false, false, dataFile},
-                                     {mixCol, true, false, mixedFile},    {mixCol, false, false, mixedFile},
-                                     {mixCol, true, true, resampFile},    {mixCol, false, true, resampFile}};
+        const std::string& compareFile = g ? cell.ppComparisonFile : cell.comparisonFile;
+        // The samples, the in-peak data first, each with the (column, region, twin) its p0 goes back to. mixCol is the
+        // control's column (Mix. Jet, or Rand. Jet in RandomJet/). The comparison, the mixed events beside another control,
+        // comes last and has no column: it feeds SineFitQA/ and SineFitQA_Clean/ only, never plots 3 to 5
+        const int kComparison = -1;
+        struct StorySample { int column; bool inPeak, resampled; std::string file; };
+        std::vector<StorySample> plan = {{dataCol, true, false, dataFile},    {dataCol, false, false, dataFile},
+                                         {mixCol, true, false, mixedFile},    {mixCol, false, false, mixedFile},
+                                         {mixCol, true, true, resampFile},    {mixCol, false, true, resampFile}};
+        if (!compareFile.empty()) {
+            plan.push_back({kComparison, true, false, compareFile});
+            plan.push_back({kComparison, false, false, compareFile});
+        }
         std::vector<PocFitSample> samples;
         for (const StorySample& s : plan) {
-            VariationConfig cfg = StoryLook(ss, s.column, s.inPeak, s.resampled);
-            cfg.legendLabel = StoryLabel(ss, s.column, s.resampled) + (s.inPeak ? " InPeak" : " OutOfPeak");
+            VariationConfig cfg;
+            if (s.column == kComparison) {
+                cfg = s.inPeak ? ss.comparisonIn[g] : ss.comparisonOut[g];
+                cfg.legendLabel = ss.comparisonColumn[g] + (s.inPeak ? " InPeak" : " OutOfPeak");
+            } else {
+                cfg = StoryLook(ss, s.column, s.inPeak, s.resampled);
+                cfg.legendLabel = StoryLabel(ss, s.column, s.resampled) + (s.inPeak ? " InPeak" : " OutOfPeak");
+            }
             samples.push_back({cfg, s.file, s.inPeak ? kPocRegionPeak : kPocRegionSideband});
         }
         std::vector<TH1*> owned;
         const std::vector<PocSystemSlices> systems = PocSliceSamples(cache, ref, slices, samples, cell.proxy, cell.dirPath, owned);
-        if (!systems.empty()) {
-            const PocSliceFitTable fits = PocFitSlices(systems, slices.size(), kSineModel, "Eta");
-            // The line p0 = C_0 + C_1 p1 of every sample, for plot 5 and the P0VsP1/ canvases
-            std::vector<PocLineFit> lineFits;
-            for (size_t s = 0; s < systems.size(); ++s) {
-                lineFits.push_back(FitP0VsP1(fits[s], Form("lineP0VsP1_%d_%zu", g, s)));
-                if (!lineFits.back().valid)
-                    CountSkip("StreamlinedStory, p0 vs p1 line of " + systems[s].cfg.legendLabel,
+        // The line p0 = C_0 + C_1 p1 of every sample of sys under one model, for plot 5 and the P0VsP1/ canvases, each also
+        // put back to its (column, region, twin) as its p0 is below; the free-frequency model fills the first twin only
+        auto fitLines = [&](const std::vector<PocSystemSlices>& sys, const PocSliceFitTable& fits, int m) {
+            std::vector<PocLineFit> lines;
+            for (size_t s = 0; s < sys.size(); ++s) {
+                lines.push_back(FitP0VsP1(fits[s], Form("lineP0VsP1_%d_%d_%zu", m, g, s)));
+                if (!lines.back().valid)
+                    CountSkip("StreamlinedStory, p0 vs p1 line of " + sys[s].cfg.legendLabel + " (" + models[m]->name + ")",
                               "fewer than three converged slices, a single p1, or no convergence", cell.dirPath);
+                for (size_t i = 0; i < samples.size(); ++i) {
+                    // The comparison has no column of plot 5: its line is drawn on its P0VsP1/ canvas alone
+                    if (samples[i].cfg.legendLabel != sys[s].cfg.legendLabel || plan[i].column == kComparison) continue;
+                    for (int twin = 0; twin < (m ? 1 : 2); ++twin)
+                        if (plan[i].column % 2 == 0 || plan[i].resampled == (twin == 1))
+                            plots[m].p0Lines[plan[i].column][plan[i].inPeak ? 0 : 1][twin] = lines.back();
+                }
             }
+            return lines;
+        };
+        if (!systems.empty()) {
+            const PocSliceFitTable fits = PocFitSlices(systems, slices, kSineModel, "Eta");
+            const std::vector<PocLineFit> lineFits = fitLines(systems, fits, 0);
             // The main view: every sample but the resampled mixed events (told apart by label, unique by construction;
             // a sample whose map is absent is not among the systems at all)
             std::set<std::string> resampledLabels;
@@ -7921,47 +9029,64 @@ StorySineResult DrawStorySineP0(FileCache& cache, TDirectory* fileRoot, const Po
                 (isResampled ? resampledFits : mainFits).push_back(fits[s]);
                 (isResampled ? resampledLines : mainLines).push_back(lineFits[s]);
             }
-            // Each sample's line back to its (column, region, twin), as its p0 is below
-            for (size_t s = 0; s < systems.size(); ++s)
-                for (size_t i = 0; i < samples.size(); ++i) {
-                    if (samples[i].cfg.legendLabel != systems[s].cfg.legendLabel) continue;
-                    for (int twin = 0; twin < 2; ++twin)
-                        if (plan[i].column % 2 == 0 || plan[i].resampled == (twin == 1))
-                            p0Lines[plan[i].column][plan[i].inPeak ? 0 : 1][twin] = lineFits[s];
-                }
             const std::string qaDir = cell.dirPath + "/SineFitQA/" + STORY_SYSTEM[g];
             const std::string qaHead = cell.head + ", " + STORY_SYSTEM[g];
-            summaries[g][0] = DrawPocSliceFits(fileRoot, qaDir, qaHead, "Eta", slices, mainSystems, mainFits, kSineModel, phiName,
-                                               etaName, yTitle, false, writePerSlice);
+            plots[0].summaries[g][0] = DrawPocSliceFits(fileRoot, qaDir, qaHead, "Eta", slices, mainSystems, mainFits, kSineModel,
+                                                        phiName, etaName, yTitle, false, writePerSlice);
             if (mainSystems.size() < systems.size()) // Otherwise the full view would only repeat the main one
-                summaries[g][1] = DrawPocSliceFits(fileRoot, qaDir + "/" + fullView, qaHead + ", with the resampled mixing",
-                                                   "Eta", slices, systems, fits, kSineModel, phiName, etaName, yTitle, false,
-                                                   false);
+                plots[0].summaries[g][1] = DrawPocSliceFits(fileRoot, qaDir + "/" + fullView, qaHead + ", with the resampled mixing",
+                                                            "Eta", slices, systems, fits, kSineModel, phiName, etaName, yTitle,
+                                                            false, false);
             // p0 against p1, one canvas per sample: the main view's samples in P0VsP1/, the resampled mixed events'
             // in the full view's (each sample once, so the full view does not repeat the main one's)
             DrawStoryP0VsP1(fileRoot, qaDir + "/P0VsP1", qaHead, slices, mainSystems, mainFits, mainLines, etaName);
             DrawStoryP0VsP1(fileRoot, qaDir + "/" + fullView + "/P0VsP1", qaHead, slices, resampledSystems, resampledFits,
                             resampledLines, etaName);
 
+            // Note27Checks/: the checks of note 27 on the main view's samples, with plot 4's condensed Delta p0 (in-peak
+            // data, plan[0], minus the in-peak control, plan[2]) as condensed just above
+            const PocCondensed* plot4 = PocFindCondensed(plots[0].summaries[g][0].p0Diff,
+                                                         samples[0].cfg.legendLabel + " - " + samples[2].cfg.legendLabel);
+            DrawNote27Checks(fileRoot, qaDir + "/Note27Checks", qaHead, cell, slices, mainSystems, mainFits,
+                             samples[0].cfg.legendLabel, samples[2].cfg.legendLabel, ss.control, plot4 ? &plot4->plain : nullptr,
+                             etaName);
+
+            // FreeFrequencyQA/: the main view's samples with the frequency free, their p0 against p1, and the two fits
+            // compared slice by slice. Single borrow: the resampled mixed events are not refitted
+            const std::string freeDir = qaDir + "/FreeFrequencyQA";
+            const PocSliceFitTable freeFits = PocFitSlices(mainSystems, slices, kSineFreeModel, "EtaFree");
+            const std::vector<PocLineFit> freeLines = fitLines(mainSystems, freeFits, 1);
+            plots[1].summaries[g][0] = DrawPocSliceFits(fileRoot, freeDir, qaHead, "Eta", slices, mainSystems, freeFits,
+                                                        kSineFreeModel, phiName, etaName, yTitle, false, writePerSlice);
+            DrawStoryP0VsP1(fileRoot, freeDir + "/P0VsP1", qaHead + ", free frequency", slices, mainSystems, freeFits, freeLines,
+                            etaName);
+            DrawPocFrequencyComparison(fileRoot, freeDir, qaHead, "Eta", slices, mainSystems, mainFits, freeFits, etaName);
+
             // SineFitQA_Clean/<System>/: the main view's fits again, for presentation. One mass region per canvas, Data
-            // against Mix. Jet, labelled by sample alone: the region is in the title, and p0 is called R_0
+            // against its control (and the comparison, where there is one), labelled by sample alone: the region is in
+            // the title, and p0 is called R_0
             const std::string cleanDir = cell.dirPath + "/SineFitQA_Clean/" + STORY_SYSTEM[g];
             const std::string systemHead = cell.proxy + ", " + StorySystemText(g);
             const std::string regionName[2] = {keys[g].peak, keys[g].sideband};
-            const std::string modelText = yTitle + " = R_{0} + p_{1} sin[p_{2} (" + phiName + ")]";
-            // Each region's two samples in the main view (plan[0] to plan[3]), by label: [region][0 Data, 1 Mix. Jet]
-            int mainOf[2][2] = {{-1, -1}, {-1, -1}}; // -1: absent, already counted when its map was fetched
+            const std::string modelText = yTitle + " = " + ModelLatex(kSineModel, phiName, "R_{0}");
+            // Each region's samples in the main view, by label: [region][0 Data, 1 the control, 2 the comparison]
+            const int kWhichComparison = 2;
+            int mainOf[2][3] = {{-1, -1, -1}, {-1, -1, -1}}; // -1: absent (counted when its map was fetched) or none
             for (size_t s = 0; s < mainSystems.size(); ++s)
-                for (int i = 0; i < 4; ++i)
-                    if (samples[i].cfg.legendLabel == mainSystems[s].cfg.legendLabel)
-                        mainOf[plan[i].inPeak ? 0 : 1][plan[i].column % 2] = static_cast<int>(s);
+                for (size_t i = 0; i < samples.size(); ++i) {
+                    if (plan[i].resampled || samples[i].cfg.legendLabel != mainSystems[s].cfg.legendLabel) continue;
+                    const int which = (plan[i].column == kComparison) ? kWhichComparison : plan[i].column % 2;
+                    mainOf[plan[i].inPeak ? 0 : 1][which] = static_cast<int>(s);
+                }
             // A sample's look on these canvases: its story look, under its column's name
             auto cleanLook = [&](int region, int which) {
+                if (which == kWhichComparison)
+                    return PocRelabel(region == 0 ? ss.comparisonIn[g] : ss.comparisonOut[g], ss.comparisonColumn[g]);
                 const int col = which ? mixCol : dataCol;
                 return PocRelabel(StoryLook(ss, col, region == 0, false), ss.column[col]);
             };
-            // PerSlice/: per shown slice and region, the two samples with their fitted curves (dashed if not converged),
-            // and the model in a box
+            // PerSlice/: per shown slice and region, Data and the control with their fitted curves (dashed if not
+            // converged), and the model in a box. The comparison stays off: these are the slides' canvases
             for (size_t k = 0; k < slices.size() && writePerSlice; ++k) {
                 if (!slices[k].shown) continue;
                 for (int region = 0; region < 2; ++region) {
@@ -7971,13 +9096,16 @@ StorySineResult DrawStorySineP0(FileCache& cache, TDirectory* fileRoot, const Po
                         const int s = mainOf[region][which];
                         if (s < 0 || !mainSystems[s].profiles[k]) continue;
                         TProfile* prof = mainSystems[s].profiles[k];
-                        const OddPlusConstantFitResult& f = mainFits[s][k];
+                        const ProfileFitResult& f = mainFits[s][k];
                         VariationConfig cfg = cleanLook(region, which);
-                        if (!f.valid) cfg.legendLabel += f.hasParameters ? " (fit not converged)" : " (fit failed)";
+                        if (!slices[k].fitted)
+                            cfg.legendLabel += " (not fitted)";
+                        else if (!f.valid)
+                            cfg.legendLabel += f.hasParameters ? " (fit not converged)" : " (fit failed)";
                         bundles.push_back({prof, cfg});
                         if (f.hasParameters)
-                            curves.push_back(OddPlusConstantCurve(kSineModel, f, Form("fStoryClean_%d_%d_%zu_%d", g, region, k, which),
-                                                                  prof->GetXaxis()->GetXmin(), prof->GetXaxis()->GetXmax(), cfg.color));
+                            curves.push_back(ModelCurve(kSineModel, f, Form("fStoryClean_%d_%d_%zu_%d", g, region, k, which),
+                                                        prof->GetXaxis()->GetXmin(), prof->GetXaxis()->GetXmax(), cfg.color));
                     }
                     if (bundles.empty()) continue;
                     DrawComparisonCanvas(bundles, Form("Canvas_EtaSlice%02zu_%s", k, region ? "OutOfPeak" : "InPeak"),
@@ -7987,16 +9115,17 @@ StorySineResult DrawStorySineP0(FileCache& cache, TDirectory* fileRoot, const Po
                     for (TF1* f : curves) delete f;
                 }
             }
-            // R_0 per slice, one canvas per region, nothing fitted: the eta dependence of Data and of Mix. Jet
+            // R_0 per slice, one canvas per region, nothing fitted: the eta dependence of Data, of the control and of the
+            // comparison
             const double xLo = slices.front().lo, xHi = slices.back().hi;
             for (int region = 0; region < 2; ++region) {
                 std::vector<PocAsymSeries> levels;
-                for (int which = 0; which < 2; ++which) {
+                for (int which = 0; which <= kWhichComparison; ++which) {
                     const int s = mainOf[region][which];
                     if (s < 0) continue;
                     PocAsymSeries series{cleanLook(region, which), {}};
                     for (size_t k = 0; k < slices.size(); ++k) {
-                        const OddPlusConstantFitResult& f = mainFits[s][k];
+                        const ProfileFitResult& f = mainFits[s][k];
                         if (f.valid)
                             series.points.push_back({0.5 * (slices[k].lo + slices[k].hi), slices[k].hi - slices[k].lo, f.p0,
                                                      f.p0Hesse, f.p0Hesse});
@@ -8007,41 +9136,100 @@ StorySineResult DrawStorySineP0(FileCache& cache, TDirectory* fileRoot, const Po
                 DrawPocAsymSeries(levels, xLo, xHi, std::string("Canvas_R0VsEta_") + (region ? "OutOfPeak" : "InPeak"),
                                   systemHead + ": sine R_{0}, " + regionName[region], fileRoot, cleanDir, etaName, "R_{0}", false);
             }
-            // In-peak Data - Mix. Jet per slice, with the constant fitted to it: plot 4's points and value
-            const int dataIn = mainOf[0][0], mixIn = mainOf[0][1];
-            if (dataIn >= 0 && mixIn >= 0) {
-                PocAsymSeries delta{PocRelabel(ss.in[dataCol], ss.column[dataCol] + " - " + ss.column[mixCol]), {}};
-                std::vector<ValErr> deltaVals;
+            // In-peak Data - control per slice, with the constant fitted to it (plot 4's points and value), and Data - the
+            // comparison beside it where there is one. The data's look for the first, as plot 4; the comparison's for the
+            // second. Each difference is also kept slice by slice (missing where either fit failed), for the even parts
+            const int dataIn = mainOf[0][0];
+            std::vector<PocAsymSeries> deltas;
+            std::vector<PocConstantFit> deltaFits;
+            std::vector<std::vector<ValErr>> deltaPerSlice;
+            std::vector<VariationConfig> deltaEvenLooks; // The subtracted sample's own look, for Canvas_EvenPartVsAbsEta
+            for (int which = 1; which <= kWhichComparison && dataIn >= 0; ++which) {
+                const int other = mainOf[0][which];
+                if (other < 0) continue;
+                const bool isComparison = (which == kWhichComparison);
+                const std::string label = ss.column[dataCol] + " - " + (isComparison ? ss.comparisonColumn[g] : ss.column[mixCol]);
+                PocAsymSeries delta{PocRelabel(isComparison ? ss.comparisonIn[g] : ss.in[dataCol], label), {}};
+                std::vector<ValErr> deltaVals, perSlice(slices.size(), kPocMissing);
                 for (size_t k = 0; k < slices.size(); ++k) {
-                    if (!mainFits[dataIn][k].valid || !mainFits[mixIn][k].valid) continue;
-                    const ValErr d = PocP0Difference(mainFits[dataIn][k], mainFits[mixIn][k]); // As every Delta p0
+                    if (!mainFits[dataIn][k].valid || !mainFits[other][k].valid) continue;
+                    const ValErr d = PocP0Difference(mainFits[dataIn][k], mainFits[other][k]); // As every Delta p0
                     deltaVals.push_back(d);
+                    perSlice[k] = d;
                     delta.points.push_back({0.5 * (slices[k].lo + slices[k].hi), slices[k].hi - slices[k].lo, d.first, d.second,
                                             d.second});
                 }
-                DrawPocAsymSeries({delta}, xLo, xHi, "Canvas_DeltaR0VsEta", systemHead + ": sine #DeltaR_{0}, " + regionName[0],
-                                  fileRoot, cleanDir, etaName, "#DeltaR_{0}", true, {PocFitConstant(deltaVals)});
+                deltas.push_back(delta);
+                deltaFits.push_back(PocFitConstant(deltaVals));
+                deltaPerSlice.push_back(perSlice);
+                deltaEvenLooks.push_back(PocRelabel(cleanLook(0, which), label));
             }
+            if (!deltas.empty())
+                DrawPocAsymSeries(deltas, xLo, xHi, "Canvas_DeltaR0VsEta", systemHead + ": sine #DeltaR_{0}, " + regionName[0],
+                                  fileRoot, cleanDir, etaName, "#DeltaR_{0}", true, deltaFits);
+
+            // The even parts over |eta_Proxy|, 1/2 [y(eta) + y(-eta)] (PocSymmetrize, as in SymmetrizationQA/), of the data's
+            // in-peak R_0 and of each in-peak Delta R_0, a constant fitted to each. Each curve takes its own sample's look:
+            // the data's, the control's, the comparison's. A control whose p0 is odd in eta_Proxy subtracts nothing even,
+            // so its Delta R_0 lies on the data's curve: random directions do exactly that (see the README, "RandomJet/")
+            const std::vector<int> mirror = PocMirrorOf(slices);
+            double absHi = 0.;
+            for (const PocSlice& sl : slices) absHi = std::max(absHi, std::max(std::abs(sl.lo), std::abs(sl.hi)));
+            std::vector<PocAsymSeries> evens;
+            std::vector<PocConstantFit> evenFits;
+            std::vector<std::vector<ValErr>> evenInputs;
+            std::vector<VariationConfig> evenLooks;
+            if (dataIn >= 0) {
+                std::vector<ValErr> dataR0(slices.size(), kPocMissing);
+                for (size_t k = 0; k < slices.size(); ++k)
+                    if (mainFits[dataIn][k].valid) dataR0[k] = {mainFits[dataIn][k].p0, mainFits[dataIn][k].p0Hesse};
+                evenInputs.push_back(dataR0);
+                evenLooks.push_back(PocRelabel(cleanLook(0, 0), ss.column[dataCol] + " R_{0}"));
+            }
+            for (size_t d = 0; d < deltaPerSlice.size(); ++d) {
+                evenInputs.push_back(deltaPerSlice[d]);
+                evenLooks.push_back(deltaEvenLooks[d]);
+            }
+            for (size_t e = 0; e < evenInputs.size(); ++e) {
+                PocAsymSeries average{evenLooks[e], {}}, oddPart{evenLooks[e], {}};
+                std::vector<ValErr> averageValues;
+                PocSymmetrize(slices, mirror, evenInputs[e], average.points, oddPart.points, averageValues);
+                evens.push_back(average);
+                evenFits.push_back(PocFitConstant(averageValues));
+            }
+            if (!evens.empty())
+                DrawPocAsymSeries(evens, 0., absHi, "Canvas_EvenPartVsAbsEta",
+                                  systemHead + ": even part #frac{1}{2}[y(+#eta) + y(-#eta)] of R_{0} and #DeltaR_{0}, " + regionName[0],
+                                  fileRoot, cleanDir, "|" + etaName + "|", "even part", true, evenFits);
         }
         for (TH1* h : owned) delete h;
-        for (size_t i = 0; i < samples.size(); ++i) {
-            // Each sample's constant from the view it is drawn in (the same fits, so the same value in both)
-            const PocCondensed* found = PocFindCondensed(summaries[g][plan[i].resampled ? 1 : 0].p0, samples[i].cfg.legendLabel);
-            if (!found) continue; // Not fitted: its file or map is absent (counted), or no slice converged
-            for (int twin = 0; twin < 2; ++twin)
-                if (plan[i].column % 2 == 0 || plan[i].resampled == (twin == 1))
-                    p0[plan[i].column][plan[i].inPeak ? 0 : 1][twin] = &found->plain;
+        // Each model's condensed values, for plots 3 to 5 (the free-frequency model has its main view alone)
+        for (int m = 0; m < 2; ++m) {
+            StorySinePlots& sp = plots[m];
+            const int nTwins = m ? 1 : 2;
+            for (size_t i = 0; i < samples.size(); ++i) {
+                if (plan[i].column == kComparison) continue; // No column of plots 3 to 5
+                // Each sample's constant from the view it is drawn in (the same fits, so the same value in both)
+                const PocCondensed* found = PocFindCondensed(sp.summaries[g][plan[i].resampled ? 1 : 0].p0, samples[i].cfg.legendLabel);
+                if (!found) continue; // Not fitted: its file or map is absent (counted), no slice converged, or not refitted
+                for (int twin = 0; twin < nTwins; ++twin)
+                    if (plan[i].column % 2 == 0 || plan[i].resampled == (twin == 1))
+                        sp.p0[plan[i].column][plan[i].inPeak ? 0 : 1][twin] = &found->plain;
+            }
+            // In-peak Data - control (plan[2]), and against the resampled control in its view (plan[4])
+            for (int twin = 0; twin < nTwins; ++twin) {
+                const std::string diffLabel = samples[0].cfg.legendLabel + " - " + samples[twin ? 4 : 2].cfg.legendLabel;
+                if (const PocCondensed* found = PocFindCondensed(sp.summaries[g][twin].p0Diff, diffLabel))
+                    sp.deltaP0[g][twin] = &found->plain;
+            }
+            // The data's InPeak - OutOfPeak (plan[1] is the data's OutOfPeak), from the main view: it holds both data samples
+            if (const PocCondensed* found = PocFindCondensed(sp.summaries[g][0].p0Diff,
+                                                             samples[0].cfg.legendLabel + " - " + samples[1].cfg.legendLabel))
+                sp.deltaInOut[g] = &found->plain;
         }
-        // In-peak Data - Mix. Jet (plan[2]), and against the resampled mixed events in their view (plan[4])
-        for (int twin = 0; twin < 2; ++twin) {
-            const std::string diffLabel = samples[0].cfg.legendLabel + " - " + samples[twin ? 4 : 2].cfg.legendLabel;
-            if (const PocCondensed* found = PocFindCondensed(summaries[g][twin].p0Diff, diffLabel)) deltaP0[g][twin] = &found->plain;
-        }
-        // The data's InPeak - OutOfPeak (plan[1] is the data's OutOfPeak), from the main view: it holds both data samples
-        if (const PocCondensed* found = PocFindCondensed(summaries[g][0].p0Diff,
-                                                         samples[0].cfg.legendLabel + " - " + samples[1].cfg.legendLabel))
-            deltaInOut[g] = &found->plain;
-        // SineFitQA_Clean/<System>/Canvas_DeltaR0: the system's two condensed Delta R_0 (plots 4_1 and 4), PDG errors
+        const StorySinePlots& mainFit = plots[0];
+        // SineFitQA_Clean/<System>/Canvas_DeltaR0: the system's two condensed Delta R_0 (plots 4_1 and 4), PDG errors, and
+        // the in-peak Data - comparison as a third column where there is one (condensed in the main view, as plot 4)
         PocPanel cleanDeltaPanel;
         cleanDeltaPanel.title = cell.proxy + ", " + StorySystemText(g) + ": sine #DeltaR_{0}";
         cleanDeltaPanel.yTitle = "#DeltaR_{0}";
@@ -8049,147 +9237,29 @@ StorySineResult DrawStorySineP0(FileCache& cache, TDirectory* fileRoot, const Po
         cleanDeltaPanel.columnSeparators = true;
         cleanDeltaPanel.labels = {ss.column[dataCol] + ": InPeak - OutOfPeak", ss.column[dataCol] + " - " + ss.column[mixCol] + ", InPeak"};
         cleanDeltaPanel.cfgs = {ss.in[dataCol], ss.in[dataCol]};
-        for (const PocConstantFit* f : {deltaInOut[g], deltaP0[g][0]})
+        std::vector<const PocConstantFit*> cleanDeltas = {mainFit.deltaInOut[g], mainFit.deltaP0[g][0]};
+        for (size_t i = 0; i < samples.size(); ++i) {
+            if (plan[i].column != kComparison || !plan[i].inPeak) continue;
+            const PocCondensed* found = PocFindCondensed(mainFit.summaries[g][0].p0Diff,
+                                                         samples[0].cfg.legendLabel + " - " + samples[i].cfg.legendLabel);
+            cleanDeltaPanel.labels.push_back(ss.column[dataCol] + " - " + ss.comparisonColumn[g] + ", InPeak");
+            cleanDeltaPanel.cfgs.push_back(ss.in[dataCol]);
+            cleanDeltas.push_back(found ? &found->plain : nullptr);
+        }
+        for (const PocConstantFit* f : cleanDeltas)
             cleanDeltaPanel.vals.push_back((f && f->valid) ? ValErr{f->value, f->ScaledError()} : kPocMissing);
         cleanDeltaPanel.note = "PDG-error: #sigma #times #sqrt{#chi^{2}/ndf} where #chi^{2}/ndf > 1";
         DrawPocPanels({cleanDeltaPanel}, "Canvas_DeltaR0", cell.head + ", " + STORY_SYSTEM[g] + ": sine #DeltaR_{0}", fileRoot,
                       cell.dirPath + "/SineFitQA_Clean/" + STORY_SYSTEM[g], false, false);
         // For EQD/, by value: the condensed fits live in summaries, local to this function
-        if (deltaP0[g][0]) result.deltaMixed[g] = *deltaP0[g][0];
-        if (deltaInOut[g]) result.deltaInOut[g] = *deltaInOut[g];
+        if (mainFit.deltaP0[g][0]) result.deltaMixed[g] = *mainFit.deltaP0[g][0];
+        if (mainFit.deltaInOut[g]) result.deltaInOut[g] = *mainFit.deltaInOut[g];
     }
     delete ref;
 
-    const std::string model = "per " + etaName + " bin: " + yTitle + " = p_{0} + p_{1} sin[p_{2} (" + phiName + ")]";
-    for (int twin = 0; twin < 2; ++twin) {
-        const bool resampled = (twin == 1);
-        StoryColumns plain, pdg, redChi2;
-        for (int col = 0; col < 4; ++col)
-            for (int region = 0; region < 2; ++region) {
-                const PocConstantFit* f = p0[col][region][twin];
-                if (!f || !f->valid) continue;
-                ValErr* plainRow = region ? plain.out : plain.in; // The region's slots on each canvas
-                ValErr* pdgRow   = region ? pdg.out : pdg.in;
-                ValErr* chi2Row  = region ? redChi2.out : redChi2.in;
-                plainRow[col] = {f->value, f->error};
-                pdgRow[col]   = {f->value, f->ScaledError()};
-                if (f->ndf > 0) chi2Row[col] = {f->chi2 / f->ndf, 0.}; // No error bar: it is a fit quality
-            }
-        const std::string suffix = resampled ? StoryTwinSuffix() : "";
-        if (resampled && !plain.AnyMixed()) {
-            CountSkip("StreamlinedStory, Canvas_3_SineP0R" + suffix, "no resampled mixed events", cell.dirPath);
-            continue;
-        }
-        const std::string what = StorySamplesText(cell.proxy);
-        PocPanel plainPanel = StoryRegionsPanel(ss, key, plain, resampled, what + ": sine p_{0}", "p_{0}");
-        plainPanel.note = model;
-        DrawPocPanels({plainPanel}, "Canvas_3_SineP0R" + suffix, cell.head + ": sine p_{0} of every sample", fileRoot, cell.dirPath,
-                      false, false);
-        PocPanel pdgPanel = StoryRegionsPanel(ss, key, pdg, resampled, what + ": sine p_{0}, PDG errors", "p_{0}");
-        pdgPanel.note = model + "\nPDG-error: #sigma #times #sqrt{#chi^{2}/ndf} where #chi^{2}/ndf > 1";
-        PocPanel qualityPanel = StoryRegionsPanel(ss, key, redChi2, resampled, what + ": #chi^{2}/ndf of the constants", "#chi^{2}/ndf");
-        qualityPanel.zeroLine = false;
-        DrawPocPanels({pdgPanel, qualityPanel}, "Canvas_3_SineP0R_PDG" + suffix,
-                      cell.head + ": sine p_{0} of every sample, PDG errors", fileRoot, cell.dirPath, false, false);
-        // InPeak - OutOfPeak of the condensed p0, per column, as plots 1 and 2 do with their means: the difference of
-        // the two levels (disjoint candidates, so quadrature is exact). Plot 4_1 has the data's difference formed bin by
-        // bin instead: the two weigh the bins differently (equal when the regions' errors are proportional bin by bin),
-        // and only that one has a chi2/ndf, which says whether the two regions share their eta dependence.
-        PocPanel inOutPanel = StoryInMinusOutPanel(ss, plain, resampled, what + ": sine p_{0}, InPeak - OutOfPeak", "#Deltap_{0}");
-        inOutPanel.note = model;
-        DrawPocPanels({inOutPanel}, "Canvas_3_SineP0R_InMinusOut" + suffix,
-                      cell.head + ": sine p_{0}, InPeak - OutOfPeak", fileRoot, cell.dirPath, false, false);
-        PocPanel inOutPdgPanel = StoryInMinusOutPanel(ss, pdg, resampled, what + ": sine p_{0}, InPeak - OutOfPeak, PDG errors",
-                                                      "#Deltap_{0}");
-        inOutPdgPanel.note = model + "\nPDG-error: #sigma #times #sqrt{#chi^{2}/ndf} where #chi^{2}/ndf > 1, per region";
-        DrawPocPanels({inOutPdgPanel}, "Canvas_3_SineP0R_InMinusOut_PDG" + suffix,
-                      cell.head + ": sine p_{0}, InPeak - OutOfPeak, PDG errors", fileRoot, cell.dirPath, false, false);
-
-        // Plot 4: Delta p0 bin by bin, then the constant, for both systems
-        ValErr deltaPlain[2] = {kPocMissing, kPocMissing}, deltaPdg[2] = {kPocMissing, kPocMissing};
-        ValErr deltaChi2[2] = {kPocMissing, kPocMissing};
-        for (int g = 0; g < 2; ++g) {
-            const PocConstantFit* f = deltaP0[g][twin];
-            if (!f || !f->valid) continue;
-            deltaPlain[g] = {f->value, f->error};
-            deltaPdg[g]   = {f->value, f->ScaledError()};
-            if (f->ndf > 0) deltaChi2[g] = {f->chi2 / f->ndf, 0.};
-        }
-        const std::string deltaNote = "#Deltap_{0} = p_{0}(Data) - p_{0}(" + STORY_MIXED_LABEL + ") in each " + etaName + " bin\n" +
-                                      "both in " + key.peak;
-        PocPanel deltaPanel = StoryDeltaPanel(ss, deltaPlain, resampled, what + ": sine #Deltap_{0}, InPeak", "#Deltap_{0}");
-        deltaPanel.note = deltaNote;
-        DrawPocPanels({deltaPanel}, "Canvas_4_SineDeltaP0R" + suffix, cell.head + ": sine #Deltap_{0}, Data - " + STORY_MIXED_LABEL,
-                      fileRoot, cell.dirPath, false, false);
-        PocPanel deltaPdgPanel = StoryDeltaPanel(ss, deltaPdg, resampled, what + ": sine #Deltap_{0}, PDG errors", "#Deltap_{0}");
-        deltaPdgPanel.note = deltaNote + "\nPDG-error: #sigma #times #sqrt{#chi^{2}/ndf} where #chi^{2}/ndf > 1";
-        PocPanel deltaQualityPanel = StoryDeltaPanel(ss, deltaChi2, resampled, what + ": #chi^{2}/ndf of the constants",
-                                                     "#chi^{2}/ndf");
-        deltaQualityPanel.zeroLine = false;
-        DrawPocPanels({deltaPdgPanel, deltaQualityPanel}, "Canvas_4_SineDeltaP0R_PDG" + suffix,
-                      cell.head + ": sine #Deltap_{0}, Data - " + STORY_MIXED_LABEL + ", PDG errors", fileRoot, cell.dirPath,
-                      false, false);
-
-        // Plot 4_1: plot 4's two columns, each followed by its system's data InPeak - OutOfPeak, also bin by bin. The data
-        // column is the same in both twins.
-        ValErr pairPlain[4], pairPdg[4], pairChi2[4];
-        std::fill_n(pairPlain, 4, kPocMissing);
-        std::fill_n(pairPdg, 4, kPocMissing);
-        std::fill_n(pairChi2, 4, kPocMissing);
-        for (int g = 0; g < 2; ++g)
-            for (int k = 0; k < 2; ++k) {
-                const PocConstantFit* f = k ? deltaInOut[g] : deltaP0[g][twin];
-                if (!f || !f->valid) continue;
-                pairPlain[2 * g + k] = {f->value, f->error};
-                pairPdg[2 * g + k]   = {f->value, f->ScaledError()};
-                if (f->ndf > 0) pairChi2[2 * g + k] = {f->chi2 / f->ndf, 0.};
-            }
-        const std::string pairNote = "#Deltap_{0} in each " + etaName + " bin: Data - " + STORY_MIXED_LABEL + " both in " + key.peak +
-                                     "\nInPeak - OutOfPeak: " + key.peak + " minus " + key.sideband;
-        PocPanel pairPanel = StoryDeltaInOutPanel(ss, pairPlain, resampled, what + ": sine #Deltap_{0}", "#Deltap_{0}");
-        pairPanel.note = pairNote;
-        DrawPocPanels({pairPanel}, "Canvas_4_1_SineDeltaP0R" + suffix,
-                      cell.head + ": sine #Deltap_{0}, Data - " + STORY_MIXED_LABEL + " and InPeak - OutOfPeak", fileRoot,
-                      cell.dirPath, false, false);
-        PocPanel pairPdgPanel = StoryDeltaInOutPanel(ss, pairPdg, resampled, what + ": sine #Deltap_{0}, PDG errors", "#Deltap_{0}");
-        pairPdgPanel.note = pairNote + "\nPDG-error: #sigma #times #sqrt{#chi^{2}/ndf} where #chi^{2}/ndf > 1";
-        PocPanel pairQualityPanel = StoryDeltaInOutPanel(ss, pairChi2, resampled, what + ": #chi^{2}/ndf of the constants",
-                                                         "#chi^{2}/ndf");
-        pairQualityPanel.zeroLine = false;
-        DrawPocPanels({pairPdgPanel, pairQualityPanel}, "Canvas_4_1_SineDeltaP0R_PDG" + suffix,
-                      cell.head + ": sine #Deltap_{0}, Data - " + STORY_MIXED_LABEL + " and InPeak - OutOfPeak, PDG errors",
-                      fileRoot, cell.dirPath, false, false);
-
-        // Plot 5: each sample's line p0 = C_0 + C_1 p1 over the eta_Proxy bins. C_0 is p0 where the sine vanishes, and
-        // C_1 the slope of the leak. Both panels on one canvas, so a level is read next to the leak it was freed of.
-        StoryColumns c0Plain, c1Plain, c0Pdg, c1Pdg, lineChi2;
-        for (int col = 0; col < 4; ++col)
-            for (int region = 0; region < 2; ++region) {
-                const PocLineFit& lineFit = p0Lines[col][region][twin];
-                if (!lineFit.valid) continue;
-                const double scale = lineFit.PdgScale();
-                (region ? c0Plain.out : c0Plain.in)[col] = {lineFit.c0, lineFit.c0Error};
-                (region ? c1Plain.out : c1Plain.in)[col] = {lineFit.c1, lineFit.c1Error};
-                (region ? c0Pdg.out : c0Pdg.in)[col]     = {lineFit.c0, scale * lineFit.c0Error};
-                (region ? c1Pdg.out : c1Pdg.in)[col]     = {lineFit.c1, scale * lineFit.c1Error};
-                (region ? lineChi2.out : lineChi2.in)[col] = {lineFit.chi2 / lineFit.ndf, 0.}; // valid implies ndf > 0
-            }
-        const std::string lineNote = "per sample: p_{0} = C_{0} + C_{1} p_{1} over the " + etaName + " bins";
-        PocPanel c0Panel = StoryRegionsPanel(ss, key, c0Plain, resampled, what + ": C_{0}, p_{0} at zero sine", "C_{0}");
-        c0Panel.note = lineNote;
-        PocPanel c1Panel = StoryRegionsPanel(ss, key, c1Plain, resampled, what + ": C_{1}, slope of p_{0} in p_{1}", "C_{1}");
-        DrawPocPanels({c0Panel, c1Panel}, "Canvas_5_SineInterceptR" + suffix,
-                      cell.head + ": sine p_{0} = C_{0} + C_{1} p_{1} of every sample", fileRoot, cell.dirPath, false, false);
-        PocPanel c0PdgPanel = StoryRegionsPanel(ss, key, c0Pdg, resampled, what + ": C_{0}, PDG errors", "C_{0}");
-        c0PdgPanel.note = lineNote + "\nPDG-error: #sigma #times #sqrt{#chi^{2}/ndf} where #chi^{2}/ndf > 1";
-        PocPanel c1PdgPanel = StoryRegionsPanel(ss, key, c1Pdg, resampled, what + ": C_{1}, PDG errors", "C_{1}");
-        PocPanel lineQualityPanel = StoryRegionsPanel(ss, key, lineChi2, resampled, what + ": #chi^{2}/ndf of the lines",
-                                                      "#chi^{2}/ndf");
-        lineQualityPanel.zeroLine = false;
-        DrawPocPanels({c0PdgPanel, c1PdgPanel, lineQualityPanel}, "Canvas_5_SineInterceptR_PDG" + suffix,
-                      cell.head + ": sine p_{0} = C_{0} + C_{1} p_{1} of every sample, PDG errors", fileRoot, cell.dirPath,
-                      false, false);
-    }
+    // Plots 3 to 5: the main fit in both twins, and the free-frequency one, single borrow, in <Proxy>/FreeFrequencyQA/
+    DrawStorySinePlots(fileRoot, cell.dirPath, cell, ss, key, plots[0], *models[0], 2);
+    DrawStorySinePlots(fileRoot, cell.dirPath + "/FreeFrequencyQA", cell, ss, key, plots[1], *models[1], 1);
     return result;
 }
 
@@ -8253,8 +9323,8 @@ void DrawEqd(TDirectory* fileRoot, const std::string& dirPath, const PocCell& ce
     // integrated ones for a longitudinal ring (no sine fit, so its slots stay missing and its column is never drawn)
     const int nEstimates = sine ? 3 : 2;
     const std::string estimatesText = sine ? "the three estimates" : "the two integrated estimates";
-    const std::string estimateLabel[3] = {"Data: InPeak - OutOfPeak", "InPeak: Data - " + STORY_MIXED_LABEL,
-                                          "Sine fits, InPeak: Data - " + STORY_MIXED_LABEL};
+    const std::string estimateLabel[3] = {"Data: InPeak - OutOfPeak", "InPeak: Data - " + ss.control,
+                                          "Sine fits, InPeak: Data - " + ss.control};
     ValErr estimate[2][3];
     for (int g = 0; g < 2; ++g) {
         const ValErr& dataIn = integrated.means.in[2 * g];
@@ -8367,28 +9437,56 @@ void DrawEqd(TDirectory* fileRoot, const std::string& dirPath, const PocCell& ce
 }
 
 /**
- * @brief Writes ProofOfConcept/StreamlinedStory/ (see the block comment above): for every selection, species and proxy,
- *        plot 1 where the full ring's centrality-selected data file exists, plot 2 where R_z's does, and plot 3 with
- *        plot 1. The PerSlice/ canvases of plot 3 follow gPocPerBinNominalOnly, as the AEE mosaics do. The Default
- *        selection's full ring and R_z also feed ProofOfConcept/EQD/ (DrawEqd), cell by cell.
- * @param families Full-ring families; R_z is the same family with its tag after the family suffix.
+ * @brief Writes ProofOfConcept/StreamlinedStory/ (see the block comment above): for every selection of STORY_SELECTIONS,
+ *        species and proxy, plot 1 where the full ring's centrality-selected data file exists, plot 2 where R_z's does,
+ *        and plot 3 with plot 1. The PerSlice/ canvases of plot 3 follow gPocPerBinNominalOnly, as the AEE mosaics do
+ *        (RandomJet/ counts as the Default event selection it shares). The Default selection's full ring and R_z also
+ *        feed ProofOfConcept/EQD/ (DrawEqd), cell by cell.
+ * @param families       Full-ring families; R_z is the same family with its tag after the family suffix.
+ * @param stylesByControl The story's labels and looks per control, by the control's file tag (PocSelection::controlTag).
+ *                        A selection whose control has no styles is skipped with a warning.
  */
 void DrawStreamlinedStory(FileCache& cache, TDirectory* fileRoot, const std::string& consumerDir, const std::string& ppRefDir,
-                          const std::vector<FamilyConfig>& families, const StoryStyles& ss) {
+                          const std::vector<FamilyConfig>& families, const std::map<std::string, StoryStyles>& stylesByControl) {
     const LongitudinalRing* ringZ = nullptr;
     for (const auto& lr : LONGITUDINAL_RINGS)
         if (lr.name == STORY_LONG_RING) ringZ = &lr;
     if (!ringZ) WarnSkip("StreamlinedStory, plot 2", STORY_LONG_RING + " is not in LONGITUDINAL_RINGS: no R_z plots");
-    for (const auto& sel : POC_SELECTIONS)
+    for (const auto& sel : STORY_SELECTIONS) {
+        const auto itStyles = stylesByControl.find(sel.controlTag);
+        if (itStyles == stylesByControl.end()) {
+            WarnSkip("StreamlinedStory/" + sel.folder, "no styles for its control " + sel.controlTag + " (no such sysVariation)");
+            continue;
+        }
+        const StoryStyles& ss = itStyles->second;
+        const bool mixedIsControl = (sel.controlTag == POC_MIXED_TAG);
+        const bool isDefault = (&sel == &STORY_SELECTIONS.front());
+        // The Default event selection, with either control: the nominal one for gPocPerBinNominalOnly
+        const bool isNominalSelection = (sel.tag == STORY_SELECTIONS.front().tag);
         for (const auto& fam : families)
             for (const auto& proxy : PROXIES) {
                 const std::string dirPath = "ProofOfConcept/StreamlinedStory/" + sel.folder + "/" + fam.familyName + "/" + proxy;
-                // The single-borrow and resampled files of one ring definition; false (counted once) when its data were not run
+                // The single-borrow and resampled files of one ring definition; false (counted once) when its data were not
+                // run, or when a control of its own (RandomJet/) was not: the story would only redraw its data's selection.
+                // Only the mixed events' resampled files are read (MIXED_RESAMPLES_TAG), although the consumer can resample
+                // random directions too: another control's twin has no control files, so its twins are skipped and counted
+                // by the plots themselves
                 auto makeCells = [&](const LongitudinalRing* lr, PocCell (&cells)[2]) {
+                    const std::string where = dirPath + (lr ? " (" + lr->name + ")" : "");
                     cells[0] = PocMakeCell(consumerDir, ppRefDir, sel, fam, lr);
-                    cells[1] = PocMakeCell(consumerDir, ppRefDir, sel, fam, lr, MIXED_RESAMPLES_TAG);
+                    if (mixedIsControl) {
+                        cells[1] = PocMakeCell(consumerDir, ppRefDir, sel, fam, lr, MIXED_RESAMPLES_TAG);
+                    } else {
+                        cells[1] = cells[0];
+                        cells[1].mixedFile.clear();
+                        cells[1].ppMixedFile.clear();
+                    }
                     if (gSystem->AccessPathName(cells[0].dataFile.c_str())) {
-                        CountSkip("StreamlinedStory", "data file not run", dirPath + (lr ? " (" + lr->name + ")" : ""));
+                        CountSkip("StreamlinedStory", "data file not run", where);
+                        return false;
+                    }
+                    if (!mixedIsControl && gSystem->AccessPathName(cells[0].mixedFile.c_str())) {
+                        CountSkip("StreamlinedStory", ss.control + " file (" + sel.controlTag + ") not run", where);
                         return false;
                     }
                     for (PocCell& c : cells) {
@@ -8422,10 +9520,9 @@ void DrawStreamlinedStory(FileCache& cache, TDirectory* fileRoot, const std::str
                 StoryIntegratedResult integrated, integratedLong;
                 if (hasFull) integrated = DrawStoryIntegrated(cache, fileRoot, full, "1_IntegratedR", ss, key);
                 if (hasLong) integratedLong = DrawStoryIntegrated(cache, fileRoot, longitudinal, "2_Integrated" + ringZ->shortName, ss, key);
-                const bool isDefault = (&sel == &POC_SELECTIONS.front());
                 const std::string eqdDir = EQD_DIR + "/" + fam.familyName + "/" + proxy;
                 if (hasFull) {
-                    const bool isNominal = isDefault && proxy == POC_NOMINAL_PROXY;
+                    const bool isNominal = isNominalSelection && proxy == POC_NOMINAL_PROXY;
                     const StorySineResult sine = DrawStorySineP0(cache, fileRoot, full, ss, keys, !gPocPerBinNominalOnly || isNominal);
                     // EQD/: the Default selection's full ring, from the numbers just drawn
                     if (isDefault) DrawEqd(fileRoot, eqdDir, full[0], ss, keys, integrated, &sine);
@@ -8436,6 +9533,7 @@ void DrawStreamlinedStory(FileCache& cache, TDirectory* fileRoot, const std::str
                     DrawEqd(fileRoot, eqdDir + "/" + ringZ->shortName, longitudinal[0], ss, keys, integratedLong, nullptr, ringZ,
                             hasFull ? &integrated : nullptr);
             }
+    }
 }
 
 // ===============================
@@ -8451,8 +9549,14 @@ void DrawStreamlinedStory(FileCache& cache, TDirectory* fileRoot, const std::str
 //   g   = sigma_paired/sigma_indep = sqrt(1 - 2 rho s_own s_dist/(s_own^2 + s_dist^2)), below 1 wherever rho > 0
 // Every folder holds:
 //   Canvas_ErrorGain        g
-//   Canvas_Correlation      rho, beside <cos zeta> of EventMixingQA/RingOverlap/ where it is booked (mixed events): for an
-//                           isotropic decay the full ring has rho = <cos zeta>, so the overlay is drawn for the full ring only
+//   Canvas_Correlation      rho, beside its isotropic-decay prediction from EventMixingQA/RingOverlap/ where that is booked
+//                           (mixed events): <cos zeta> for the full ring, <n_z n_z'>/sqrt(<n_z^2><n_z'^2>) for R_z. R_z^T's
+//                           would need sin^2(theta_Lambda) in all three moments, which is not booked
+//   Canvas_TrueRingContamination  the same overlap read as a mean: the fraction of a true ring P = A n_own that the mixed
+//                           events carry (note 26), <cos zeta> for the full ring and <n_z n_z'>/<n_z^2> for R_z and R_z^T.
+//                           Only the mixed-event columns have it, so the integrated canvas lists those alone, without a
+//                           redux twin. For the full ring it repeats the overlay of Canvas_Correlation, on purpose: every
+//                           family then has the same canvas with the same meaning
 //   Canvas_Subtraction      <D> with sigma_paired (integrated: beside the same value with sigma_indep)
 //   Canvas_PopulationShift  <R>_Data - <R_own>, for the columns of the FakePairings: R_own only holds the collisions whose
 //                           distorted proxy is valid, so <D> stands for Data - Distortion only where this is consistent with
@@ -8471,7 +9575,7 @@ void DrawStreamlinedStory(FileCache& cache, TDirectory* fileRoot, const std::str
 
 /// @brief The summary mirrors the consumer's folder name, so this spells both.
 const std::string PER_V0_DIR = "PerV0Subtraction/";
-/// @brief Where the consumer books the <cos zeta> of the mixed events (doEventMixingQA).
+/// @brief Where the consumer books the ring overlap of the mixed events (doEventMixingQA).
 const std::string RING_OVERLAP_DIR_IN_FILE = "EventMixingQA/RingOverlap/";
 
 /// @brief One x variable of PerV0Subtraction/: its objects, spelled as the consumer books them.
@@ -8480,15 +9584,16 @@ struct PerV0Variable {
     std::string ownName;  // R_own, in PerV0Subtraction/<Proxy>/
     std::string diffName; // D, in PerV0Subtraction/<Proxy>/
     std::string ringPath; // The Ring/<Proxy>/ counterpart: R_dist in the distortion file, <R> in the Data file
-    std::string cosZeta;  // EventMixingQA/RingOverlap/<Proxy>/ object on the same x; empty if there is none
+    std::string overlapSuffix; // The EventMixingQA/RingOverlap/<Proxy>/ objects on the same x (pCosZeta<suffix>, pNzOwnNzMix<suffix>,
+                               // ...); empty if there are none
     bool overPt;          // (proxy pT, centrality) maps, summed over pT (flows included): the x is centrality
 };
 const std::vector<PerV0Variable> PER_V0_VARIABLES = {
-    {"Integrated",   "pRingOwnIntegrated",              "pRingDiffIntegrated",              "pRingObservableIntegrated",                 "pCosZetaIntegrated",   false},
-    {"VsMass",       "pRingOwnVsMass",                  "pRingDiffVsMass",                  "MassDependence/pRingObservableMass",        "",                     false},
-    {"VsProxyPt",    "pRingOwnVsProxyPt",               "pRingDiffVsProxyPt",               "PtDependence/pRingVsProxyPt",               "pCosZetaVsProxyPt",    false},
-    {"VsCentrality", "p2dRingOwnVsProxyPtVsCentrality", "p2dRingDiffVsProxyPtVsCentrality", "PtDependence/p2dRingVsProxyPtVsCentrality", "pCosZetaVsCentrality", true},
-    {"VsEtaLambda",  "pRingOwnVsEtaLambda",             "pRingDiffVsEtaLambda",             "EtaDependence/pRingObservableEtaLambda",    "",                     false}};
+    {"Integrated",   "pRingOwnIntegrated",              "pRingDiffIntegrated",              "pRingObservableIntegrated",                 "Integrated",   false},
+    {"VsMass",       "pRingOwnVsMass",                  "pRingDiffVsMass",                  "MassDependence/pRingObservableMass",        "",             false},
+    {"VsProxyPt",    "pRingOwnVsProxyPt",               "pRingDiffVsProxyPt",               "PtDependence/pRingVsProxyPt",               "VsProxyPt",    false},
+    {"VsCentrality", "p2dRingOwnVsProxyPtVsCentrality", "p2dRingDiffVsProxyPtVsCentrality", "PtDependence/p2dRingVsProxyPtVsCentrality", "VsCentrality", true},
+    {"VsEtaLambda",  "pRingOwnVsEtaLambda",             "pRingDiffVsEtaLambda",             "EtaDependence/pRingObservableEtaLambda",    "",             false}};
 
 /**
  * @brief Per-bin candidate moments of one profile (bins 1..N), or of a TProfile2D summed over x, flows included, per y bin.
@@ -8572,7 +9677,8 @@ std::vector<PerV0Column> MakePerV0Columns(const std::string& consumerDir, const 
 struct PerV0Result {
     std::vector<double> edges;
     std::string xTitle;
-    std::vector<ValErr> gain, rho, paired, indep, shift, cosZeta;
+    std::vector<ValErr> gain, rho, paired, indep, shift;
+    std::vector<ValErr> rhoPredicted, contamination; // From EventMixingQA/RingOverlap/ (mixed events only)
     double n = 0.;    // Shared entries over the bins that passed the closures, for the log
     bool any = false; // At least one bin passed them
 };
@@ -8608,7 +9714,7 @@ bool ComputePerV0(FileCache& cache, const PerV0Column& col, const FamilyConfig& 
     }
 
     const size_t nb = own.size();
-    for (auto* v : {&r.gain, &r.rho, &r.paired, &r.indep, &r.shift, &r.cosZeta}) v->assign(nb, kPocMissing);
+    for (auto* v : {&r.gain, &r.rho, &r.paired, &r.indep, &r.shift, &r.rhoPredicted, &r.contamination}) v->assign(nb, kPocMissing);
     const double kClosureTolerance = 1e-3; // Of sigma_indep (see the block comment)
     for (size_t i = 0; i < nb; ++i) {
         const CandidateMoments& o = own[i];
@@ -8658,22 +9764,47 @@ bool ComputePerV0(FileCache& cache, const PerV0Column& col, const FamilyConfig& 
         }
     }
 
-    // <cos zeta>: booked only with mixed events (doEventMixingQA), so its absence is the common case, counted once per file
+    // The ring overlap: booked only with mixed events (doEventMixingQA), so its absence is the common case, counted once per
+    // file. Two numbers per bin, one numerator each (README, "The longitudinal rings' overlap"):
+    //   rhoPredicted   rho for an isotropic decay: <cos zeta> for the full ring, <n_z n_z'>/sqrt(<n_z^2><n_z'^2>) for R_z
+    //   contamination  the fraction of a true ring the mixed events carry: <cos zeta>, or <n_z n_z'>/<n_z^2> for R_z and R_z^T
+    // Each ratio takes its numerator's standard error over the denominator: the covariance it drops is O(lambda) (README)
     const bool hasOverlap = f->GetDirectory((TASK_DIR_IN_FILE + RING_OVERLAP_DIR_IN_FILE + proxy).c_str()) != nullptr;
-    if (!var.cosZeta.empty() && !hasOverlap)
+    if (!var.overlapSuffix.empty() && !hasOverlap)
         CountSkip(RING_OVERLAP_DIR_IN_FILE, "no such folder (not a mixed-event run with doEventMixingQA)", file);
-    if (!var.cosZeta.empty() && hasOverlap) {
-        std::vector<double> eCos;
-        std::string tCos;
-        std::vector<CandidateMoments> cosZeta;
-        if (LoadBinnedMoments(cache, file, TASK_DIR_IN_FILE + RING_OVERLAP_DIR_IN_FILE + proxy + "/" + var.cosZeta, false,
-                              eCos, tCos, cosZeta)) {
-            if (fam.ring)
-                CountSkip(what + ", <cos zeta> overlay", "rho = <cos zeta> is the full ring's prediction", fam.familyName);
-            else if (eCos != r.edges)
-                WarnSkip(what + ", <cos zeta> overlay", "RingOverlap/ is binned differently from PerV0Subtraction/", file);
-            else
-                for (size_t i = 0; i < nb; ++i) r.cosZeta[i] = PocMean(cosZeta[i]);
+    if (!var.overlapSuffix.empty() && hasOverlap) {
+        const std::string overlap = TASK_DIR_IN_FILE + RING_OVERLAP_DIR_IN_FILE + proxy + "/";
+        // One RingOverlap/ profile on PerV0Subtraction/'s bins; false if absent (counted by FetchClone) or binned otherwise (warned)
+        auto loadOverlap = [&](const std::string& name, std::vector<CandidateMoments>& bins) {
+            std::vector<double> edges;
+            std::string xTitle;
+            if (!LoadBinnedMoments(cache, file, overlap + name + var.overlapSuffix, false, edges, xTitle, bins)) return false;
+            if (edges != r.edges) {
+                WarnSkip(what + ", RingOverlap/", "binned differently from PerV0Subtraction/", file);
+                return false;
+            }
+            return true;
+        };
+        if (!fam.ring) {
+            std::vector<CandidateMoments> cosZeta;
+            if (loadOverlap("pCosZeta", cosZeta))
+                for (size_t i = 0; i < nb; ++i) r.rhoPredicted[i] = r.contamination[i] = PocMean(cosZeta[i]); // |n| = |n'| = 1: one number
+        } else {
+            std::vector<CandidateMoments> nzProduct, nzOwnSq, nzMixSq;
+            if (loadOverlap("pNzOwnNzMix", nzProduct) && loadOverlap("pNzOwnSq", nzOwnSq) && loadOverlap("pNzMixSq", nzMixSq)) {
+                if (!fam.ring->nzMomentsGiveRho)
+                    CountSkip(what + ", rho prediction", "it needs sin^2(theta_Lambda) in the n_z moments, which are not booked", fam.familyName);
+                for (size_t i = 0; i < nb; ++i) {
+                    const ValErr numerator = PocMean(nzProduct[i]);
+                    const double ownSq = nzOwnSq[i].Mean(), mixSq = nzMixSq[i].Mean();
+                    if (numerator.second < 0. || ownSq <= 0. || mixSq <= 0.) continue; // Fewer than two candidates, or no n_z at all
+                    r.contamination[i] = {numerator.first / ownSq, numerator.second / ownSq};
+                    if (fam.ring->nzMomentsGiveRho) {
+                        const double norm = std::sqrt(ownSq * mixSq);
+                        r.rhoPredicted[i] = {numerator.first / norm, numerator.second / norm};
+                    }
+                }
+            }
         }
     }
     return true;
@@ -8691,7 +9822,6 @@ void DrawPerV0Subtraction(FileCache& cache, TDirectory* fileRoot, const std::str
     // The series of the categorical canvases
     const VariationConfig kGain       = {"", "g = #sigma_{paired}/#sigma_{indep}", kBlack, 1, 20, true};
     const VariationConfig kRho        = {"", "#rho_{own,dist}, measured", kBlack, 1, 20, true};
-    const VariationConfig kCosZeta    = {"", "<cos#zeta>, the isotropic-decay prediction", kRed + 1, 1, 24, false};
     const VariationConfig kPaired     = {"", "<D> with #sigma_{paired}", kBlack, 1, 20, true};
     const VariationConfig kQuadrature = {"", "<D> with #sigma_{indep} (quadrature)", kGray + 2, 1, 24, false};
     const VariationConfig kShift      = {"", "<R>_{Data} - <R>_{own}", kBlack, 1, 20, true};
@@ -8703,6 +9833,12 @@ void DrawPerV0Subtraction(FileCache& cache, TDirectory* fileRoot, const std::str
         const std::string ringSym = "#it{R}" + (fam.ring ? fam.ring->symbolSuffix : std::string());
         const std::string subTitle = "<" + ringSym + ">_{own} - <" + ringSym + ">_{dist}";
         const std::string shiftTitle = "<" + ringSym + ">_{Data} - <" + ringSym + ">_{own}";
+        // The ring overlap, read as a correlation and as a mean (see ComputePerV0): one number for the full ring, two for R_z
+        const std::string rhoPredictedSym = fam.ring ? "<n_{z}^{own}n_{z}^{mix}>/#sqrt{<(n_{z}^{own})^{2}><(n_{z}^{mix})^{2}>}" : "<cos#zeta>";
+        const std::string contaminationSym = fam.ring ? "<n_{z}^{own}n_{z}^{mix}>/<(n_{z}^{own})^{2}>" : "<cos#zeta>";
+        const VariationConfig kRhoPredicted   = {"", rhoPredictedSym + ", the isotropic-decay prediction", kRed + 1, 1, 24, false};
+        const VariationConfig kContamination  = {"", "#lambda = " + contaminationSym, kBlack, 1, 20, true};
+        const std::string contaminationTitle = "#lambda, true-ring fraction in the mixed events";
         for (const auto& proxy : PROXIES)
             for (const auto& var : PER_V0_VARIABLES) {
                 const bool integrated = (var.folder == PER_V0_VARIABLES.front().folder); // The table's single-bin entry
@@ -8733,7 +9869,9 @@ void DrawPerV0Subtraction(FileCache& cache, TDirectory* fileRoot, const std::str
                                    r.paired[0].second, r.indep[0].second);
                         else
                             printf("   (resampled: rho and the closures only)");
-                        if (r.cosZeta[0].second >= 0.) printf("   <cos zeta> = %+.4f", r.cosZeta[0].first);
+                        if (r.rhoPredicted[0].second >= 0.) printf("   rho predicted = %+.4f", r.rhoPredicted[0].first);
+                        if (r.contamination[0].second >= 0.)
+                            printf("   lambda = %+.2e +/- %.1e", r.contamination[0].first, r.contamination[0].second);
                         if (r.shift[0].second >= 0.) printf("   Data - own = %+.2e +/- %.1e", r.shift[0].first, r.shift[0].second);
                         printf("\n");
                     }
@@ -8746,7 +9884,7 @@ void DrawPerV0Subtraction(FileCache& cache, TDirectory* fileRoot, const std::str
                             labels.push_back(cols[c]->cfg.legendLabel);
                             gain[0].push_back(res[c].gain[0]);
                             corr[0].push_back(res[c].rho[0]);
-                            corr[1].push_back(res[c].cosZeta[0]);
+                            corr[1].push_back(res[c].rhoPredicted[0]);
                             sub[0].push_back(res[c].paired[0]);
                             sub[1].push_back(res[c].indep[0]);
                         }
@@ -8755,7 +9893,13 @@ void DrawPerV0Subtraction(FileCache& cache, TDirectory* fileRoot, const std::str
                         const std::string titleTag = redux ? " (reduced)" : "";
                         DrawSeriesByColumn(labels, {kGain}, gain, "Canvas_ErrorGain" + nameTag,
                                            head + "error kept by the per-V0 pairing" + titleTag, dir, gainTitle);
-                        DrawSeriesByColumn(labels, {kRho, kCosZeta}, corr, "Canvas_Correlation" + nameTag,
+                        // The prediction only where some column has it: an empty series would still get a legend entry
+                        // (R_z^T never has one, and only the mixed events book the overlap)
+                        std::vector<VariationConfig> corrSeries = {kRho};
+                        bool anyPrediction = false;
+                        for (const auto& v : corr[1]) anyPrediction = anyPrediction || v.second >= 0.;
+                        if (anyPrediction) corrSeries.push_back(kRhoPredicted);
+                        DrawSeriesByColumn(labels, corrSeries, corr, "Canvas_Correlation" + nameTag,
                                            head + "per-V0 correlation of the two rings" + titleTag, dir, rhoTitle);
                         DrawSeriesByColumn(labels, {kPaired, kQuadrature}, sub, "Canvas_Subtraction" + nameTag,
                                            head + "paired subtraction, the same value with both errors" + titleTag, dir, subTitle);
@@ -8771,11 +9915,22 @@ void DrawPerV0Subtraction(FileCache& cache, TDirectory* fileRoot, const std::str
                     if (!shiftLabels.empty())
                         DrawSeriesByColumn(shiftLabels, {kShift}, shift, "Canvas_PopulationShift_" + proxy,
                                            head + "Data run against the paired subset (subset error)", dir, shiftTitle);
+                    // Only the mixed-event columns have a contamination: likewise a handful, so no redux twin
+                    std::vector<std::string> contaminationLabels;
+                    std::vector<std::vector<ValErr>> contamination(1);
+                    for (size_t c = 0; c < cols.size(); ++c) {
+                        if (res[c].contamination[0].second < 0.) continue;
+                        contaminationLabels.push_back(cols[c]->cfg.legendLabel);
+                        contamination[0].push_back(res[c].contamination[0]);
+                    }
+                    if (!contaminationLabels.empty())
+                        DrawSeriesByColumn(contaminationLabels, {kContamination}, contamination, "Canvas_TrueRingContamination_" + proxy,
+                                           head + "fraction of a true ring carried by the mixed events", dir, contaminationTitle);
                     continue;
                 }
 
                 // Differential: one curve per column, the reduced set only
-                std::vector<ProfileBundle> gainB, corrB, subB, shiftB;
+                std::vector<ProfileBundle> gainB, corrB, subB, shiftB, contaminationB;
                 std::vector<TH1*> owned;
                 // One curve over x from one series; nullptr (and nothing drawn) when it holds no value
                 auto curve = [&owned](const PerV0Result& r, const std::vector<ValErr>& v) -> TH1D* {
@@ -8792,26 +9947,29 @@ void DrawPerV0Subtraction(FileCache& cache, TDirectory* fileRoot, const std::str
                     const VariationConfig& cfg = cols[c]->cfg;
                     if (TH1D* h = curve(r, r.gain)) gainB.push_back({h, cfg});
                     if (TH1D* h = curve(r, r.rho)) corrB.push_back({h, cfg});
-                    if (TH1D* h = curve(r, r.cosZeta)) {
+                    if (TH1D* h = curve(r, r.rhoPredicted)) {
                         VariationConfig look = cfg; // The column's colour, dashed and open: the prediction beside the measurement
-                        look.legendLabel = "<cos#zeta>, " + cfg.legendLabel;
+                        look.legendLabel = rhoPredictedSym + ", " + cfg.legendLabel;
                         look.lineStyle = 2;
                         look.markerStyle = 24;
                         corrB.push_back({h, look});
                     }
                     if (TH1D* h = curve(r, r.paired)) subB.push_back({h, cfg});
                     if (TH1D* h = curve(r, r.shift)) shiftB.push_back({h, cfg});
+                    if (TH1D* h = curve(r, r.contamination)) contaminationB.push_back({h, cfg});
                 }
                 const std::string xTitle = res.front().xTitle;
                 const std::string nameTag = "_" + var.folder + "_" + proxy;
                 DrawComparisonCanvas(gainB, "Canvas_ErrorGain" + nameTag, head + "error kept by the per-V0 pairing", dir, pc,
                                      xTitle, gainTitle, kNoLowerPad, false, false, {kNoGain});
-                DrawComparisonCanvas(corrB, "Canvas_Correlation" + nameTag, head + "per-V0 correlation of the two rings (dashed: <cos#zeta>)",
+                DrawComparisonCanvas(corrB, "Canvas_Correlation" + nameTag, head + "per-V0 correlation of the two rings (dashed: its isotropic-decay prediction)",
                                      dir, pc, xTitle, rhoTitle);
                 DrawComparisonCanvas(subB, "Canvas_Subtraction" + nameTag, head + "paired subtraction, with #sigma_{paired}", dir, pc,
                                      xTitle, subTitle, kNoLowerPad, false, true);
                 DrawComparisonCanvas(shiftB, "Canvas_PopulationShift" + nameTag, head + "Data run against the paired subset (subset error)",
                                      dir, pc, xTitle, shiftTitle, kNoLowerPad, false, true);
+                DrawComparisonCanvas(contaminationB, "Canvas_TrueRingContamination" + nameTag, head + "fraction of a true ring carried by the mixed events",
+                                     dir, pc, xTitle, contaminationTitle, kNoLowerPad, false, true);
                 for (TH1* h : owned) delete h;
             }
     }
@@ -10461,7 +11619,7 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
                     // Fit every variation, then every external reference, in the same axis order used
                     // by the integrated summaries so the four canvases below line up with them.
                     std::vector<std::string> fitLabels;
-                    std::vector<OddPlusConstantFitResult> fitResults;
+                    std::vector<ProfileFitResult> fitResults;
                     std::vector<VariationConfig> fitConfigs;
                     std::vector<bool> fitIsToy; // Toy is excluded from the entries summary, see below
 
@@ -12503,7 +13661,28 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
                 storyStyles.summary[e][g] = PocMethodStyle(*estimateColour[e], estimateMarker[e][g]);
                 storyStyles.summary[e][g].lineStyle = 1;
             }
-        DrawStreamlinedStory(cache, fOut, consumerDir, ppRefDir, fullFamilies, storyStyles);
+        std::map<std::string, StoryStyles> stylesByControl = {{POC_MIXED_TAG, storyStyles}};
+        // RandomJet/: the same styles with the random directions as the control, in their own sysVariations colour, and
+        // the mixed columns kept as the comparison. Without the variation, DrawStreamlinedStory warns and skips RandomJet/
+        const auto itRandom = std::find_if(sysVariations.begin(), sysVariations.end(),
+                                           [](const VariationConfig& v) { return v.suffix == POC_RANDJET_TAG; });
+        if (itRandom != sysVariations.end()) {
+            StoryStyles randomStyles = storyStyles;
+            randomStyles.control = STORY_RANDOM_LABEL;
+            for (int g = 0; g < 2; ++g) {
+                const int col = 2 * g + 1;
+                randomStyles.comparisonColumn[g] = storyStyles.column[col];
+                randomStyles.comparisonIn[g]     = storyStyles.in[col];
+                randomStyles.comparisonOut[g]    = storyStyles.out[col];
+                randomStyles.column[col] = STORY_RANDOM_LABEL + " " + STORY_SYSTEM[g];
+                randomStyles.in[col]  = PocMethodStyle(*itRandom, massVariations[0].markerStyle);
+                randomStyles.out[col] = PocMethodStyle(*itRandom, massVariations[1].markerStyle);
+                randomStyles.in[col].legendLabel  = randomStyles.column[col] + " InPeak";
+                randomStyles.out[col].legendLabel = randomStyles.column[col] + " OutOfPeak";
+            }
+            stylesByControl.insert({POC_RANDJET_TAG, randomStyles});
+        }
+        DrawStreamlinedStory(cache, fOut, consumerDir, ppRefDir, fullFamilies, stylesByControl);
     }
 
     cache.CloseAll(); // Release every input file before closing the output
