@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
 
-exec > >(tee -i /home/users/cicerodm/RingPol/logBashCoordinator.log) 2>&1 # You can go ahead and edit this. I am making it my default.
-echo "Timestamp: $(date '+%Y-%m-%d %H:%M:%S')"
-
 ###############################################################################
 # Script name:
 #   run_all_wagons.sh
@@ -42,6 +39,9 @@ echo "Timestamp: $(date '+%Y-%m-%d %H:%M:%S')"
 #   -s, --skip-sig-extract     Skip Step 3 (signal extraction) during execution.
 #   -f, --skip-forensics       Skip Step 7 (AO2D bit forensics). Useful when the
 #                              AO2Ds have already been checked or deleted.
+#   -j, --slots N              Run N jobs at once (default: NUM_SLOTS below).
+#   -frac, --fraction F        Process only the fraction F of each wagon's AO2D
+#                              files (the first ones, in index order). Default 1.0.
 #   -d, --debug                Build every macro for debugging (-O0 -g, assert() and
 #                              std container bounds checks on) and run Step 6 under
 #                              gdb. On a crash, the full backtrace with every local
@@ -55,9 +55,19 @@ echo "Timestamp: $(date '+%Y-%m-%d %H:%M:%S')"
 #                              tens of MB.
 #
 # Concurrency:
-#   Steps 1-5 of a wagon are run by one lane per species (BothHyperons, JustLambda,
-#   JustAntiLambda), all lanes at once, each bound to a single NUMA node. Steps 6 and 7
-#   aggregate across all configs of a wagon, so they run serially after the lanes have joined.
+#   Every (wagon, config) pair is one job in a single queue, ordered wagon by wagon
+#   and, within a wagon, variation by variation, with the three species of each
+#   variation side by side, so that every species yields results early. NUM_SLOTS
+#   slots, each bound to one NUMA node, take the next job as soon as they free up and
+#   run Steps 1-5 on it, so they move on to the next wagon while the current one is
+#   still finishing. Steps 6 and 7 run in the main shell (the coordinator), once per
+#   wagon: Step 7 straight away, as it only reads the AO2Ds, and Step 6 once every
+#   config of that wagon has been through Steps 1-5.
+#
+# Logs:
+#   Everything printed here also goes to a coordinator log named after the start
+#   time of the run, in COORD_LOG_DIR; logBashCoordinator_latest.log there always
+#   points at the newest one.
 #
 # Arguments:
 #   REGISTRY (optional):
@@ -99,6 +109,9 @@ DEFAULT_REGISTRY="${FRAMEWORK_DIR}/train_registry.conf"
 # Directory containing dpl-config-DerivedConsumer-*.json files.
 # Can be overridden by passing a path as $2.
 DEFAULT_CONFIGS_DIR="/home/users/cicerodm/RingPol/consumer_configs"
+
+# Folder for the coordinator logs, one per run (see COORDINATOR LOG below).
+COORD_LOG_DIR="/home/users/cicerodm/RingPol/coordinator_logs" # You can go ahead and edit this. I am making it my default.
 
 # Directory containing the MC reference ConsumerResults files for Auxiliary Plots
 # Leave empty ("") if you do not want to overlay MC.
@@ -183,14 +196,22 @@ FORENSICS_JOBS=24
 # Set by Step 7 so the EXIT trap can remove the batch folder after an interrupt.
 FORENSICS_TMP_DIR=""
 
-# Species tokens that define the lanes. A config joins a lane when its suffix is the
-# token itself or starts with "<token>_", so new configs are picked up with no edit
-# here. Anything matching no token still runs, in the catch-all lane below.
-LANE_SPECIES=("BothHyperons" "JustLambda" "JustAntiLambda")
-LANE_OTHER_TAG="Unclassified"
+# Concurrent slots for Steps 1-5 (overridable with --slots). Each slot runs one (wagon, config) job at a time,
+# its O2 workflow bound to one NUMA node, slots alternating between nodes. A busy slot occupies about THREADS + 1
+# cores (THREADS is set in the consumer launcher), so keep the slots of one node within its physical cores; going
+# further, check that the busy cores on the [1/7] lines and the per-batch wall times hold up (see the README).
+NUM_SLOTS=6
 
-# # Config that goes last in every lane: # No longer needed! Event mixing was fixed in the newer versions
-# LANE_TAIL_PATTERN="_MixedEventProxies"
+# How often, in seconds, the coordinator checks whether a wagon's jobs are all done. It only delays Step 6.
+POLL_INTERVAL=10
+
+# Species tokens, in the order the species of one variation enter the queue (see CONFIG ORDER below). The heaviest
+# comes first, BothHyperons carrying about as much statistics as the other two together, so that it starts before
+# the two lighter jobs of its variation rather than after them. A config belongs to a species when its suffix is the
+# token itself or starts with "<token>_", so new configs are picked up with no edit here. Configs matching no token
+# still run, queued last.
+SPECIES_ORDER=("BothHyperons" "JustLambda" "JustAntiLambda")
+UNCLASSIFIED_TAG="Unclassified"
 
 # ==============================================================================
 # ARGUMENT PARSING
@@ -200,8 +221,6 @@ SKIP_SIG_EXTRACT=0
 SKIP_FORENSICS=0
 DEBUG_BUILD=0
 CLEANUP_ONLY=0
-REGISTRY_ARG=""
-CONFIGS_DIR_ARG=""
 STAT_FRACTION=1.0
 
 print_help() {
@@ -226,6 +245,10 @@ while [[ $# -gt 0 ]]; do
         --skip-forensics|-f)
             SKIP_FORENSICS=1
             shift
+            ;;
+        --slots|-j)
+            NUM_SLOTS="$2"
+            shift 2
             ;;
         --debug|-d)
             DEBUG_BUILD=1
@@ -253,17 +276,16 @@ done
 # Use the first argument if provided, otherwise fall back to the legacy default
 # (this is meant essentially to be able to choose a .conf file for the locally
 #  produced derived data instead of the HY produced datasets)
-REGISTRY="${1:-$DEFAULT_REGISTRY}"
 REGISTRY="${POSITIONAL_ARGS[0]:-$DEFAULT_REGISTRY}"
 CONSUMER_CONFIGS_DIR="${POSITIONAL_ARGS[1]:-$DEFAULT_CONFIGS_DIR}"
 
 # ==============================================================================
 # SHARED RUN STATE
 # ==============================================================================
-# Failure and skip logs used to be bash arrays. Lanes run as background subshells and
+# Failure and skip logs used to be bash arrays. Slots run as background subshells and
 # a subshell cannot write back into its parent's arrays, so both logs now live in
-# files that every lane appends to. Each entry is a single short line written with
-# ">>", which the kernel appends atomically, so concurrent lanes cannot interleave
+# files that every slot appends to. Each entry is a single short line written with
+# ">>", which the kernel appends atomically, so concurrent slots cannot interleave
 # halfway through a line.
 # Format is unchanged: "WAGON_SHORTNAME | CONFIG_SUFFIX | STAGE".
 RUN_TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/run_all_wagons.XXXXXX")
@@ -272,12 +294,26 @@ SKIPPED_FILE="${RUN_TMP_DIR}/skipped.txt"
 : > "$FAILURES_FILE"
 : > "$SKIPPED_FILE"
 
+# Job bookkeeping, in files for the same reason:
+#   claims/<J>    : a slot takes job J by creating this directory. mkdir either creates it or fails because it
+#                   already exists, atomically, so each job runs exactly once however many slots reach it together.
+#   done/<W>/<J>  : job J of wagon W has been through Steps 1-5, successfully or not. The coordinator counts these.
+#   stop          : no slot takes another job (Ctrl+C).
+CLAIMS_DIR="${RUN_TMP_DIR}/claims"
+DONE_DIR="${RUN_TMP_DIR}/done"
+STOP_FILE="${RUN_TMP_DIR}/stop"
+mkdir -p "$CLAIMS_DIR" "$DONE_DIR"
+
 # Global tracking of PIDs to prevent bare 'wait' deadlocks with background logging like 'tee'
-LANE_PIDS=()
+SLOT_PIDS=()
 FORENSICS_PIDS=()
 
 record_failure() { echo "$1" >> "$FAILURES_FILE"; }
 record_skip()    { echo "$1" >> "$SKIPPED_FILE"; }
+
+# Progress lines, timestamped. Each is one printf of one short line, i.e. a single write, so lines from concurrent
+# slots never interleave halfway; %(...)T is the builtin's own clock, so no date process is forked per line.
+say() { printf '%(%m-%d %H:%M:%S)T  %s\n' -1 "$*"; }
 
 # ==============================================================================
 # SIGNAL HANDLING
@@ -289,6 +325,11 @@ record_skip()    { echo "$1" >> "$SKIPPED_FILE"; }
 #   no need to forward signals manually for the normal interactive use case.
 #   Killing this script by PID from another terminal would only hit this
 #   process; in that case child traps do not fire automatically.
+#
+#   The slots see the same Ctrl+C, but it does not end their loop by itself: the consumer launcher catches the signal
+#   and exits with 130, and bash only abandons a loop when its child is killed by the signal, not when the child exits
+#   on its own. A slot would therefore carry on with its next job, which never saw the signal, while the handler
+#   below waits for it. The stop file is what ends the slots' loops: both the handler and each slot's own trap create it.
 
 # Prints one "WAGON | CONFIG | STEP" table.
 #   $1        : heading for the third column ("FAILED STEP", "SKIPPED STEP", ...)
@@ -315,18 +356,20 @@ print_report_table() {
 handle_interrupt() {
   echo ""
   echo "!!! INTERRUPT DETECTED (Ctrl+C) !!!"
-  # Ctrl+C reaches the whole foreground process group, so the lanes and their O2
+  # From here on no slot takes another job (see the note above)
+  touch "$STOP_FILE"
+  # Ctrl+C reaches the whole foreground process group, so the slots and their O2
   # workflows are already shutting down. Waiting on them here is what lets FairMQ
   # release its shared-memory segments -- without it, /dev/shm fills up fast.
-  echo "    Waiting for the lanes and the O2 framework to shut down gracefully..."
-  
-  if [ ${#LANE_PIDS[@]} -gt 0 ]; then
-    wait "${LANE_PIDS[@]}" 2>/dev/null
+  echo "    Waiting for the slots and the O2 framework to shut down gracefully..."
+
+  if [ ${#SLOT_PIDS[@]} -gt 0 ]; then
+    wait "${SLOT_PIDS[@]}" 2>/dev/null
   fi
   if [ ${#FORENSICS_PIDS[@]} -gt 0 ]; then
     wait "${FORENSICS_PIDS[@]}" 2>/dev/null
   fi
-  
+
   echo "    Stopping. Partial failure report:"
   echo ""
   mapfile -t FAILURES < "$FAILURES_FILE"
@@ -375,6 +418,18 @@ if [ $CLEANUP_ONLY -eq 1 ]; then
 fi
 
 # ==============================================================================
+# COORDINATOR LOG
+# ==============================================================================
+# One log per run, named after its start time, so a new run never overwrites an older run's log. Set up only now, after
+# the argument parsing, so that --help, --cleanup and a mistyped option do not leave a log of their own behind.
+mkdir -p "$COORD_LOG_DIR"
+COORD_LOG="${COORD_LOG_DIR}/logBashCoordinator_$(date '+%Y-%m-%d_%H-%M-%S').log"
+# Relative target: the link keeps working if the folder is moved
+ln -sfn "$(basename "$COORD_LOG")" "${COORD_LOG_DIR}/logBashCoordinator_latest.log"
+exec > >(tee -i "$COORD_LOG") 2>&1
+echo "Timestamp: $(date '+%Y-%m-%d %H:%M:%S')"
+
+# ==============================================================================
 # PRE-FLIGHT CHECKS
 # ==============================================================================
 for REQUIRED in "$REGISTRY" "$CONSUMER_SCRIPT" \
@@ -390,13 +445,18 @@ if [ ! -d "$CONSUMER_CONFIGS_DIR" ]; then
   exit 1
 fi
 
+if ! [[ "$NUM_SLOTS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Error: the number of slots must be a positive integer, got: '${NUM_SLOTS}'"
+  exit 1
+fi
+
 if [ $DEBUG_BUILD -eq 1 ] && ! command -v gdb >/dev/null 2>&1; then
   echo "Error: --debug runs Step 6 under gdb, which was not found in PATH"
   exit 1
 fi
 
 # GNU parallel is preferred for Step 7: it runs in the foreground, so Ctrl+C
-# propagates to the workers normally, and it provides an ETA.
+# propagates to the workers normally.
 USE_PARALLEL=0
 if command -v parallel >/dev/null 2>&1; then
   USE_PARALLEL=1
@@ -413,44 +473,67 @@ if [ ${#CONFIG_FILES[@]} -eq 0 ]; then
 fi
 
 # ==============================================================================
-# LANE CONSTRUCTION
+# CONFIG ORDER
 # ==============================================================================
-# One lane per species token, each lane a plain list of config paths on disk. A file
-# per lane rather than a bash array because bash has no arrays of arrays, and because
-# the lane subshells read it directly.
-LANE_TAGS=()
-for TAG in "${LANE_SPECIES[@]}" "$LANE_OTHER_TAG"; do
-  : > "${RUN_TMP_DIR}/lane_${TAG}.list"
-done
-
+# Each config's species and variation, the variation being its suffix without the species token ("" for the bare
+# config, "_useRingZ", ...). Every wagon queues its configs variation by variation, and within a variation species by
+# species in SPECIES_ORDER, so the three species of one variation sit side by side: the first results of every species
+# arrive at about the same time, and comparable with each other. Queueing species by species, heaviest first, would
+# trim the idle tail at the very end of the run a little, but every JustLambda result would then wait for all of the
+# BothHyperons ones. Variations are taken in the order the sorted glob first meets them; a variation that only some
+# species have simply has fewer entries. The unclassified configs come last.
+declare -A CONFIG_SPECIES
+declare -A CONFIG_VARIATION
+VARIATIONS=()
 for CONFIG_FILE in "${CONFIG_FILES[@]}"; do
   CFG_BASENAME=$(basename "$CONFIG_FILE" .json)
   CFG_SUFFIX="${CFG_BASENAME#dpl-config-DerivedConsumer-}"
-  MATCHED_TAG="$LANE_OTHER_TAG"
-  for TAG in "${LANE_SPECIES[@]}"; do
+  CONFIG_SPECIES["$CONFIG_FILE"]="$UNCLASSIFIED_TAG"
+  CONFIG_VARIATION["$CONFIG_FILE"]=""
+  for SPECIES in "${SPECIES_ORDER[@]}"; do
     # Exact token, or token followed by "_": "JustLambda" must not swallow
     # "JustAntiLambda", and it does not, but the anchoring is what guarantees it.
-    if [ "$CFG_SUFFIX" = "$TAG" ] || [ "${CFG_SUFFIX#${TAG}_}" != "$CFG_SUFFIX" ]; then
-      MATCHED_TAG="$TAG"
+    if [ "$CFG_SUFFIX" = "$SPECIES" ] || [ "${CFG_SUFFIX#"${SPECIES}"_}" != "$CFG_SUFFIX" ]; then
+      CONFIG_SPECIES["$CONFIG_FILE"]="$SPECIES"
+      CONFIG_VARIATION["$CONFIG_FILE"]="${CFG_SUFFIX#"${SPECIES}"}"
       break
     fi
   done
-  echo "$CONFIG_FILE" >> "${RUN_TMP_DIR}/lane_${MATCHED_TAG}.list"
+  # A plain scan rather than an associative "seen" set: the bare variation is the empty string, which bash refuses
+  # as an associative array key
+  [ "${CONFIG_SPECIES[$CONFIG_FILE]}" = "$UNCLASSIFIED_TAG" ] && continue
+  VARIATION_KNOWN=0
+  for KNOWN_VARIATION in "${VARIATIONS[@]}"; do
+    [ "$KNOWN_VARIATION" = "${CONFIG_VARIATION[$CONFIG_FILE]}" ] && VARIATION_KNOWN=1
+  done
+  [ $VARIATION_KNOWN -eq 1 ] || VARIATIONS+=("${CONFIG_VARIATION[$CONFIG_FILE]}")
 done
 
-# Order within each lane:
-# Empty lanes are dropped so the catch-all costs nothing when it matches nothing.
-for TAG in "${LANE_SPECIES[@]}" "$LANE_OTHER_TAG"; do
-  LANE_LIST="${RUN_TMP_DIR}/lane_${TAG}.list"
-  [ -s "$LANE_LIST" ] || continue
-  
-  sort "$LANE_LIST" > "${LANE_LIST}.ordered"
-  mv "${LANE_LIST}.ordered" "$LANE_LIST"
-  LANE_TAGS+=("$TAG")
+ORDERED_CONFIGS=()
+for VARIATION in "${VARIATIONS[@]}"; do
+  for SPECIES in "${SPECIES_ORDER[@]}"; do
+    for CONFIG_FILE in "${CONFIG_FILES[@]}"; do
+      [ "${CONFIG_SPECIES[$CONFIG_FILE]}" = "$SPECIES" ] && [ "${CONFIG_VARIATION[$CONFIG_FILE]}" = "$VARIATION" ] \
+        && ORDERED_CONFIGS+=("$CONFIG_FILE")
+    done
+  done
+done
+for CONFIG_FILE in "${CONFIG_FILES[@]}"; do
+  [ "${CONFIG_SPECIES[$CONFIG_FILE]}" = "$UNCLASSIFIED_TAG" ] && ORDERED_CONFIGS+=("$CONFIG_FILE")
 done
 
-# NUMA nodes available, in order. Lanes are assigned round-robin over them, and a
-# lane never straddles two: the whole O2 workflow of a config stays on one socket.
+# Per-species counts, for the banner
+SPECIES_REPORT=""
+for SPECIES in "${SPECIES_ORDER[@]}" "$UNCLASSIFIED_TAG"; do
+  SPECIES_COUNT=0
+  for CONFIG_FILE in "${CONFIG_FILES[@]}"; do
+    [ "${CONFIG_SPECIES[$CONFIG_FILE]}" = "$SPECIES" ] && SPECIES_COUNT=$((SPECIES_COUNT + 1))
+  done
+  SPECIES_REPORT+="${SPECIES_REPORT:+, }${SPECIES} ${SPECIES_COUNT}"
+done
+
+# NUMA nodes available, in order. Slots are assigned round-robin over them, and a
+# slot never straddles two: the whole O2 workflow of a config stays on one socket.
 NUMA_NODES=()
 for NODE_PATH in /sys/devices/system/node/node[0-9]*; do
   [ -d "$NODE_PATH" ] || continue
@@ -458,18 +541,71 @@ for NODE_PATH in /sys/devices/system/node/node[0-9]*; do
   NUMA_NODES+=("${NODE_BASENAME#node}")
 done
 
+SLOT_NODES=()
+SLOT_REPORT=""
+for (( SLOT_IDX = 0; SLOT_IDX < NUM_SLOTS; SLOT_IDX++ )); do
+  SLOT_NODES+=("")
+  if [ ${#NUMA_NODES[@]} -gt 0 ]; then
+    SLOT_NODES[SLOT_IDX]="${NUMA_NODES[$(( SLOT_IDX % ${#NUMA_NODES[@]} ))]}"
+  fi
+  SLOT_REPORT+="${SLOT_REPORT:+, }S$((SLOT_IDX + 1)) $( [ -n "${SLOT_NODES[SLOT_IDX]}" ] && echo "node ${SLOT_NODES[SLOT_IDX]}" || echo "unbound" )"
+done
+
 # Collect wagon entries from registry (skip comments and blanks)
-WAGON_LINES=()
+WAGON_DATASETS=()
+WAGON_SHORTNAMES=()
+WAGON_DIRS=()
 while IFS= read -r LINE || [ -n "$LINE" ]; do
   [[ "$LINE" =~ ^\s*# ]] && continue
   [[ -z "${LINE// }"   ]] && continue
-  WAGON_LINES+=("$LINE")
+  read -r _ DATASET_NAME WAGON_SHORTNAME STORAGE_BASE _ <<< "$LINE"
+  WAGON_DATASETS+=("$DATASET_NAME")
+  WAGON_SHORTNAMES+=("$WAGON_SHORTNAME")
+  WAGON_DIRS+=("${STORAGE_BASE}/${DATASET_NAME}/${WAGON_SHORTNAME}")
 done < "$REGISTRY"
 
-if [ ${#WAGON_LINES[@]} -eq 0 ]; then
+if [ ${#WAGON_DIRS[@]} -eq 0 ]; then
   echo "Error: no wagons found in registry: ${REGISTRY}"
   exit 1
 fi
+
+# ==============================================================================
+# JOB QUEUE
+# ==============================================================================
+# One job per (wagon, config): wagon by wagon in registry order, each wagon's configs in ORDERED_CONFIGS order.
+# Parallel arrays rather than a file: the slots are subshells and inherit them as they are.
+JOB_WAGONS=()
+JOB_CONFIGS=()
+WAGON_NUM_JOBS=()
+WAGON_NOT_PROCESSED=()
+for (( WAGON_IDX = 0; WAGON_IDX < ${#WAGON_DIRS[@]}; WAGON_IDX++ )); do
+  mkdir -p "${DONE_DIR}/${WAGON_IDX}"
+
+  # ------------------------------------------------------------------
+  # Has this wagon been processed at all?
+  # ------------------------------------------------------------------
+  # Under --post-process-only there is nothing to post-process in a wagon whose consumer workflow has never been run.
+  # If we reported that once per config (times five macro steps, plus Step 6) we would get a failure
+  # table long enough to hide the genuine failures in it. It is now one "skip" entry for the wagon, recorded by the
+  # coordinator when it reaches the wagon.
+  # In FULL CHAIN mode this is not checked: Step 1 is what creates those files, so they should be present and whatever
+  # propagates further down is truly an error!
+  shopt -s nullglob # Convenient command for checking for file existence: "if a glob matches nothing, remove it entirely rather than leaving the pattern literally".
+  EXISTING_RESULTS=("${WAGON_DIRS[$WAGON_IDX]}/results_consumer"/ConsumerResults_*.root)
+  shopt -u nullglob # Return to usual wildcard resolution behavior
+
+  if [ $POST_PROCESS_ONLY -eq 1 ] && [ ${#EXISTING_RESULTS[@]} -eq 0 ]; then
+    WAGON_NOT_PROCESSED+=(1)
+    WAGON_NUM_JOBS+=(0)
+    continue
+  fi
+  WAGON_NOT_PROCESSED+=(0)
+  for CONFIG_FILE in "${ORDERED_CONFIGS[@]}"; do
+    JOB_WAGONS+=("$WAGON_IDX")
+    JOB_CONFIGS+=("$CONFIG_FILE")
+  done
+  WAGON_NUM_JOBS+=("${#ORDERED_CONFIGS[@]}")
+done
 
 # ==============================================================================
 # Compile Analysis Executables AoT
@@ -525,24 +661,19 @@ echo ""
 # ==============================================================================
 echo "========================================================"
 echo "  run_all_wagons.sh"
-echo "  Wagons       : ${#WAGON_LINES[@]}"
-echo "  Configs      : ${#CONFIG_FILES[@]}"
+echo "  Wagons       : ${#WAGON_DIRS[@]}"
+echo "  Configs      : ${#CONFIG_FILES[@]} per wagon (${SPECIES_REPORT})"
+echo "  Jobs         : ${#JOB_CONFIGS[@]} (wagon by wagon, species interleaved)"
 echo "  NUMA nodes   : ${NUMA_NODES[*]:-none detected (running unbound)}"
-LANE_IDX=0
-for TAG in "${LANE_TAGS[@]}"; do
-  LANE_NODE_REPORT="unbound"
-  if [ ${#NUMA_NODES[@]} -gt 0 ]; then
-    LANE_NODE_REPORT="node ${NUMA_NODES[$(( LANE_IDX % ${#NUMA_NODES[@]} ))]}"
-  fi
-  printf "  Lane %-16s : %2d configs, %s\n" "$TAG" "$(wc -l < "${RUN_TMP_DIR}/lane_${TAG}.list")" "$LANE_NODE_REPORT"
-  LANE_IDX=$((LANE_IDX + 1))
-done
+echo "  Slots        : ${NUM_SLOTS} (${SLOT_REPORT})"
 echo "  Configs Dir  : ${CONSUMER_CONFIGS_DIR}"
 echo "  Toy Model    : ${TOY_MODEL_PATH:-None}"
 echo "  Aux 1-vs-1   : $( [ "${AUX_DO_INDIVIDUAL_COMPARISONS}" = "1" ] && echo "ON" || echo "OFF (default)" )"
 echo "  Mode         : $( [ $POST_PROCESS_ONLY -eq 1 ] && echo 'POST-PROCESS ONLY' || echo 'FULL CHAIN' )$( [ $SKIP_SIG_EXTRACT -eq 1 ] && echo ' [SKIP SIG EXTRACT]' )$( [ $SKIP_FORENSICS -eq 1 ] && echo ' [SKIP FORENSICS]' )"
+echo "  Fraction     : ${STAT_FRACTION} of each wagon's AO2Ds"
 echo "  Build        : $( [ $DEBUG_BUILD -eq 1 ] && echo 'DEBUG (-O0 -g, Step 6 under gdb)' || echo 'optimised' )"
-echo "  Forensics    : $( [ $SKIP_FORENSICS -eq 1 ] && echo 'skipped' || echo "${FORENSICS_JOBS} workers$( [ $USE_PARALLEL -eq 1 ] && echo ' (GNU parallel, with ETA)' || echo ' (bash fallback)' )" )"
+echo "  Forensics    : $( [ $SKIP_FORENSICS -eq 1 ] && echo 'skipped' || echo "${FORENSICS_JOBS} workers$( [ $USE_PARALLEL -eq 1 ] && echo ' (GNU parallel)' || echo ' (bash fallback)' )" )"
+echo "  Log          : ${COORD_LOG}"
 echo "========================================================"
 echo ""
 
@@ -558,27 +689,27 @@ echo ""
 ## running on a newly downloaded dataset!!!
 
 # ==============================================================================
-# PER-CONFIG WORK (Steps 1-5) AND LANE DRIVER
+# PER-CONFIG WORK (Steps 1-5) AND SLOT DRIVER
 # ==============================================================================
 # The body below used to be inlined in the wagon loop. It is a function now because
-# each lane runs it in a background subshell, one lane per species, all concurrently.
+# each slot runs it in a background subshell, all slots concurrently.
 #
 # Two consequences of running concurrently, both handled here:
 #   - Progress is printed as one complete line per step, never with "echo -n" plus a
-#     later "-> OK". Partial lines from three lanes would interleave into nonsense;
-#     a single short echo is written atomically.
+#     later "-> OK". Partial lines from several slots would interleave into nonsense;
+#     a single short line is written atomically.
 #   - Failures and skips go through record_failure/record_skip (files), because a
 #     subshell cannot append to the parent's arrays.
 #
 # Arguments: $1 DATASET_NAME  $2 WAGON_SHORTNAME  $3 WORK_DIR  $4 CONFIG_FILE
-#            $5 NUMA_NODE (may be empty)  $6 LANE_TAG
+#            $5 NUMA_NODE (may be empty)  $6 SLOT_TAG  $7 STAT_FRACTION
 run_config_steps() {
   local DATASET_NAME="$1"
   local WAGON_SHORTNAME="$2"
   local WORK_DIR="$3"
   local CONFIG_FILE="$4"
   local NUMA_NODE="$5"
-  local LANE_TAG="$6"
+  local SLOT_TAG="$6"
   local STAT_FRACTION="$7"
 
   # Derive the output suffix the consumer will use, e.g. "JustLambda"
@@ -588,8 +719,8 @@ run_config_steps() {
 
   CONSUMER_RESULT="${WORK_DIR}/results_consumer/ConsumerResults_${CONS_SUFFIX}.root"
 
-  # Tag every printed line with the lane, since three lanes share one terminal.
-  local PREFIX="  [${LANE_TAG}]"
+  # Tag every printed line with the slot and the wagon, since the slots share one terminal and work on different wagons.
+  local PREFIX="[${SLOT_TAG}] ${DATASET_NAME}/${WAGON_SHORTNAME}"
 
   # Defining folders for each post-processing step:
   local SIGNAL_EXTRACT_DIR="${WORK_DIR}/results_SigExtract"
@@ -624,7 +755,7 @@ run_config_steps() {
   # ------------------------------------------------------------------
   # Step 1: consumer
   # ------------------------------------------------------------------
-  local CONSUMER_EXIT
+  local CONSUMER_EXIT CONSUMER_STAGE CONSUMER_TIMING
   if [ $POST_PROCESS_ONLY -eq 0 ]; then
     # NUMA binding is the launcher's job now: it has to wrap the O2 command itself so
     # that the reader and all THREADS pipeline devices land on the same socket.
@@ -632,11 +763,16 @@ run_config_steps() {
     CONSUMER_EXIT=$?
 
     if [ $CONSUMER_EXIT -ne 0 ] || [ ! -f "$CONSUMER_RESULT" ]; then
-      echo "${PREFIX} [1/7] consumer        : ${CONS_SUFFIX}  -> FAILED  (log: ${WRAPPER_LOG})"
-      record_failure "${DATASET_NAME}/${WAGON_SHORTNAME} | ${CONS_SUFFIX} | consumer"
+      # 130 is the launcher's own exit on Ctrl+C: labelled apart, so the interrupt report does not read as a crash
+      CONSUMER_STAGE="consumer"
+      [ $CONSUMER_EXIT -eq 130 ] && CONSUMER_STAGE="consumer (interrupted)"
+      say "${PREFIX} [1/7] consumer        : ${CONS_SUFFIX}  -> FAILED  (log: ${WRAPPER_LOG})"
+      record_failure "${DATASET_NAME}/${WAGON_SHORTNAME} | ${CONS_SUFFIX} | ${CONSUMER_STAGE}"
       return 0
     fi
-    echo "${PREFIX} [1/7] consumer        : ${CONS_SUFFIX}  -> OK"
+    # The launcher's own summary of the run (O2 wall time and busy cores), copied as is
+    CONSUMER_TIMING=$(sed -n 's/^  Timing  : //p' "$WRAPPER_LOG" | tail -n 1)
+    say "${PREFIX} [1/7] consumer        : ${CONS_SUFFIX}  -> OK${CONSUMER_TIMING:+  (${CONSUMER_TIMING})}"
   else
     # Post-process only mode: verify file exists beforehand:
       # A config the consumer was never run for is not a failure -- we interpret that as just asking
@@ -644,20 +780,20 @@ run_config_steps() {
       # Recorded as a "skip" so it is still visible at the logs without competing with real failures for our attention.
       # Just a convenience workaround, in other words.
     if [ ! -f "$CONSUMER_RESULT" ]; then
-      echo "${PREFIX} [1/7] consumer        : ${CONS_SUFFIX} (SKIPPED)  -> SKIPPED (no ConsumerResults file for this config)"
+      say "${PREFIX} [1/7] consumer        : ${CONS_SUFFIX} (SKIPPED)  -> SKIPPED (no ConsumerResults file for this config)"
       record_skip "${DATASET_NAME}/${WAGON_SHORTNAME} | ${CONS_SUFFIX} | missing_consumer_result"
       return 0
     fi
-    echo "${PREFIX} [1/7] consumer        : ${CONS_SUFFIX} (SKIPPED)  -> OK (Found file)"
+    say "${PREFIX} [1/7] consumer        : ${CONS_SUFFIX} (SKIPPED)  -> OK (Found file)"
   fi
 
   # ------------------------------------------------------------------
   # Step 2: extractDeltaErrors
   # ------------------------------------------------------------------
   if "$EXTRACT_DELTA_EXE" "${CONSUMER_RESULT}" "${DELTA_ERR_DIR}/" > "$DELTA_LOG" 2>&1 < /dev/null; then
-    echo "${PREFIX} [2/7] extractDeltaErr : ${CONS_SUFFIX}  -> OK"
+    say "${PREFIX} [2/7] extractDeltaErr : ${CONS_SUFFIX}  -> OK"
   else
-    echo "${PREFIX} [2/7] extractDeltaErr : ${CONS_SUFFIX}  -> FAILED  (log: ${DELTA_LOG})"
+    say "${PREFIX} [2/7] extractDeltaErr : ${CONS_SUFFIX}  -> FAILED  (log: ${DELTA_LOG})"
     record_failure "${DATASET_NAME}/${WAGON_SHORTNAME} | ${CONS_SUFFIX} | extractDeltaErrors"
   fi
 
@@ -666,22 +802,22 @@ run_config_steps() {
   # ------------------------------------------------------------------
   if [ $SKIP_SIG_EXTRACT -eq 0 ]; then
     if "$SIGNAL_EXTRACT_EXE" "${CONSUMER_RESULT}" "${SIGNAL_EXTRACT_DIR}/" "${SIGEXTRACT_OPTS[@]}" > "$SIG_LOG" 2>&1 < /dev/null; then
-      echo "${PREFIX} [3/7] sigExtract      : ${CONS_SUFFIX}  -> OK"
+      say "${PREFIX} [3/7] sigExtract      : ${CONS_SUFFIX}  -> OK"
     else
-      echo "${PREFIX} [3/7] sigExtract      : ${CONS_SUFFIX}  -> FAILED  (log: ${SIG_LOG})"
+      say "${PREFIX} [3/7] sigExtract      : ${CONS_SUFFIX}  -> FAILED  (log: ${SIG_LOG})"
       record_failure "${DATASET_NAME}/${WAGON_SHORTNAME} | ${CONS_SUFFIX} | signalExtractionRing"
     fi
   else
-    echo "${PREFIX} [3/7] sigExtract      : ${CONS_SUFFIX} (SKIPPED)"
+    say "${PREFIX} [3/7] sigExtract      : ${CONS_SUFFIX} (SKIPPED)"
   fi
 
   # ------------------------------------------------------------------
   # Step 4: makeCumulativeDCAdauProfile
   # ------------------------------------------------------------------
   if "$CUMUL_DCA_EXE" "${CONSUMER_RESULT}" "${CUMUL_DIR}/" > "$CUMUL_LOG" 2>&1 < /dev/null; then
-    echo "${PREFIX} [4/7] cumulDCA        : ${CONS_SUFFIX}  -> OK"
+    say "${PREFIX} [4/7] cumulDCA        : ${CONS_SUFFIX}  -> OK"
   else
-    echo "${PREFIX} [4/7] cumulDCA        : ${CONS_SUFFIX}  -> FAILED  (log: ${CUMUL_LOG})"
+    say "${PREFIX} [4/7] cumulDCA        : ${CONS_SUFFIX}  -> FAILED  (log: ${CUMUL_LOG})"
     record_failure "${DATASET_NAME}/${WAGON_SHORTNAME} | ${CONS_SUFFIX} | makeCumulDCA"
   fi
 
@@ -689,113 +825,253 @@ run_config_steps() {
   # Step 5: auxiliaryPerConfigPlots
   # ------------------------------------------------------------------
   if "$AUX_PERCONFIG_EXE" "${CONSUMER_RESULT}" "${AUX_PERCONFIG_DIR}/" > "$AUX_PERCONFIG_LOG" 2>&1 < /dev/null; then
-    echo "${PREFIX} [5/7] auxPerConfig    : ${CONS_SUFFIX}  -> OK"
+    say "${PREFIX} [5/7] auxPerConfig    : ${CONS_SUFFIX}  -> OK"
   else
-    echo "${PREFIX} [5/7] auxPerConfig    : ${CONS_SUFFIX}  -> FAILED  (log: ${AUX_PERCONFIG_LOG})"
+    say "${PREFIX} [5/7] auxPerConfig    : ${CONS_SUFFIX}  -> FAILED  (log: ${AUX_PERCONFIG_LOG})"
     record_failure "${DATASET_NAME}/${WAGON_SHORTNAME} | ${CONS_SUFFIX} | auxPerConfigPlots"
   fi
 }
 
-# Runs every config of one lane, in the order the lane list already fixes.
-# Arguments: $1 DATASET_NAME  $2 WAGON_SHORTNAME  $3 WORK_DIR  $4 LANE_TAG  $5 NUMA_NODE
+# Runs one slot: takes jobs from the queue, in queue order, until none is left or the stop file appears.
+# Arguments: $1 SLOT_TAG  $2 NUMA_NODE (may be empty)
 #
-# The lane list is read into an array up front rather than streamed into a
-# "while read ... done < list" loop, and every child below is given its own stdin.
-# Both are deliberate: O2/DPL reads stdin for its control interface, and a child
-# inherits whatever the enclosing loop is reading from. A streaming loop therefore has
-# its own input file eaten by the first consumer it launches -- "read" then hits EOF
-# and the lane exits after a single config, having silently skipped the rest. The
-# </dev/null on each exe closes the same hole for every other child, and stops three
-# concurrent lanes from fighting over the terminal.
-run_lane() {
-  local DATASET_NAME="$1" WAGON_SHORTNAME="$2" WORK_DIR="$3" LANE_TAG="$4" NUMA_NODE="$5" STAT_FRACTION="$6"
-  local LANE_CONFIGS=()
-  mapfile -t LANE_CONFIGS < "${RUN_TMP_DIR}/lane_${LANE_TAG}.list"
-  local CONFIG_FILE
-  for CONFIG_FILE in "${LANE_CONFIGS[@]}"; do
-    [ -n "$CONFIG_FILE" ] || continue
-    run_config_steps "$DATASET_NAME" "$WAGON_SHORTNAME" "$WORK_DIR" "$CONFIG_FILE" "$NUMA_NODE" "$LANE_TAG" "$STAT_FRACTION"
+# Every slot walks the same job list and takes the first job nobody holds yet. Carrying on from where it stopped,
+# rather than from the top, skips nothing: claims are never released, so every job behind the slot is already taken.
+#
+# The job list is an array inherited from the main shell rather than streamed into a
+# "while read ... done < list" loop, and every child below is given its own stdin. Both are deliberate:
+# O2/DPL reads stdin for its control interface, and a child inherits whatever the enclosing loop is reading from. A
+# streaming loop therefore has its own input file eaten by the first consumer it launches -- "read" then hits EOF
+# and the slot exits after a single job, having silently skipped the rest. The </dev/null on each exe closes the
+# same hole for every other child, and stops concurrent slots from fighting over the terminal.
+run_slot() {
+  local SLOT_TAG="$1" NUMA_NODE="$2"
+  # This subshell gets the Ctrl+C as well, and bash runs this trap as soon as the step it is waiting on has exited,
+  # i.e. before the next claim below. It does not depend on the coordinator's handler, which may be held up by a
+  # foreground step of its own.
+  trap 'touch "$STOP_FILE"' INT TERM
+  local JOB_IDX WAGON_IDX NUM_RAN=0
+  for (( JOB_IDX = 0; JOB_IDX < ${#JOB_CONFIGS[@]}; JOB_IDX++ )); do
+    [ -e "$STOP_FILE" ] && break
+    mkdir "${CLAIMS_DIR}/${JOB_IDX}" 2>/dev/null || continue
+    WAGON_IDX="${JOB_WAGONS[$JOB_IDX]}"
+    run_config_steps "${WAGON_DATASETS[$WAGON_IDX]}" "${WAGON_SHORTNAMES[$WAGON_IDX]}" "${WAGON_DIRS[$WAGON_IDX]}" \
+                     "${JOB_CONFIGS[$JOB_IDX]}" "$NUMA_NODE" "$SLOT_TAG" "$STAT_FRACTION"
+    touch "${DONE_DIR}/${WAGON_IDX}/${JOB_IDX}"
+    NUM_RAN=$((NUM_RAN + 1))
   done
-  echo "  [${LANE_TAG}] lane finished (${#LANE_CONFIGS[@]} configs)."
+  # The counts of all slots add up to the Jobs line of the banner. A shortfall without an interrupt means jobs were
+  # skipped, not that they succeeded quickly.
+  say "[${SLOT_TAG}] slot $( [ -e "$STOP_FILE" ] && echo stopped || echo finished ) (${NUM_RAN} jobs)."
 }
 
 # ==============================================================================
-# MAIN LOOP
+# MAIN: SLOTS AND COORDINATOR
 # ==============================================================================
-for LINE in "${WAGON_LINES[@]}"; do
+for (( SLOT_IDX = 0; SLOT_IDX < NUM_SLOTS; SLOT_IDX++ )); do
+  run_slot "S$((SLOT_IDX + 1))" "${SLOT_NODES[SLOT_IDX]}" &
+  SLOT_PIDS+=($!)
+done
 
-  DATASET_NAME=$(   echo "$LINE" | awk '{print $2}')
-  WAGON_SHORTNAME=$(echo "$LINE" | awk '{print $3}')
-  STORAGE_BASE=$(   echo "$LINE" | awk '{print $4}')
-  WORK_DIR="${STORAGE_BASE}/${DATASET_NAME}/${WAGON_SHORTNAME}"
+# The coordinator walks the wagons in queue order. Step 7 needs nothing from Steps 1-5, so it runs as soon as the
+# coordinator reaches a wagon; Step 6 aggregates across every config of the wagon, so it waits for the last of them.
+# Meanwhile the slots carry on with the next wagons' jobs, which is what keeps them busy.
+for (( WAGON_IDX = 0; WAGON_IDX < ${#WAGON_DIRS[@]}; WAGON_IDX++ )); do
 
-  echo "--------------------------------------------------------"
-  echo "  Wagon: ${DATASET_NAME}/${WAGON_SHORTNAME}"
-  echo "--------------------------------------------------------"
+  DATASET_NAME="${WAGON_DATASETS[$WAGON_IDX]}"
+  WAGON_SHORTNAME="${WAGON_SHORTNAMES[$WAGON_IDX]}"
+  WORK_DIR="${WAGON_DIRS[$WAGON_IDX]}"
+  PREFIX="[main] ${DATASET_NAME}/${WAGON_SHORTNAME}"
+  mkdir -p "${WORK_DIR}/results_consumer/logs"
 
-  # ------------------------------------------------------------------
-  # Has this wagon been processed at all?
-  # ------------------------------------------------------------------
-  # Under --post-process-only there is nothing to post-process in a wagon whose consumer workflow has never been run.
-  # If we reporeted that once per config (times five macro steps, plus Step 6) we would get a failure
-  # table long enough to hide the genuine failures in it. It is now one "skip" entry for the wagon.
-  # In FULL CHAIN mode this is not checked: Step 1 is what creates those files, so they should be present and whatever
-  # propagates further down is truly an error!
-  shopt -s nullglob # Convenient command for checking for file existence: "if a glob matches nothing, remove it entirely rather than leaving the pattern literally".
-  EXISTING_RESULTS=("${WORK_DIR}/results_consumer"/ConsumerResults_*.root)
-  shopt -u nullglob # Return to usual wildcard resolution behavior
-
-  # Emptying the list is what skips the loop below, so the loop itself stays a plain iteration:
-  ACTIVE_CONFIGS=("${CONFIG_FILES[@]}")
-  if [ $POST_PROCESS_ONLY -eq 1 ] && [ ${#EXISTING_RESULTS[@]} -eq 0 ]; then
-    echo "  [1-6/7] SKIPPED: no ConsumerResults_*.root found (wagon not processed yet)"
-    echo ""
+  if [ "${WAGON_NOT_PROCESSED[$WAGON_IDX]}" -eq 1 ]; then
+    say "${PREFIX} [1-6/7] SKIPPED: no ConsumerResults_*.root found (wagon not processed yet)"
     record_skip "${DATASET_NAME}/${WAGON_SHORTNAME} | ALL_CONFIGS | not processed yet"
-    ACTIVE_CONFIGS=()
   fi
 
   # ------------------------------------------------------------------
-  # Steps 1-5: one lane per species, all lanes concurrent
+  # Step 7: zvtxBitForensics (AO2D bit-level and integrity QA)
   # ------------------------------------------------------------------
-  # Lanes are joined before Steps 6 and 7 because both aggregate across every config
-  # of the wagon: running them while lanes are still producing would read an
-  # incomplete set, and running one copy per lane would have three processes writing
-  # the same output file.
-  if [ ${#ACTIVE_CONFIGS[@]} -gt 0 ]; then
-    LANE_PIDS=()
-    LANE_IDX=0
-    for TAG in "${LANE_TAGS[@]}"; do
-      LANE_NODE=""
-      if [ ${#NUMA_NODES[@]} -gt 0 ]; then
-        LANE_NODE="${NUMA_NODES[$(( LANE_IDX % ${#NUMA_NODES[@]} ))]}"
+  # Runs once per wagon on the raw AO2Ds, independently of the consumer output.
+  # Files are distributed round-robin across NBATCHES manifests, processed by
+  # FORENSICS_JOBS concurrent workers, each writing its own partial .root; hadd
+  # merges them and a --finalize pass turns the additive numerator/denominator
+  # counters into ratio histograms. Ratios cannot be produced before the merge
+  # because hadd can only sum.
+  FORENSICS_DIR="${WORK_DIR}/AO2Ds"
+  FORENSICS_OUT="${WORK_DIR}/results_consumer/zvtxBitForensics.root"
+  FORENSICS_LOG="${WORK_DIR}/results_consumer/logs/zvtxBitForensics.log"
+  FORENSICS_LOG_DIR="${WORK_DIR}/results_consumer/logs/forensics_logs"
+
+  if [ $SKIP_FORENSICS -eq 1 ]; then
+    say "${PREFIX} [7/7] zvtxBitForensics       : SKIPPED (--skip-forensics)"
+  else
+    shopt -s nullglob
+    AOD_FILES=("${FORENSICS_DIR}"/AO2D_*.root)
+    shopt -u nullglob
+
+    # EDGE CASE 1: 0 Files
+    if [ ${#AOD_FILES[@]} -eq 0 ]; then
+      say "${PREFIX} [7/7] zvtxBitForensics       : SKIPPED (no AO2Ds in ${FORENSICS_DIR})"
+    else
+      mkdir -p "$FORENSICS_LOG_DIR"
+      # More batches than workers: parallel then has something to schedule,
+      # which gives load balancing. Capped so the number
+      # of partial .root files stays modest for hadd.
+      NBATCHES=$(( FORENSICS_JOBS * 4 ))
+
+      # EDGE CASE 2: Fewer files than max batches (e.g., 1 file -> 1 batch)
+      if [ ${#AOD_FILES[@]} -lt $NBATCHES ]; then
+        NBATCHES=${#AOD_FILES[@]}
       fi
-      run_lane "$DATASET_NAME" "$WAGON_SHORTNAME" "$WORK_DIR" "$TAG" "$LANE_NODE" "$STAT_FRACTION" &
-      LANE_PIDS+=($!)
-      LANE_IDX=$((LANE_IDX + 1))
-    done
-    wait "${LANE_PIDS[@]}"
-    echo ""
+
+      say "${PREFIX} [7/7] zvtxBitForensics       : running (${#AOD_FILES[@]} AO2Ds in ${NBATCHES} batches)"
+
+      FORENSICS_TMP_DIR="${WORK_DIR}/results_consumer/.forensics_batches_$$"
+      mkdir -p "$FORENSICS_TMP_DIR"
+
+      # The batch count varies between runs, so logs from a previous, larger run
+      # would otherwise linger here and be misread as belonging to this one.
+      rm -f "${FORENSICS_LOG_DIR}"/batch_*.log
+
+      IDX=0
+      for AOD_FILE in "${AOD_FILES[@]}"; do
+        echo "$AOD_FILE" >> "${FORENSICS_TMP_DIR}/batch_$((IDX % NBATCHES)).txt"
+        IDX=$((IDX + 1))
+      done
+
+      : > "$FORENSICS_LOG"
+      FORENSICS_EXIT=0
+
+      if [ $USE_PARALLEL -eq 1 ]; then
+        # parallel runs in the foreground, so Ctrl+C reaches it and its children
+        # through the normal foreground process group. Worker stdout goes to
+        # per-batch logs. No --eta: its live progress line would be torn up by the
+        # slots' lines on the shared terminal, and flood the coordinator log.
+        #
+        # The command string is single-quoted and expanded by a FRESH shell, so
+        # every variable it names must be exported -- an unexported one silently
+        # becomes the empty string.
+        #
+        # {/.} is the manifest basename without extension (batch_0.txt -> batch_0),
+        # keeping manifest, partial .root and log names in agreement. {#} would not:
+        # it is the 1-based job sequence number, so batch_0.txt would produce
+        # batch_1.log.
+        export FORENSICS_EXE FORENSICS_TMP_DIR FORENSICS_LOG_DIR
+        parallel --will-cite -j "$FORENSICS_JOBS" \
+          '"$FORENSICS_EXE" {} "$FORENSICS_TMP_DIR/zvtxForensics_{/.}.root" > "$FORENSICS_LOG_DIR/{/.}.log" 2>&1' \
+          ::: "${FORENSICS_TMP_DIR}"/batch_*.txt < /dev/null
+        # Captured immediately: parallel exits with the number of failed jobs.
+        PARALLEL_EXIT=$?
+        [ $PARALLEL_EXIT -eq 0 ] || FORENSICS_EXIT=1
+      else
+        # Fallback: the PIDs are recorded so that the interrupt handler can wait for them.
+        #
+        # The tag comes from the manifest name, not a counter: the glob expands
+        # lexically (batch_0, batch_1, batch_10, batch_2, ...), so a counter would
+        # pair each log with the wrong manifest.
+        FORENSICS_PIDS=()
+        for BATCH_MANIFEST in "${FORENSICS_TMP_DIR}"/batch_*.txt; do
+          BATCH_TAG=$(basename "$BATCH_MANIFEST" .txt)
+          "$FORENSICS_EXE" "$BATCH_MANIFEST" "${FORENSICS_TMP_DIR}/zvtxForensics_${BATCH_TAG}.root" \
+            > "${FORENSICS_LOG_DIR}/${BATCH_TAG}.log" 2>&1 < /dev/null &
+          FORENSICS_PIDS+=($!)
+
+          # Throttle to FORENSICS_JOBS concurrent workers, counted over this step's own PIDs: "jobs -r" would also
+          # count the slots, which are background jobs of this same shell. bash reaps a finished worker on its own,
+          # after which kill -0 fails for it.
+          while true; do
+            NUM_RUNNING=0
+            for PID in "${FORENSICS_PIDS[@]}"; do
+              kill -0 "$PID" 2>/dev/null && NUM_RUNNING=$((NUM_RUNNING + 1))
+            done
+            [ $NUM_RUNNING -lt $FORENSICS_JOBS ] && break
+            sleep 0.2
+          done
+        done
+        for PID in "${FORENSICS_PIDS[@]}"; do
+          wait "$PID" || FORENSICS_EXIT=1
+        done
+        FORENSICS_PIDS=()
+      fi
+
+      # Merge, then finalize. Both must succeed for the step to count as OK.
+      if [ $FORENSICS_EXIT -eq 0 ]; then
+        shopt -s nullglob
+        BATCH_ROOTS=("${FORENSICS_TMP_DIR}"/zvtxForensics_batch_*.root)
+        shopt -u nullglob
+
+        if [ ${#BATCH_ROOTS[@]} -eq 0 ]; then
+          FORENSICS_EXIT=1
+        # EDGE CASE 3: Exactly 1 output file. Skip hadd and just move it.
+        elif [ ${#BATCH_ROOTS[@]} -eq 1 ]; then
+          mv "${BATCH_ROOTS[0]}" "$FORENSICS_OUT" || FORENSICS_EXIT=1
+        else
+          hadd -f "$FORENSICS_OUT" "${BATCH_ROOTS[@]}" >> "$FORENSICS_LOG" 2>&1 < /dev/null || FORENSICS_EXIT=1
+        fi
+      fi
+
+      if [ $FORENSICS_EXIT -eq 0 ]; then
+        "$FORENSICS_EXE" --finalize "$FORENSICS_OUT" >> "$FORENSICS_LOG" 2>&1 < /dev/null || FORENSICS_EXIT=1
+      fi
+
+      rm -rf "$FORENSICS_TMP_DIR"
+      FORENSICS_TMP_DIR=""
+
+      if [ $FORENSICS_EXIT -ne 0 ]; then
+        say "${PREFIX} [7/7] zvtxBitForensics       : -> FAILED  (log: ${FORENSICS_LOG})"
+        record_failure "${DATASET_NAME}/${WAGON_SHORTNAME} | ALL_CONFIGS | zvtxBitForensics"
+      else
+        say "${PREFIX} [7/7] zvtxBitForensics       : -> OK"
+      fi
+    fi
   fi
 
+  # ------------------------------------------------------------------
+  # Wait for this wagon's Steps 1-5
+  # ------------------------------------------------------------------
+  # Every job reports in once through Step 5, successful or not. Liveness is checked BEFORE counting: a slot that
+  # exits right after the check has already left its reports, so the count below sees them. If no slot is alive and
+  # reports are still missing, a slot was killed from outside before reporting: waiting longer would hang forever.
+  WAGON_COMPLETE=1
+  while true; do
+    ANY_SLOT_ALIVE=0
+    for PID in "${SLOT_PIDS[@]}"; do
+      kill -0 "$PID" 2>/dev/null && ANY_SLOT_ALIVE=1
+    done
+    shopt -s nullglob
+    DONE_MARKERS=("${DONE_DIR}/${WAGON_IDX}"/*)
+    shopt -u nullglob
+    [ ${#DONE_MARKERS[@]} -ge "${WAGON_NUM_JOBS[$WAGON_IDX]}" ] && break
+    if [ $ANY_SLOT_ALIVE -eq 0 ]; then
+      WAGON_COMPLETE=0
+      break
+    fi
+    sleep "$POLL_INTERVAL"
+  done
 
   # ------------------------------------------------------------------
   # Step 6: auxiliarySummaryPlots (Cross-configuration aggregation)
   # ------------------------------------------------------------------
   # We run this ONCE per wagon, passing the wagon's base working dir
   AUX_LOG="${WORK_DIR}/results_consumer/logs/auxSummaryPlots.log" # Saves a single log, to the root of the logs folder, because there will be only one single log for a given wagon
-  echo -n "  [6/7] auxiliarySummaryPlots  : (Cross-config summary)"
 
-  # Re-globbed rather than reusing the pre-loop result: in FULL CHAIN mode Step 1 is what creates
+  # Re-globbed rather than reusing the queue-time check: in FULL CHAIN mode Step 1 is what creates
   # these files, so the earlier check was taken before they existed.
   shopt -s nullglob
   SUMMARY_INPUTS=("${WORK_DIR}/results_consumer"/ConsumerResults_*.root)
   shopt -u nullglob
 
-  if [ ${#SUMMARY_INPUTS[@]} -eq 0 ]; then
+  if [ $WAGON_COMPLETE -eq 0 ]; then
+    # Not run on a partial set: it would mix this run's files with whatever older ones are still on disk
+    say "${PREFIX} [6/7] auxiliarySummaryPlots  : -> FAILED (only ${#DONE_MARKERS[@]} of ${WAGON_NUM_JOBS[$WAGON_IDX]} jobs reported in: a slot was killed)"
+    record_failure "${DATASET_NAME}/${WAGON_SHORTNAME} | ALL_CONFIGS | lost jobs (slot killed)"
+  elif [ ${#SUMMARY_INPUTS[@]} -eq 0 ]; then
     # Nothing to aggregate across. Not a failure: there is simply no input.
-    echo "  -> SKIPPED (no ConsumerResults files to aggregate)"
+    say "${PREFIX} [6/7] auxiliarySummaryPlots  : -> SKIPPED (no ConsumerResults files to aggregate)"
     record_skip "${DATASET_NAME}/${WAGON_SHORTNAME} | ALL_CONFIGS | auxiliarySummaryPlots"
   else
+    say "${PREFIX} [6/7] auxiliarySummaryPlots  : running (all ${WAGON_NUM_JOBS[$WAGON_IDX]} jobs through Steps 1-5)"
     # Forwarding the consumer results directory, the MC and pp references, the Toy Model path, the one-vs-one switch,
     # sigExtractDir (spelled out only because SIGMA comes after it: it is the macro's own default,
     # <workDir>/results_SigExtract) and SIGMA, which names the consumer's mass windows in the summary's keys.
@@ -821,152 +1097,24 @@ for LINE in "${WAGON_LINES[@]}"; do
     fi
 
     if [ $AUX_EXIT -ne 0 ]; then
-      echo "  -> FAILED  (log: ${AUX_LOG})"
+      say "${PREFIX} [6/7] auxiliarySummaryPlots  : -> FAILED  (log: ${AUX_LOG})"
       record_failure "${DATASET_NAME}/${WAGON_SHORTNAME} | ALL_CONFIGS | auxiliarySummaryPlots"
     else
-      echo "  -> OK"
+      say "${PREFIX} [6/7] auxiliarySummaryPlots  : -> OK"
     fi
   fi
-
-  # ------------------------------------------------------------------
-  # Step 7: zvtxBitForensics (AO2D bit-level and integrity QA)
-  # ------------------------------------------------------------------
-  # Runs once per wagon on the raw AO2Ds, independently of the consumer output.
-  # Files are distributed round-robin across NBATCHES manifests, processed by
-  # FORENSICS_JOBS concurrent workers, each writing its own partial .root; hadd
-  # merges them and a --finalize pass turns the additive numerator/denominator
-  # counters into ratio histograms. Ratios cannot be produced before the merge
-  # because hadd can only sum.
-  FORENSICS_DIR="${WORK_DIR}/AO2Ds"
-  FORENSICS_OUT="${WORK_DIR}/results_consumer/zvtxBitForensics.root"
-  FORENSICS_LOG="${WORK_DIR}/results_consumer/logs/zvtxBitForensics.log"
-  FORENSICS_LOG_DIR="${WORK_DIR}/results_consumer/logs/forensics_logs"
-  mkdir -p "${WORK_DIR}/results_consumer/logs" "$FORENSICS_LOG_DIR"
-
-  echo -n "  [7/7] zvtxBitForensics       : (AO2D integrity QA)"
-
-  if [ $SKIP_FORENSICS -eq 1 ]; then
-    echo "  -> SKIPPED (--skip-forensics)"
-  else
-    shopt -s nullglob
-    AOD_FILES=("${FORENSICS_DIR}"/AO2D_*.root)
-    shopt -u nullglob
-
-    # EDGE CASE 1: 0 Files
-    if [ ${#AOD_FILES[@]} -eq 0 ]; then
-      echo "  -> SKIPPED (no AO2Ds in ${FORENSICS_DIR})"
-    else
-      # More batches than workers: parallel then has something to schedule,
-      # which gives both load balancing and a usable ETA. Capped so the number
-      # of partial .root files stays modest for hadd.
-      NBATCHES=$(( FORENSICS_JOBS * 4 ))
-
-      # EDGE CASE 2: Fewer files than max batches (e.g., 1 file -> 1 batch)
-      if [ ${#AOD_FILES[@]} -lt $NBATCHES ]; then
-        NBATCHES=${#AOD_FILES[@]}
-      fi
-
-      FORENSICS_TMP_DIR="${WORK_DIR}/results_consumer/.forensics_batches_$$"
-      mkdir -p "$FORENSICS_TMP_DIR"
-
-      # The batch count varies between runs, so logs from a previous, larger run
-      # would otherwise linger here and be misread as belonging to this one.
-      rm -f "${FORENSICS_LOG_DIR}"/batch_*.log
-
-      IDX=0
-      for AOD_FILE in "${AOD_FILES[@]}"; do
-        echo "$AOD_FILE" >> "${FORENSICS_TMP_DIR}/batch_$((IDX % NBATCHES)).txt"
-        IDX=$((IDX + 1))
-      done
-
-      : > "$FORENSICS_LOG"
-      FORENSICS_EXIT=0
-
-      if [ $USE_PARALLEL -eq 1 ]; then
-        # parallel runs in the foreground, so Ctrl+C reaches it and its children
-        # through the normal foreground process group. Worker stdout goes to
-        # per-batch logs; --eta writes progress to the terminal.
-        #
-        # The command string is single-quoted and expanded by a FRESH shell, so
-        # every variable it names must be exported -- an unexported one silently
-        # becomes the empty string.
-        #
-        # {/.} is the manifest basename without extension (batch_0.txt -> batch_0),
-        # keeping manifest, partial .root and log names in agreement. {#} would not:
-        # it is the 1-based job sequence number, so batch_0.txt would produce
-        # batch_1.log.
-        export FORENSICS_EXE FORENSICS_TMP_DIR FORENSICS_LOG_DIR
-        parallel --will-cite --eta -j "$FORENSICS_JOBS" \
-          '"$FORENSICS_EXE" {} "$FORENSICS_TMP_DIR/zvtxForensics_{/.}.root" > "$FORENSICS_LOG_DIR/{/.}.log" 2>&1' \
-          ::: "${FORENSICS_TMP_DIR}"/batch_*.txt
-        # Captured immediately: parallel exits with the number of failed jobs.
-        PARALLEL_EXIT=$?
-        [ $PARALLEL_EXIT -eq 0 ] || FORENSICS_EXIT=1
-      else
-        # Fallback: background jobs have SIGINT set to SIG_IGN by bash, so the
-        # PIDs are recorded and the trap SIGTERMs them explicitly.
-        #
-        # The tag comes from the manifest name, not a counter: the glob expands
-        # lexically (batch_0, batch_1, batch_10, batch_2, ...), so a counter would
-        # pair each log with the wrong manifest.
-        FORENSICS_PIDS=()
-        for BATCH_MANIFEST in "${FORENSICS_TMP_DIR}"/batch_*.txt; do
-          BATCH_TAG=$(basename "$BATCH_MANIFEST" .txt)
-          "$FORENSICS_EXE" "$BATCH_MANIFEST" "${FORENSICS_TMP_DIR}/zvtxForensics_${BATCH_TAG}.root" \
-            > "${FORENSICS_LOG_DIR}/${BATCH_TAG}.log" 2>&1 &
-          FORENSICS_PIDS+=($!)
-
-          # Throttle to FORENSICS_JOBS concurrent workers.
-          while [ "$(jobs -rp | wc -l)" -ge "$FORENSICS_JOBS" ]; do
-            sleep 0.2
-          done
-        done
-        for PID in "${FORENSICS_PIDS[@]}"; do
-          wait "$PID" || FORENSICS_EXIT=1
-        done
-        FORENSICS_PIDS=()
-      fi
-
-      # Merge, then finalize. Both must succeed for the step to count as OK.
-      if [ $FORENSICS_EXIT -eq 0 ]; then
-        shopt -s nullglob
-        BATCH_ROOTS=("${FORENSICS_TMP_DIR}"/zvtxForensics_batch_*.root)
-        shopt -u nullglob
-
-        if [ ${#BATCH_ROOTS[@]} -eq 0 ]; then
-          FORENSICS_EXIT=1
-        # EDGE CASE 3: Exactly 1 output file. Skip hadd and just move it.
-        elif [ ${#BATCH_ROOTS[@]} -eq 1 ]; then
-          mv "${BATCH_ROOTS[0]}" "$FORENSICS_OUT" || FORENSICS_EXIT=1
-        else
-          hadd -f "$FORENSICS_OUT" "${BATCH_ROOTS[@]}" >> "$FORENSICS_LOG" 2>&1 || FORENSICS_EXIT=1
-        fi
-      fi
-
-      if [ $FORENSICS_EXIT -eq 0 ]; then
-        "$FORENSICS_EXE" --finalize "$FORENSICS_OUT" >> "$FORENSICS_LOG" 2>&1 || FORENSICS_EXIT=1
-      fi
-
-      rm -rf "$FORENSICS_TMP_DIR"
-      FORENSICS_TMP_DIR=""
-
-      if [ $FORENSICS_EXIT -ne 0 ]; then
-        echo "  -> FAILED  (log: ${FORENSICS_LOG})"
-        record_failure "${DATASET_NAME}/${WAGON_SHORTNAME} | ALL_CONFIGS | zvtxBitForensics"
-      else
-        echo "  -> OK"
-      fi
-    fi
-  fi
-
-  echo ""
 
 done  # wagons
+
+# Every wagon's jobs have reported in, so the slots have run out of work and are only printing their last line
+wait "${SLOT_PIDS[@]}"
 
 # ==============================================================================
 # FAILURE SUMMARY TABLE
 # ==============================================================================
+echo ""
 echo "========================================================"
+printf "  Total wall time: %dh%02dm (since the start of this run, compilation included)\n" $((SECONDS / 3600)) $((SECONDS % 3600 / 60))
 mapfile -t FAILURES < "$FAILURES_FILE"
 mapfile -t SKIPPED  < "$SKIPPED_FILE"
 if [ ${#FAILURES[@]} -eq 0 ]; then

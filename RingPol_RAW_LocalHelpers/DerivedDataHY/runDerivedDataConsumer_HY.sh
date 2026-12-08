@@ -12,16 +12,22 @@
 #   For each batch the consumer produces a single AnalysisResults.root which
 #   is renamed to ConsumerResults_<SUFFIX>_<BATCH_ID>.root and kept in the
 #   temporary staging area. After all batches finish, hadd merges the
-#   surviving results into a single final file and the staging area
-#   (including all intermediate per-batch files) is deleted on exit.
+#   surviving results into a single file inside the staging area, which is then
+#   moved into results_consumer/ in one rename, and the staging area (including
+#   all intermediate per-batch files) is deleted on exit. The one exception is a
+#   failed hadd: the staging area is then kept, so the batch results survive.
+#
+#   Every batch reports its wall time and its busy cores (CPU time / wall time,
+#   i.e. how many of the THREADS devices were working on average), and the
+#   whole run reports both once more on its "Timing" line.
 #
 #   Input  : <WORK_DIR>/AO2Ds/AO2D_*.root
 #   Output : <WORK_DIR>/results_consumer/ConsumerResults_<CONS_SUFFIX>.root
-#   Logs   : <WORK_DIR>/results_consumer/logs/batch_<BATCH_ID>_<CONS_SUFFIX>.log
+#   Logs   : <WORK_DIR>/results_consumer/logs/batches/batch_<BATCH_ID>_<CONS_SUFFIX>.log
 #   Config : <WORK_DIR>/results_consumer/used_configs/consumer-config_<CONS_SUFFIX>.json
 #
 # Usage:
-#   ./runDerivedDataConsumer_HY.sh <WORK_DIR> <consumer_config.json> [NUMA_NODE]
+#   ./runDerivedDataConsumer_HY.sh <WORK_DIR> <consumer_config.json> [NUMA_NODE] [STAT_FRACTION]
 #
 # Arguments:
 #   $1 : WORK_DIR          -- absolute path to the per-wagon working directory
@@ -35,6 +41,10 @@
 #                             the pipeline across sockets was measured at roughly a
 #                             5x slowdown on this machine, all of it inter-socket
 #                             traffic. Omit the argument to run unbound.
+#   $4 : STAT_FRACTION     -- optional fraction of the AO2D files to process, taken
+#                             from the start of the index-sorted list (default 1.0).
+#                             A value with a decimal point given as $3 is read as
+#                             this fraction, so the NUMA node can be left out.
 #
 # Example:
 #   ./runDerivedDataConsumer_HY.sh \
@@ -61,20 +71,20 @@ JSON_CONSUMER_CONFIG="$2"
 NUMA_NODE="$3" # Optional. Empty means "do not bind".
 STAT_FRACTION="${4:-1.0}" # Optional. Defaults to 1.0 (100% of files)
 
-# Safety check: If $3 is a float/fraction and $4 is empty, the user omitted the NUMA node
-if [[ "$NUMA_NODE" =~ ^[0-9]*\.[0-9]+$ ]] || [[ "$NUMA_NODE" =~ ^[0-9]+$ && -z "$STAT_FRACTION" ]]; then
+# Safety check: if $3 is a fraction (it has a decimal point), the user omitted the NUMA node.
+# A bare integer stays a NUMA node: "1" as $3 means node 1, never "100% of the files".
+if [[ "$NUMA_NODE" =~ ^[0-9]*\.[0-9]+$ ]]; then
   STAT_FRACTION="$NUMA_NODE"
   NUMA_NODE=""
 fi
 
-# Apply default if still empty:
-STAT_FRACTION="${STAT_FRACTION:-1.0}"
-
 if [ -z "$WORK_DIR" ] || [ -z "$JSON_CONSUMER_CONFIG" ]; then
-  echo "Usage: $0 <WORK_DIR> <consumer_config.json>"
+  echo "Usage: $0 <WORK_DIR> <consumer_config.json> [NUMA_NODE] [STAT_FRACTION]"
   echo ""
   echo "  WORK_DIR        : per-wagon working directory containing AO2Ds/"
   echo "  consumer_config : dpl-config JSON for the consumer task"
+  echo "  NUMA_NODE       : optional; binds the whole O2 workflow to this node"
+  echo "  STAT_FRACTION   : optional fraction of the AO2D files to process (default 1.0)"
   exit 1
 fi
 
@@ -226,6 +236,13 @@ echo "========================================================"
 MERGE_LIST="${CONSUMER_TEMP}/merge_list.txt"
 > "$MERGE_LIST"
 
+# One "wall user sys" line per batch, in seconds, summed into the Timing line at the end.
+# TIMEFORMAT makes bash's time keyword print exactly that, instead of its usual three-line report.
+# Named so that it does not match "batch_*": the loop below would take it for one more batch split.
+BATCH_TIMES="${CONSUMER_TEMP}/o2_times.txt"
+: > "$BATCH_TIMES"
+TIMEFORMAT="%3R %3U %3S"
+
 FAILED_BATCHES=()
 
 for BATCH_FILE in $(find "$CONSUMER_TEMP" -maxdepth 1 -name "batch_*" | sort); do
@@ -266,7 +283,8 @@ for BATCH_FILE in $(find "$CONSUMER_TEMP" -maxdepth 1 -name "batch_*" | sort); d
   #     --aod-memory-rate-limit "$MEM_RATE_LIMIT" \
   #     --shm-segment-size "$SHM_SIZE" \
   #     > "$BATCH_LOG" 2>&1
-  time \
+  # The braces catch only the time report: O2's own output is already redirected to BATCH_LOG inside them.
+  { time \
   "${NUMA_PREFIX[@]}" \
   o2-analysis-lf-lambdajetpolarizationionsderived \
       -b \
@@ -275,11 +293,18 @@ for BATCH_FILE in $(find "$CONSUMER_TEMP" -maxdepth 1 -name "batch_*" | sort); d
       --aod-file "@${BATCH_INPUT_LIST}" \
       --aod-memory-rate-limit "$MEM_RATE_LIMIT" \
       --shm-segment-size "$SHM_SIZE" \
-      > "$BATCH_LOG" 2>&1
+      > "$BATCH_LOG" 2>&1 ; } 2> "${BATCH_WORK_DIR}/time.txt"
 
   EXIT_CODE=$?
 
   cd "$WORK_DIR" || exit 1
+
+  # Busy cores = CPU time / wall time. The CPU time covers every pipeline device, not only the driver: the driver
+  # reaps its devices, and a reaped child's CPU time is added to its parent's. The tr guards against a locale that
+  # writes the time with a decimal comma.
+  tail -n 1 "${BATCH_WORK_DIR}/time.txt" | tr ',' '.' >> "$BATCH_TIMES"
+  tail -n 1 "$BATCH_TIMES" | awk -v id="$BATCH_ID" \
+    '{ printf "  [Time] Batch %s: wall %.1f min, busy cores %.1f\n", id, $1 / 60, ($1 > 0 ? ($2 + $3) / $1 : 0) }'
 
   # ==============================================================================
   # --- LOG CLEANUP STEP --- Remove I/O and DPL reader logs in-place:
@@ -340,16 +365,23 @@ if [ "$SUCCESSFUL" -eq 0 ]; then
   exit 1
 fi
 
+# The final file only ever reaches results_consumer/ through a rename, which is atomic within one filesystem (the
+# staging area sits inside WORK_DIR, next to it). hadd writes its output progressively, and since run_all_wagons.sh
+# processes several wagons at once, another wagon's Step 6 may be reading this very file as its MC or pp reference
+# while it is being produced: with the rename, a reader sees either the previous complete file or the new one.
+MERGED_STAGE="${CONSUMER_TEMP}/ConsumerResults_${CONS_SUFFIX}.root"
 if [ "$SUCCESSFUL" -eq 1 ]; then
   # Only one batch succeeded: rename instead of running hadd on a single file
   mv "$(cat "$MERGE_LIST")" "$FINAL_OUTPUT"
 else
-  hadd -f "$FINAL_OUTPUT" $(cat "$MERGE_LIST")
-
-  if [ $? -ne 0 ]; then
-    echo "Error: hadd failed. Intermediate batch files NOT deleted."
+  if ! hadd -f "$MERGED_STAGE" $(cat "$MERGE_LIST"); then
+    # The staging area holds the only copy of the per-batch results, so the EXIT cleanup must not remove it
+    trap - EXIT
+    echo "Error: hadd failed. Per-batch results kept in: ${CONSUMER_TEMP}"
+    echo "       (until the next run of this config, which clears that folder at startup)"
     exit 1
   fi
+  mv "$MERGED_STAGE" "$FINAL_OUTPUT"
 fi
 
 # Delete intermediate per-batch result files (keep only the merged output)
@@ -360,8 +392,14 @@ done < "$MERGE_LIST"
 # Save a copy of the config used for this run
 cp "$JSON_CONSUMER_CONFIG" "${CONSUMER_CONFIGS}/consumer-config_${CONS_SUFFIX}.json"
 
+# Summed over every batch, failed ones included (their time was spent all the same).
+# run_all_wagons.sh copies this line, after "Timing  : ", onto its own [1/7] progress line.
+TIMING_SUMMARY=$(awk -v threads="$THREADS" '{ wall += $1; cpu += $2 + $3; n++ }
+  END { if (wall > 0) printf "wall %.1f min, busy cores %.1f/%d over %d batch(es)", wall / 60, cpu / wall, threads, n }' "$BATCH_TIMES")
+
 echo ""
 echo "SUCCESS."
+echo "  Timing  : ${TIMING_SUMMARY}"
 echo "  Output  : ${FINAL_OUTPUT}"
 echo "  Logs    : ${CONSUMER_LOGS}/"
 echo "  Config  : ${CONSUMER_CONFIGS}/consumer-config_${CONS_SUFFIX}.json"

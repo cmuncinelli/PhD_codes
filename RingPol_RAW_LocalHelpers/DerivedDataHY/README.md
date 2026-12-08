@@ -37,10 +37,10 @@ which hadd
 
 If `alien_ls` or `alien_cp` are missing, the download steps will fail
 immediately. If `hadd` is missing, the merge step will fail after all files
-have already been downloaded -- so it is worth checking upfront. `hadd` is also
-required by Step 7 of `run_all_wagons.sh`, which merges its parallel batch
-outputs; that step is the only part of the chain outside the download workflow
-that needs the alienv.
+have already been downloaded -- so it is worth checking upfront. The consumer
+launcher needs the environment too (it runs O2, then merges its batches with
+`hadd`), and so does `run_all_wagons.sh`: its Step 1 is that launcher, and its
+Step 7 merges its parallel batch outputs with `hadd`.
 
 > **Tip:** if you open a new terminal mid-workflow (e.g. after a download
 > finishes overnight), remember to re-enter the alienv before running
@@ -53,8 +53,8 @@ that needs the alienv.
 1. [Repository layout](#1-repository-layout)
 2. [Storage layout (outside this repo)](#2-storage-layout-outside-this-repo)
 3. [Scripts at a glance](#3-scripts-at-a-glance)
-4. [Workflow A -- Starting a new wagon analysis from scratch](#4-workflow-a--starting-a-new-wagon-analysis-from-scratch)
-5. [Workflow B -- Appending or updating an existing analysis](#5-workflow-b--appending-or-updating-an-existing-analysis)
+4. [Workflow A -- Starting a new wagon analysis from scratch](#4-workflow-a----starting-a-new-wagon-analysis-from-scratch)
+5. [Workflow B -- Appending or updating an existing analysis](#5-workflow-b----appending-or-updating-an-existing-analysis)
 6. [Script reference](#6-script-reference)
 
 ---
@@ -84,6 +84,8 @@ the registry: one folder per dataset, one subfolder per wagon configuration.
 
 ```
 ~/RingPol/
+|-- consumer_configs/                       # dpl-config-DerivedConsumer-*.json used by run_all_wagons.sh
+|-- coordinator_logs/                       # run_all_wagons.sh logs, one per run, + logBashCoordinator_latest.log
 |-- LHC25ae_pass2/
 |   +-- ITSandTPC_min3ITS/                  # train run 634083
 |       |-- alien_paths.txt                 # <- you fill this in (paste from HY)
@@ -98,7 +100,9 @@ the registry: one folder per dataset, one subfolder per wagon configuration.
 |       |   |-- ConsumerResults_*.root
 |       |   |-- auxiliarySummaryPlots.root  # auto-generated (cross-config, per wagon)
 |       |   |-- zvtxBitForensics.root       # auto-generated (AO2D QA, per wagon)
-|       |   |-- logs/                       # consumer wrapper/batch logs + the two per-wagon logs
+|       |   |-- logs/                       # the two per-wagon logs (Steps 6 and 7)
+|       |   |   |-- wrappers/               # one consumer launcher log per config (run_all_wagons.sh)
+|       |   |   |-- batches/                # one O2 log per batch and config
 |       |   |   +-- forensics_logs/         # one live progress log per Step 7 worker
 |       |   +-- used_configs/
 |       |-- results_SigExtract/             # signalExtractionRing.cxx output + logs/
@@ -130,7 +134,7 @@ the registry: one folder per dataset, one subfolder per wagon configuration.
 | [`merge_analysis_results.sh`](merge_analysis_results.sh) | Called by orchestrator | Runs `hadd` on staged `AnalysisResults_*.root`; deletes temp folder |
 | [`gen_input_paths.sh`](gen_input_paths.sh) | Called by orchestrator | Writes `input_data_storage.txt` with `file:` prefixed paths for O2 |
 | [`runDerivedDataConsumer_HY.sh`](runDerivedDataConsumer_HY.sh) | Yes | Runs the O2 consumer task; stages output into `results_consumer/`. Optionally pins the whole workflow to one NUMA node |
-| [`run_all_wagons.sh`](run_all_wagons.sh) | Optional | Runs consumer + ROOT macros for every wagon x config combination, three species lanes at a time, then a per-wagon AO2D QA pass |
+| [`run_all_wagons.sh`](run_all_wagons.sh) | Optional | Runs consumer + ROOT macros for every wagon x config combination, `NUM_SLOTS` of them at a time from one job queue, plus per-wagon summary and AO2D QA passes |
 | [`convert_list_of_paths_XML_legacy.sh`](convert_list_of_paths_XML_legacy.sh) | Legacy | Extracts LFNs from MonALISA XML files (old XML-based workflow) |
 
 ---
@@ -230,14 +234,14 @@ cp dpl-config-DerivedConsumer-JustLambda.json \
     ~/RingPol/LHC25ae_pass2/ITSandTPC_min3ITS/dpl-config-DerivedConsumer-JustLambda.json
 ```
 
-The script processes the AODs in batches of 50 files to avoid DPL
-scheduler stalls, then merges all batch outputs with `hadd`. Output
-lands in:
+The script processes the AODs in batches of `FILES_PER_BATCH` files (30 by
+default) to avoid DPL scheduler stalls, then merges all batch outputs with
+`hadd`. Output lands in:
 ```
 ~/RingPol/LHC25ae_pass2/ITSandTPC_min3ITS/results_consumer/
   ConsumerResults_JustLambda.root          <- final merged file
-  logs/batch_00_JustLambda.log             <- one log per batch
-  logs/batch_01_JustLambda.log
+  logs/batches/batch_00_JustLambda.log     <- one log per batch
+  logs/batches/batch_01_JustLambda.log
   ...
   used_configs/consumer-config_JustLambda.json
 ```
@@ -253,12 +257,12 @@ in a single unattended run, use:
 ./run_all_wagons.sh [REGISTRY] [CONSUMER_CONFIGS_DIR]
 ```
 - REGISTRY (optional): Path to a `train_registry.conf` file. If omitted, the default registry inside the framework is used.
-- CONSUMER_CONFIGS_DIR (optional): Directory containing `dpl-config-DerivedConsumer-*.json` files. If omitted, the default configs directory is used.
-- Added NUMActl options for convenience when running in machines with 2 or more NUMA nodes.
+- CONSUMER_CONFIGS_DIR (optional): Directory containing `dpl-config-DerivedConsumer-*.json` files. If omitted, the default configs directory is used. It is the second positional argument, so giving it requires giving the registry first.
+- `--slots N` (`-j N`) sets how many (wagon, config) jobs run at once (`NUM_SLOTS`, 4 by default). On machines with 2 or more NUMA nodes, the slots alternate between nodes and each binds its O2 workflow to its node.
 - `--skip-forensics` (`-f`) skips Step 7. Useful when the AO2Ds have already
   been checked, or when they are no longer on disk.
 
-> **Important:** To overlay Monte Carlo and/or Toy Model data on your final plots, ensure you update (if needed) the `MC_REF_DIR` and `TOY_MODEL_PATH` variables hardcoded at the top of the `run_all_wagons.sh` script.
+> **Important:** To overlay Monte Carlo, pp and/or Toy Model data on your final plots, ensure you update (if needed) the `MC_REF_DIR`, `PP_REF_DIR` and `TOY_MODEL_PATH` variables hardcoded at the top of the `run_all_wagons.sh` script.
 
 **Examples**
 ```
@@ -290,7 +294,7 @@ to reclaim disk space.
 
 A summary table of all failures is printed at the end.
 
-See [Workflow B3](#b3--running-the-full-chain-unattended) and the
+See [Workflow B4](#b4----running-the-full-chain-unattended) and the
 [script reference](#run_all_wagonssh) for details.
 
 ---
@@ -339,7 +343,7 @@ reflect the complete updated set.
 
 ---
 
-### B3 -- Running the full chain unattended
+### B4 -- Running the full chain unattended
 
 Once all wagons are downloaded and configs are in place, `run_all_wagons.sh`
 iterates over every registry entry and every config file automatically:
@@ -349,8 +353,9 @@ iterates over every registry entry and every config file automatically:
 ```
 
 For each (wagon, config) pair it runs the consumer, then
-`extractDeltaErrors.cxx`, `signalExtractionRing.cxx`, and `makeCumulativeDCAdauProfile.cxx`. Failures are
-skipped without stopping the run and printed as a table at the end:
+`extractDeltaErrors.cxx`, `signalExtractionRing.cxx`, `makeCumulativeDCAdauProfile.cxx` and
+`auxiliaryPerConfigPlots.cxx`; once per wagon, `auxiliarySummaryPlots.cxx` and `zvtxBitForensics.cxx`.
+Failures are skipped without stopping the run and printed as a table at the end:
 
 ```
 ========================================================
@@ -363,18 +368,24 @@ skipped without stopping the run and printed as a table at the end:
 ========================================================
 ```
 
-To use a non-default config directory:
+To use a non-default config directory (the second positional argument, so the
+registry comes first):
 ```bash
-./run_all_wagons.sh /home/users/cicerodm/RingPol/my_other_configs
+./run_all_wagons.sh \
+    /home/users/cicerodm/PhD_codes/RingPol_RAW_LocalHelpers/DerivedDataHY/train_registry.conf \
+    /home/users/cicerodm/RingPol/my_other_configs
 ```
 
-### B4 -- Updating FRAMEWORK_DIR after a repo move
+### B5 -- Updating FRAMEWORK_DIR after a repo move
 
-The only hardcoded absolute path in this framework is the `FRAMEWORK_DIR`
-variable at the top of [`download_hyperloop.sh`](download_hyperloop.sh) and
-[`init_wagon_structure.sh`](init_wagon_structure.sh).
-If you move or rename the `DerivedDataHY` folder, update that one line in
-each of those two files.
+[`download_hyperloop.sh`](download_hyperloop.sh) and
+[`init_wagon_structure.sh`](init_wagon_structure.sh) each hardcode the
+`FRAMEWORK_DIR` variable at their top; [`run_all_wagons.sh`](run_all_wagons.sh)
+derives its own from `REPO_DIR`. If you move or rename the `DerivedDataHY`
+folder, update `FRAMEWORK_DIR` in the first two and `REPO_DIR` in the third.
+The other absolute paths at the top of `run_all_wagons.sh` (default configs
+folder, coordinator log folder, MC, pp and Toy Model references) point at the
+data, not at the repository, so a repo move leaves them alone.
 
 ---
 
@@ -505,7 +516,7 @@ AliEN grid LFNs.
 ### [`runDerivedDataConsumer_HY.sh`](runDerivedDataConsumer_HY.sh)
 
 ```bash
-./runDerivedDataConsumer_HY.sh <WORK_DIR> <consumer_config.json> [NUMA_NODE]
+./runDerivedDataConsumer_HY.sh <WORK_DIR> <consumer_config.json> [NUMA_NODE] [STAT_FRACTION]
 ```
 
 The optional third argument is a NUMA node index. When given, the entire O2
@@ -514,12 +525,17 @@ workflow -- the AOD reader and all `THREADS` pipeline devices -- is launched und
 letting a single workflow straddle two sockets was measured at roughly a **5x
 slowdown** on this machine, essentially all of it inter-socket traffic. Omit the
 argument to run unbound. `run_all_wagons.sh` passes it automatically, one node per
-lane; you only need it by hand when calling this script directly.
+slot; you only need it by hand when calling this script directly.
 
 `membind` is used rather than `preferred` on purpose: `preferred` silently spills to
 the other socket once the node fills, which is precisely the remote-access penalty
 being avoided. Almost all of a "full" node here is reclaimable page cache from the
 AO2Ds, so `membind` reclaims instead of failing.
+
+The optional fourth argument, `STAT_FRACTION`, processes only that fraction of the
+AO2D files, taken from the start of the index-sorted list (default 1.0). A value with
+a decimal point given as the third argument is read as this fraction, so the NUMA node
+can be left out; a bare integer there is always a NUMA node.
 
 Runs `o2-analysis-lf-lambdajetpolarizationionsderived` on all
 `AO2Ds/AO2D_*.root` files in batches to avoid overwhelming the DPL
@@ -533,9 +549,9 @@ Key tuning knobs at the top of the script:
 | Variable | Default | Description |
 |---|---|---|
 | `FILES_PER_BATCH` | 30 | AO2D files per batch; reduce if stalls persist |
-| `SHM_SIZE` | 64 GB | DPL shared memory segment. A sparse reservation, not an allocation: actual `/dev/shm` use stays in the single-GB range per workflow, so several concurrent lanes fit comfortably |
+| `SHM_SIZE` | 64 GB | DPL shared memory segment. A sparse reservation, not an allocation: actual `/dev/shm` use stays in the single-GB range per workflow, so several concurrent workflows fit comfortably |
 | `MEM_RATE_LIMIT` | 12 GB/s | AOD reader rate cap |
-| `THREADS` | 32 | Consumer pipeline devices (`--pipeline`). DPL forks one process per device, so a workflow occupies ~32 cores plus the reader. Keep `THREADS` x (lanes per socket) under the 84 physical cores of one node |
+| `THREADS` | 24 | Consumer pipeline devices (`--pipeline`). DPL forks one process per device, so a workflow occupies about `THREADS` + 1 cores (the reader is light). Keep `THREADS` x (slots per node) within the 84 physical cores of one node |
 | `READERS` | -- | Parallel AOD reader threads. Currently commented out: the reader is not the bottleneck |
 
 Each batch produces a `ConsumerResults_<SUFFIX>_<BATCH_ID>.root` file.
@@ -546,8 +562,36 @@ reported at the end; the merged file covers successful batches only.
 | Path | Contents |
 |---|---|
 | `results_consumer/ConsumerResults_<SUFFIX>.root` | Final merged output |
-| `results_consumer/logs/batch_<ID>_<SUFFIX>.log` | Per-batch O2 stdout/stderr |
+| `results_consumer/logs/batches/batch_<ID>_<SUFFIX>.log` | Per-batch O2 stdout/stderr |
 | `results_consumer/used_configs/consumer-config_<SUFFIX>.json` | Config snapshot |
+
+**Final output, written atomically.** `hadd` merges the batch results into a file
+inside the staging area, and that file then reaches `results_consumer/` through a
+single rename. A rename within one filesystem is atomic, so a reader sees either the
+previous complete `ConsumerResults_<SUFFIX>.root` or the new one, never a half-written
+file. This became necessary once `run_all_wagons.sh` started processing several wagons
+at the same time: one wagon's Step 6 may read another wagon's consumer output as its MC
+or pp reference while that output is being rewritten, and `hadd` writes its output
+progressively. If `hadd` fails, the previous final file is left untouched and the
+staging area is kept, with the per-batch results, until the next run of the same config
+clears it at startup.
+
+**Timing.** Each batch adds one line to the launcher's output, and a successful run
+ends with a summary, which `run_all_wagons.sh` copies onto its `[1/7]` progress line:
+
+```
+  [Time] Batch 03: wall 2.7 min, busy cores 22.9
+  ...
+  Timing  : wall 41.3 min, busy cores 22.8/24 over 15 batch(es)
+```
+
+Busy cores is CPU time divided by wall time: how many of the `THREADS` pipeline devices
+were working on average. It counts every device, not only the DPL driver, because the
+driver reaps its devices and a reaped child's CPU time is added to its parent's. A
+figure well below `THREADS` means the devices were waiting: on DPL start-up and the
+end-of-batch merge (which weigh more the smaller the batches), on input from disk, or on
+memory bandwidth shared with other workflows. The wall time covers the O2 batches only,
+not the final `hadd`. Failed batches count too, since their time was spent all the same.
 
 O2 scratch files are written to `temp_consumer_stage_<SUFFIX>/` inside `WORK_DIR`
 and cleaned up automatically on exit. The staging area is keyed by config suffix
@@ -569,6 +613,9 @@ splits, merge lists and per-batch results.
 | `-p`, `--post-process-only` | Skip Step 1 and run only the ROOT macros on existing output |
 | `-s`, `--skip-sig-extract` | Skip Step 3 (signal extraction) |
 | `-f`, `--skip-forensics` | Skip Step 7 (AO2D forensics) |
+| `-j N`, `--slots N` | Run `N` (wagon, config) jobs at once instead of `NUM_SLOTS` |
+| `-frac F`, `--fraction F` | Process only the fraction `F` of each wagon's AO2D files (the first ones, in index order) |
+| `-d`, `--debug` | Build every macro for debugging (`-O0 -g`, `assert()` and std container bounds checks on) and run Step 6 under `gdb`, which writes the full backtrace of a crash to its log |
 | `--cleanup` | Remove the compiled macro executables and exit immediately |
 
 The master script for full local chain execution. Reads `train_registry.conf` to enumerate all
@@ -581,87 +628,141 @@ runs the following steps:
 3. `signalExtractionRing.cxx` (ROOT) -- signal extraction, output in `results_SigExtract/`
 4. `makeCumulativeDCAdauProfile.cxx` (ROOT) -- cumulative DCA profiles QA, written to `results_CumulativePlots/`
 5. `auxiliaryPerConfigPlots.cxx` (ROOT) -- Once per config. Outputs to `results_AuxPerConfig/AuxiliaryPerConfigPlots_<SUFFIX>.root`.
-6. `auxiliarySummaryPlots.cxx` (ROOT) -- (Run once per wagon, after all configs) Cross-config aggregation plotting for systematic comparisons, outputting a single `auxiliarySummaryPlots.root` to `results_consumer/`.
-7. `zvtxBitForensics.cxx` (ROOT) -- (Run once per wagon) Bit-level and integrity QA of the raw AO2Ds in `AO2Ds/`, outputting a single `zvtxBitForensics.root` to `results_consumer/`.
+6. `auxiliarySummaryPlots.cxx` (ROOT) -- (Run once per wagon, after all of its configs) Cross-config aggregation plotting for systematic comparisons, outputting a single `auxiliarySummaryPlots.root` to `results_consumer/`.
+7. `zvtxBitForensics.cxx` (ROOT) -- (Run once per wagon, independently of Steps 1-6) Bit-level and integrity QA of the raw AO2Ds in `AO2Ds/`, outputting a single `zvtxBitForensics.root` to `results_consumer/`.
 
-#### Concurrency -- species lanes
+#### Concurrency -- one job queue, several slots
 
-Steps 1 to 5 no longer run one config at a time. Configs are grouped into **lanes by
-species token**, and all lanes run at once:
+Every (wagon, config) pair is one **job**, and all jobs sit in a single queue:
 
-| Lane | Matches | Configs |
-| --- | --- | --- |
-| `BothHyperons` | `BothHyperons` and `BothHyperons_*` | 12 |
-| `JustLambda` | `JustLambda` and `JustLambda_*` | 12 |
-| `JustAntiLambda` | `JustAntiLambda` and `JustAntiLambda_*` | 12 |
-| `Unclassified` | anything matching no token | catch-all, normally empty |
+- wagon by wagon, in registry order;
+- within a wagon, variation by variation (a config's variation is its suffix without
+  the species token: the bare config, `_useRingZ`, ...), and within a variation species
+  by species in `SPECIES_ORDER`; the configs that match no species come last.
 
-The species list lives in `LANE_SPECIES` at the top of the script. Matching is
-anchored on the exact token or the token followed by `_`, so `JustLambda` cannot
-swallow `JustAntiLambda`, and **new configs join their lane automatically** -- adding
-a variation needs no edit here. A config whose suffix matches no token still runs, in
-the catch-all lane, so nothing is silently dropped. The startup banner prints each
-lane's config count and NUMA node, which is the quickest way to confirm a new config
-landed where you expected.
+So a wagon's queue reads `BothHyperons`, `JustLambda`, `JustAntiLambda`,
+`BothHyperons_<var>`, `JustLambda_<var>`, `JustAntiLambda_<var>`, and so on. Variations
+are taken in the order the sorted list of config files first meets them, and a variation
+that only some species have simply has fewer entries.
 
-Within a lane, configs run in alphabetical order **except** that
-`_MixedEventProxies` is always placed last (`LANE_TAIL_PATTERN`). Event mixing costs
-roughly 60x a regular config, so with all lanes shaped identically, every lane
-finishes its fast configs at about the same time and all three enter their mixing job
-together. The alternative orderings are both worse: mixing first delays every quick
-result you actually want to look at, and mixing scattered mid-lane leaves two thirds
-of the machine idle while one long job tails out.
+| Species (`SPECIES_ORDER`) | Matches |
+| --- | --- |
+| `BothHyperons` | `BothHyperons` and `BothHyperons_*` |
+| `JustLambda` | `JustLambda` and `JustLambda_*` |
+| `JustAntiLambda` | `JustAntiLambda` and `JustAntiLambda_*` |
+| `Unclassified` | anything matching no token; queued last |
 
-Lanes are assigned to NUMA nodes round-robin, and a lane never straddles sockets. On
-a two-node machine the three lanes land on nodes 0, 1, 0 -- so 64 pipeline devices on
-node 0's 84 physical cores and 32 on node 1's.
+Matching is anchored on the exact token or the token followed by `_`, so `JustLambda`
+cannot swallow `JustAntiLambda`, and **new configs are picked up automatically** --
+adding a variation needs no edit here. A config whose suffix matches no token still
+runs, so nothing is silently dropped. The startup banner prints the configs per species
+and the total number of jobs, which is the quickest way to confirm a new config landed
+where you expected.
 
-**Steps 6 and 7 are barriers.** Both aggregate across every config of a wagon, so the
-script `wait`s for all lanes to finish before running them. Running them per lane
-would mean three processes writing the same output file from an incomplete input set.
+`NUM_SLOTS` **slots** (4 by default; `--slots N` for a single run) work through the
+queue. A slot takes the next job nobody holds yet, runs Steps 1 to 5 on it, and takes
+the next one; the slots therefore move on to the next wagon while the current one is
+still finishing. Taking a job is a `mkdir` of a per-job directory in the run's temporary
+folder: `mkdir` either creates the directory or fails because it already exists,
+atomically, so every job runs exactly once however many slots reach it together.
 
-Because three lanes share one terminal, progress is printed as one complete
-lane-tagged line per step:
+The species are interleaved so that every species yields results early: the first
+`JustLambda` and `JustAntiLambda` results arrive alongside the first `BothHyperons` ones,
+already comparable variation by variation, which is where a bug or an odd result is
+best caught. Queueing species by species, heaviest first, would trim the idle tail at
+the very end of the run a little, but every `JustLambda` result would then wait for all
+of the `BothHyperons` ones. Within a variation, the heaviest species still goes first,
+so that it starts before the two lighter jobs rather than after them.
+
+Why a queue rather than one lane per species, all lanes waiting for each other at the
+end of every wagon: `BothHyperons` carries about as much statistics as the other two
+species together, so its lane set the pace while the other two finished early and sat
+idle, and the whole machine sat idle during Steps 6 and 7. Keeping the lanes in step
+was meant to have all three species read a wagon while it was in page cache, but that sharing
+only saves a wagon's first read per species. The reuse that matters is each wagon being
+read once per config, and that needs only the wagons in flight to fit in memory. The
+queue keeps that locality on its own: being ordered wagon by wagon, it has the slots on
+one wagon, or two around a change of wagon. A wagon larger than the machine's memory
+cannot be cached by any scheduling, and every config then streams it from disk; a slot
+starved of input shows up as fewer busy cores on its `[1/7]` line.
+
+Slots alternate between NUMA nodes (`S1` on node 0, `S2` on node 1, ...), and a slot
+never straddles sockets: the launcher binds its whole O2 workflow to the slot's node.
+With the defaults (4 slots, `THREADS=24`), each node runs two workflows, about 50 of its
+84 physical cores.
+
+**Steps 6 and 7 run in the coordinator**, the main shell, which walks the wagons in
+queue order while the slots work. Step 7 needs nothing from Steps 1 to 5, so it runs as
+soon as the coordinator reaches a wagon. Step 6 aggregates across every config of the
+wagon, so it waits until all of that wagon's jobs have been through Step 5; the
+coordinator checks every `POLL_INTERVAL` seconds (10). Neither step holds up the slots.
+If a slot is killed from outside (`kill`, the OOM killer), the job it held never reports
+in: the coordinator notices once no slot is left alive, records `lost jobs (slot killed)`
+for that wagon, and does not run its Step 6, which would otherwise mix this run's files
+with older ones still on disk.
+
+Because the slots and the coordinator share one terminal, progress is printed as one
+complete line per step, each with a timestamp, the slot (or `main`) and the wagon:
 
 ```
-  [JustAntiLambda] [3/7] sigExtract      : JustAntiLambda_5cmZvtx  -> OK
-  [BothHyperons] [1/7] consumer        : BothHyperons_excludeInPeak  -> OK
+12-03 14:02:11  [S2] LHC25ae_pass2/ITSandTPC_min3ITS [1/7] consumer        : JustLambda  -> OK  (wall 41.3 min, busy cores 22.8/24 over 15 batch(es))
+12-03 14:02:12  [S2] LHC25ae_pass2/ITSandTPC_min3ITS [2/7] extractDeltaErr : JustLambda  -> OK
+12-03 14:31:40  [main] LHC25ae_pass2/ITSandTPC_min3ITS [6/7] auxiliarySummaryPlots  : running (all 36 jobs through Steps 1-5)
 ```
 
-Lines from different lanes interleave freely; a single line never does.
+Lines from different slots interleave freely; a single line never does. The `[1/7]`
+line carries the consumer launcher's own timing summary (see its section above): compare
+the busy cores and the wall time of the same config between runs with different slot
+counts.
 
-Each lane closes with a line reporting how many configs it actually ran:
+Each slot closes with a line reporting how many jobs it actually ran:
 
 ```
-  [BothHyperons] lane finished (12 configs).
+12-03 18:40:02  [S1] slot finished (27 jobs).
 ```
 
-That count is worth a glance -- it should match the banner. A lane finishing early
-with a smaller number means configs were skipped, not that they succeeded quickly.
+The counts of all slots should add up to the `Jobs` line of the banner. A shortfall
+without an interrupt means jobs were skipped, not that they succeeded quickly.
 
-> **Note on stdin:** every child launched by a lane gets `< /dev/null`, and lane
-> lists are read into an array rather than streamed into a `while read` loop. O2/DPL
-> reads stdin for its control interface and a child inherits whatever the enclosing
-> loop is reading from, so a streaming loop has its own list eaten by the first
-> consumer it launches -- the lane then exits after one config having silently
-> skipped the rest, with every step still reporting OK. Keep the `< /dev/null` if you
-> add steps here.
+**Ctrl+C** reaches every process of the run: the consumer launchers stop their O2
+workflows and exit with 130, and no slot takes another job afterwards. That last part
+needs a stop file, which both the coordinator's handler and each slot's own trap
+create, and which every slot checks before taking a job. Ctrl+C does not end a slot's
+loop by itself: bash abandons a loop only when its child is killed by the signal, while
+the launcher catches it, cleans up and exits on its own. Without the stop file, every
+slot would start its next job straight away, and the handler, which waits for the slots
+so that FairMQ can release its shared memory, would wait for the whole remaining queue.
+The interrupt report lists the consumers that were stopped as `consumer (interrupted)`.
 
-> **Note on adding lanes:** the ceiling is one socket's worth of cores, not the
-> config list. At `THREADS=32` a node fits two lanes comfortably (64 of 84 cores) and
-> three only by borrowing SMT siblings. Before adding a fourth lane, check whether
-> per-batch wall time is still flat -- if it rises, you have hit shared memory
-> bandwidth rather than a shortage of cores, and `ps -o pcpu` will not show it
-> (that column is a lifetime average, so use `pidstat` or `top -b -n1` instead).
+> **Note on stdin:** every child launched by a slot gets `< /dev/null`, and the job
+> list is an array inherited from the main shell rather than a file streamed into a
+> `while read` loop. O2/DPL reads stdin for its control interface and a child inherits
+> whatever the enclosing loop is reading from, so a streaming loop has its own list eaten
+> by the first consumer it launches -- the slot then exits after one job having silently
+> skipped the rest, with every step still reporting OK. Keep the `< /dev/null` if you add
+> steps here.
+
+> **Note on adding slots:** the ceiling is the cores of one node, shared by the slots
+> on it. At `THREADS=24` a node fits three slots (72 of 84 cores, so `--slots 6` on two
+> nodes) with a few cores left for the macros and Steps 6 and 7. Going up, check that
+> the busy cores on the `[1/7]` lines and the per-batch wall times hold up: if they
+> drop, the slots compete for something other than cores (memory bandwidth, disk), and
+> `ps -o pcpu` will not show it (that column is a lifetime average, so use `pidstat` or
+> `top -b -n1` instead). Memory is a hard limit per node under `--membind`: the
+> workflows' own memory (page cache is reclaimable and does not count) must fit in the
+> node, or the OOM killer acts on that node even while the other node has memory free.
 
 > **Note on Reference Overlay Data:**
-> Step 6 aggregates all successful configs for a given wagon at the very end, and optionally overlays Monte Carlo and Helicity Toy Model data. **The paths to the MC reference (`MC_REF_DIR`) and the Toy Model (`TOY_MODEL_PATH`) are hardcoded at the top of this bash script.** You must update them directly inside `run_all_wagons.sh` if your local storage layout changes.
+> Step 6 aggregates all successful configs for a given wagon once they are all done, and optionally overlays Monte Carlo, pp and Helicity Toy Model data. **The paths to the MC reference (`MC_REF_DIR`), the pp reference (`PP_REF_DIR`) and the Toy Model (`TOY_MODEL_PATH`) are hardcoded at the top of this bash script.** You must update them directly inside `run_all_wagons.sh` if your local storage layout changes.
+>
+> When the MC or pp reference wagon is in the same registry, its consumer may be rewriting the reference files while another wagon's Step 6 reads them. The launcher only ever puts a final `ConsumerResults_<SUFFIX>.root` in place by an atomic rename (see its section), so Step 6 reads either the previous complete file or the new one; which of the two depends on timing.
 
 > **Note on Step 7 (AO2D forensics):**
 > Unlike every other step, this one reads the raw AO2Ds in the wagon's `AO2Ds/`
 > folder rather than any consumer output, so it also runs under
 > `--post-process-only`. It is skipped, not failed, when that folder is missing
-> or empty.
+> or empty. Since it needs nothing from Steps 1 to 6, the coordinator runs it as soon
+> as it reaches the wagon, while the slots are working on that wagon's configs.
 >
 > The work is split across `FORENSICS_JOBS` parallel workers (set at the top of
 > the script). Each worker writes a partial `.root` into a temporary
@@ -705,7 +806,7 @@ by hand beforehand.
 
 All macros are compiled Ahead-of-Time (AoT) into native executables for performance and stability. All macro paths are derived from `REPO_DIR` at the top of the script -- the only variable to update if the repository moves.
 
-Compilation happens **once per run, in the parent, before any lane starts**, and the
+Compilation happens **once per run, in the parent, before any slot starts**, and the
 executables are **no longer deleted on exit**. They used to be, which meant two
 concurrent runs of this script would delete each other's binaries mid-flight. `g++`
 rebuilds unconditionally on every invocation -- it has no notion of an up-to-date
@@ -730,6 +831,14 @@ log now lives under its own `results_*/logs/` folder, alongside that step's own 
 wrapper/batch logs and the two wagon-level logs (`auxSummaryPlots.log` and
 `zvtxBitForensics.log`), which stay under `results_consumer/logs/`.
 
+Everything the script prints (banner, progress lines, tables) also goes to a coordinator
+log, one per run, named after its start time:
+`COORD_LOG_DIR/logBashCoordinator_<YYYY-MM-DD_HH-MM-SS>.log`, with `COORD_LOG_DIR`
+(`~/RingPol/coordinator_logs/` by default) set at the top of the script. A new run never
+overwrites an older run's log, and `logBashCoordinator_latest.log` in the same folder
+always points at the newest, so `tail -f` on it follows the current run. `--help`,
+`--cleanup` and a mistyped option leave no log behind.
+
 Two summary tables are printed at the end of a run, and they mean different things:
 
 | Table | Meaning |
@@ -738,12 +847,12 @@ Two summary tables are printed at the end of a run, and they mean different thin
 | **SKIPPED** | A step had nothing to work on. Not an error, and only printed when non-empty. |
 
 Both logs are collected in temporary files under a per-run `mktemp -d` folder rather
-than in bash arrays: lanes run as background subshells, and a subshell cannot append
-to its parent's arrays, so lane failures would otherwise be lost. Entries are single
+than in bash arrays: slots run as background subshells, and a subshell cannot append
+to its parent's arrays, so slot failures would otherwise be lost. Entries are single
 short lines appended with `>>`, which the kernel writes atomically, so concurrent
-lanes cannot interleave halfway through an entry. The printed tables are unchanged.
+slots cannot interleave halfway through an entry. The printed tables are unchanged.
 
-The common source of skips is running with `-p` against a wagon whose consumer has never been run. That is detected **once per wagon**, before the config loop, rather than once per (config x step) -- which previously turned a single unprocessed wagon into a couple of dozen failure rows and buried the genuine failures underneath them. Step 6 likewise skips, rather than fails, when there is no consumer output to aggregate.
+The common source of skips is running with `-p` against a wagon whose consumer has never been run. That is detected **once per wagon**, when the job queue is built, rather than once per (config x step) -- which previously turned a single unprocessed wagon into a couple of dozen failure rows and buried the genuine failures underneath them. Step 6 likewise skips, rather than fails, when there is no consumer output to aggregate.
 
 > **Note on the macros' own logs:** a consumer config need not enable all four kinematic-cut families (only `Ring` is always booked). Macros that iterate those folders resolve which are present once, up front, and report it on a single line:
 >
