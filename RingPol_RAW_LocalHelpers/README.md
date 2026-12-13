@@ -506,24 +506,25 @@ The proxies are built without excluding the candidate's own daughters, so a daug
 
 **The AEE profile.** `FakePolDrivers/PhiAEE/<Proxy>/p3dRingObservableVsPhiAEEVsProxyEtaVsMassRegion` stays one object at one path: it is booked with `doFakePolDiagnosticsQA` or with `doTemplateInputsQA`, so the template chain also runs with the diagnostics off (an info line says so). There is no copy of it in `TemplateInputs/`.
 
-**The cells.** A cell $k$ is a bin of $(\eta_\Lambda,\ p_{\rm T}^\Lambda,\ u_\Lambda,\ \Delta R_{\rm own}/R)$ and of the mass region, with $u_\Lambda$ the $\Lambda$'s phase in a TPC sector:
+**The cells.** A cell $k$ is a bin of $(\eta_\Lambda,\ p_{\rm T}^\Lambda,\ u_\Lambda,\ \Delta R_{\rm own}/R,\ z_{\rm vtx})$ and of the mass region, with $u_\Lambda$ the $\Lambda$'s phase in a TPC sector:
 
 | Axis | Binning | Notes |
 |---|---|---|
 | $\eta_\Lambda$ | `axisV0EtaCoarse` | 30 bins in $[-1.5,1.5]$ |
-| $p_{\rm T}^\Lambda$ | `axisTemplatePtLambda` | 0.3, 0.6, 1.0, 1.5, 2.0, 3.0, 4.0 GeV/$c$. It must cover [`v0MinPt`, `v0MaxPt`], or `init` stops: a candidate outside it would enter the AEE profile and no cell |
+| $p_{\rm T}^\Lambda$ | `axisTemplatePtLambda` | 0, 0.3, 0.6, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 10, 100 GeV/$c$, the last bin a catch-all. A candidate outside it would enter the AEE profile and no cell, so `init` stops unless it covers [`v0MinPt`, `v0MaxPt`] with `doAnalysisLevelCuts`, or starts at 0 without them (no $p_{\rm T}$ cut applies then; an info line recalls that the candidates beyond the last edge miss every cell). The template reads a cell's counts and sums only, never its coordinates, so a catch-all bin is as good a cell as any |
 | $u_\Lambda={\rm frac}(n_{\rm folds}\varphi_\Lambda/2\pi)$ | `axisTemplatePhiLambda`, `templatePhiLambdaFolds` | 4 bins in $[0,1)$, with $n_{\rm folds}=18$ (`o2::constants::math::NSectors`): 0 and 1 are the sector edges, 0.5 the centre. $n_{\rm folds}=1$ gives the absolute azimuth; with 36 bins, the refinement test |
-| $\Delta R_{\rm own}/R$ | `axisTemplateDeltaROverR` | 0, 1, 2.5, 4, 25: in-jet, near, mid, far. $\Delta R_{\rm own}$ is the distance to the collision's own proxy, before any distortion, in units of `jetR` |
+| $\Delta R_{\rm own}/R$ | `axisTemplateDeltaROverR` | 0, 0.5, 1, 2.5, 4, 25: core, edge, near, mid, far. $\Delta R_{\rm own}$ is the distance to the collision's own proxy, before any distortion, in units of `jetR` |
+| $z_{\rm vtx}$ | `templateZVtxBins` | uniform over [$-$`maxZVtxPosition`, `maxZVtxPosition`], the event filter's range, so no candidate misses it. One bin by default (the axis costs nothing then); 4 for the PVz refinement test (`JustLambda_templateZVtx4`, `JustAntiLambda_templateZVtx4`) |
 | mass region | `{2, 0, 2}` | bin 1 sideband, bin 2 peak, as the AEE profile. The gaps between the regions fill no cell |
 
 | Object | Axes | Filled |
 |---|---|---|
-| `hnLambdaSide` | the cell, $\varphi_{\rm AEE}$ (`axisDeltaPhiCoarse`), moment | first resampling pass only; moment 0, 1, 2 with the weights 1, $\mathcal C$, $\mathcal S$ |
-| `hnPairSide` | the cell, $\eta_{\rm Proxy}$ (`axisEta`), moment | every pass, with the reference actually used; moment 0, 1, 2 with the weights 1, $\cos\chi$, $\sin\chi$ |
+| `hnLambdaSide` | the cell, $\varphi_{\rm AEE}$ (`axisDeltaPhiCoarse`, in $[-\pi,\pi)$: a value the float cast rounds up to $\pi$ is folded back to $-\pi$), moment | first resampling pass only; moment 0, 1, 2 with the weights 1, $\mathcal C$, $\mathcal S$ |
+| `hnPairSide` | the cell, $\eta_{\rm Proxy}$ (`axisEta`: 40 bins in $[-1,1]$, so the jets' and the tracks' acceptance edges, $\pm0.5$ and $\pm0.9$, are bin edges), moment | every pass, with the reference actually used; moment 0, 1, 2 with the weights 1, $\cos\chi$, $\sin\chi$ |
 | `p3dRingAzimuthalPartVsPhiAEEVsProxyEtaVsMassRegion` | the AEE profile's | $\cos\chi\,\mathcal C$ |
 | `p3dRingPolarPartVsPhiAEEVsProxyEtaVsMassRegion` | the AEE profile's | $\sin\chi\,\mathcal S$ |
 
-The two sides are `THnSparseD` with Sumw2 on, as their weights are signed. Their axes carry titles and names (`etaLambda`, `ptLambda`, `phiLambdaPhase`, `deltaROwnOverR`, `phiAEE` or `etaProxy`, `massRegion`, `moment`), since a THnSparse takes none from its title. The **moment axis** holds three histograms in one: moment 0, 1, 2 of `hnLambdaSide` stand for `hnLambdaSideCounts`, `hnLambdaSideCosChannel` and `hnLambdaSideSinChannel`, and those of `hnPairSide` for `hnPairSideCounts`, `hnPairSideCosChi` and `hnPairSideSinChi`. At the same CPU, it saves 20-40% of memory against three objects. The $\Lambda$ side is filled in the first pass only, because its cell fractions $N_k(b)/N_k$ are the same in every pass; filled in all of them, its Sumw2 errors would shrink by $\sqrt{n_{\rm passes}}$ for no new information. The two parts sum to the AEE profile V0 by V0 (the two-channel identity), and the polar part equals (Data $-$ mirror)/2 (note 29).
+The two sides are `THnSparseD` with Sumw2 on, as their weights are signed. Their axes carry titles and names (`etaLambda`, `ptLambda`, `phiLambdaPhase`, `deltaROwnOverR`, `zVtx`, `phiAEE` or `etaProxy`, `massRegion`, `moment`), since a THnSparse takes none from its title. The **moment axis** holds three histograms in one: moment 0, 1, 2 of `hnLambdaSide` stand for `hnLambdaSideCounts`, `hnLambdaSideCosChannel` and `hnLambdaSideSinChannel`, and those of `hnPairSide` for `hnPairSideCounts`, `hnPairSideCosChi` and `hnPairSideSinChi`. At the same CPU, it saves 20-40% of memory against three objects. The $\Lambda$ side is filled in the first pass only, because its cell fractions $N_k(b)/N_k$ are the same in every pass; filled in all of them, its Sumw2 errors would shrink by $\sqrt{n_{\rm passes}}$ for no new information. The two parts sum to the AEE profile V0 by V0 (the two-channel identity), and the polar part equals (Data $-$ mirror)/2 (note 29).
 
 **The template.** For an efficiency blind to the jet (note 29, appendix A),
 
@@ -534,6 +535,8 @@ with $N_k(b)$, $\Phi_k(b)$ and $\Theta_k(b)$ the counts and the mean channels of
 **Binning.** Cells too coarse break the factorization the template assumes (the refinement test checks it). Cells too fine leak the signal: every candidate enters its own template with weight $1/N_k$, a fraction $K/N$ of the signal overall ($K$ populated cells, $N$ candidates), and $1/N_k$ locally. For OO the default cells give $K/N\approx10^{-5}$ (about 3200 populated cells for $3.5\times10^8$ candidates).
 
 **Why a phase.** In OO, $\langle R\rangle$ vs $\varphi_\Lambda$ is not flat ($\chi^2/{\rm ndf}=142.5/39$ against a constant), and its largest single term is 18-fold, peaking at the sector centres: about half of the structure. Absolute bins wide enough to be affordable would average over several sectors and miss it, while the phase keeps it at four bins. The phase assumes every sector alike: it loses what is specific to one sector (a weak or dead one), and the absolute 36-bin refinement test measures what that costs the template. The phase is the $\Lambda$'s own, a blurred stand-in for where its daughters cross the sector edges: they bend in opposite directions, and the derived data hold no field polarity, so a dataset with both polarities averages the two mirror patterns ($u\to1-u$).
+
+**In the summary macro.** `TemplateCorrection/` (see [its section](#templatecorrection----note-29s-template-correction)) reads these objects and builds the template.
 
 **Cost.** Six THnSparse fills per V0 and proxy (three in the later passes). With the four phase bins, about 50 MB per proxy at full statistics (about 150 MB per wagon, against about 50 MB for all other histograms of the consumer), and about 27% more time per fill than with one bin (the tables grow, and miss the cache more often); 36 bins would take about 1.3 GB per wagon. Switching the two bookings to `kTHnD` (dense) makes the fills faster but takes more memory, with no other change.
 
@@ -1869,6 +1872,8 @@ ProofOfConcept/EQD/<Species>/<Proxy>/[Rz/]                    the qualifying-exa
 
 `Integrated/Canvas_Values` and its `Canvas_Subtracted` and `Canvas_KappaCorrected` are the **money plot**: Data InPeak against the three controls, and nothing else. The same names with `_Full` carry every sample and pairing.
 
+**`BothHyperons` fits nothing** (note 29, T16). In one histogram of both species the two sines cancel, and the population term then stays in the fitted constant, so a fit of it is not the combination of the two species' fits. `BothHyperons` keeps every canvas that fits nothing: `VsMass/`, `Integrated/`, `VsCentrality/`, `VsProxyPt/`, the AEE mass mosaics, and the levels and InPeak differences of the summaries and of `Redux/`. A plain mean of both species is their yield-weighted mean, so it carries no failure mode of its own. It has no `AEE/RingVsPhiAEE/` or `EtaFits/`. Every fitted constant of its summaries, `Redux/` and `FreeFrequencyQA/` ($p_0$ and $\Delta p_0$ of the sine, the integrated $\tanh$ and the $\tanh$ in $\varphi_{\rm AEE}$ slices, plain and pair-symmetrised, in $R$, $P$ and $P_S$) is the inverse-variance combination of the $\Lambda$ and $\bar\Lambda$ values, the species being disjoint samples, and every pad that holds one says so. The amplitudes ($p_1$) flip with $\alpha$, so their combination would be the failure mode itself: `Canvas_SummaryP1` and `Canvas_SummaryP1OverResponse` are not drawn for it. The masters then show these combined numbers for `BothHyperons`.
+
 #### One dilution for every estimate
 
 Every estimate is formed on the peak's candidates: Data InPeak minus a control $X$, converted with the data's own in-peak response,
@@ -2040,7 +2045,7 @@ note 27's $r_0$. A `TProfile` keeps what it needs (the sum of $w\,y^2$ per bin),
 
 $$p_0=c_0+\frac{A_{\rm pop}^2}{4-2A_{\rm pop}^2}\,c_2+\frac{B}{2-A_{\rm pop}^2}\,q_1 .$$
 
-The fit removes the population products of the harmonics it fits, and keeps those of the harmonics it does not. The last term is a welcome one. The helicity efficiency (HEE) enters $c_0$ as $-\tfrac12Bq_1$: $B$ is largely the HEE seen in $\varphi_{\rm AEE}$, and $q_1=\tfrac{3\pi}{4\alpha}\langle\sin\chi\tanh\eta_\Lambda\rangle$ is its partner in the profile. The sine-only fit keeps $+\tfrac12Bq_1$, so its $p_0$ is blind to the HEE at first order. A fit with a free $\cos\varphi_{\rm AEE}$ term returns $c_0$ and lets the HEE back in, so it serves as a diagnostic (`Note27Checks/CosineTerm/`), never as the estimator. Both vanish under east-west balance, where $q_1=0$.
+The fit removes the population products of the harmonics it fits, and keeps those of the harmonics it does not. The last term is a welcome one. The helicity efficiency (HEE) enters $c_0$ as $-\tfrac12Bq_1$: $B$ is largely the HEE seen in $\varphi_{\rm AEE}$, and $q_1=\tfrac{3\pi}{4\alpha}\langle\sin\chi\tanh\eta_\Lambda\rangle$ is its partner in the profile. The sine-only fit keeps $+\tfrac12Bq_1$, so its $p_0$ is blind to the HEE at first order. A fit with a free $\cos\varphi_{\rm AEE}$ term returns $c_0$ and lets the HEE back in, so it serves as a diagnostic (`Note27Checks/CosineTerm/`), never as the estimator. Both vanish with the proxy sides balanced, where $q_1=0$.
 
 ##### The opening-angle leak into $p_0$
 
@@ -2103,7 +2108,7 @@ ProofOfConcept/StreamlinedStory/<Selection>/<Species>/<Proxy>/SineFitQA/<System>
 
 Every check of note 27 that the existing outputs allow, in one place: the full ring, the main view's samples (Data and its control, Mix. Jet or Rand. Jet, InPeak and OutOfPeak, and in `RandomJet/` the mixed events beside them), and the main fits of plot 3. Each slice's profile is read once (`Note27SliceOf`), over the bins its fit uses. A prediction is drawn beside its measurement as an X of the same colour and fill, without an error bar: it shares its error with the measurement (the side term, through $q_1$) or carries a far smaller one ($A_{\rm pop}/2$, the perfect detector's $r_0$). The measured $r_0$ has none either, since the spread of a bin's candidates is known far better than any constant it multiplies here.
 
-**The cosine term.** The fit $p_0+p_1\sin\varphi_{\rm AEE}+q_1\cos\varphi_{\rm AEE}$ (`kSineCosineModel`, in closed form) returns $q_1=\tfrac{3\pi}{4\alpha}\langle\sin\chi\tanh\eta_\Lambda\rangle$, zero under east-west balance and expected zero in mixed events, and its constant is the Fourier constant $c_0$ ([What the sine $p_0$ measures](#what-the-sine-p_0-measures)). The difference of the two constants, $p_0-c_0$, measures the side term directly, against its prediction $Bq_1/(2-A_{\rm pop}^2)$ with $A_{\rm pop}$ and $B$ of the slice's candidates. Its error is exact,
+**The cosine term.** The fit $p_0+p_1\sin\varphi_{\rm AEE}+q_1\cos\varphi_{\rm AEE}$ (`kSineCosineModel`, in closed form) returns $q_1=\tfrac{3\pi}{4\alpha}\langle\sin\chi\tanh\eta_\Lambda\rangle$, zero with the proxy sides balanced and expected zero in mixed events, and its constant is the Fourier constant $c_0$ ([What the sine $p_0$ measures](#what-the-sine-p_0-measures)). The difference of the two constants, $p_0-c_0$, measures the side term directly, against its prediction $Bq_1/(2-A_{\rm pop}^2)$ with $A_{\rm pop}$ and $B$ of the slice's candidates. Its error is exact,
 
 $$\mathrm{Var}(p_0-c_0)=\mathrm{Var}(c_0)-\mathrm{Var}(p_0),$$
 
@@ -2134,6 +2139,8 @@ The second part dominates, and $A_{\rm pop}/2$ shares it: the two agree more clo
 
 Two limits. Note 27 asks for $A_{\rm pop}$ against $\eta_\Lambda$, which these slices cannot give: it needs a $(\varphi_{\rm AEE},\eta_\Lambda)$ count map from the consumer. And a ring changes the yields as well (note 27, "A polarization acts like an efficiency"): in a toy with $P_R=0.03$, $A_{\rm pop}$ was no longer flat in $\eta_{\rm Proxy}$ ($\chi^2/{\rm ndf}=3.9$ for a constant), so with a ring in the data the flatness tests more than the detector.
 
+**`BothHyperons` fits nothing here either** (note 29, T16; see [above](#proofofconcept----the-mass-peak-against-three-controls)). It has no `SineFitQA/` or `SineFitQA_Clean/`, so no `Note27Checks/` and none of the fits' `FreeFrequencyQA/`. Plots 1 and 2 fit nothing and stay its own. Plots 3 to 5, both twins, and their `<Proxy>/FreeFrequencyQA/` twins take every $p_0$, $\Delta p_0$ and $C_0$ from the $\Lambda$ and $\bar\Lambda$ values, combined by inverse variance, plain and PDG-scaled each with its own errors, and every pad says so. A combination has no $\chi^2/{\rm ndf}$ of its own, so the `_PDG` canvases have no quality panel for it, and the slope $C_1$ stays empty.
+
 ##### `RandomJet/` -- the same story against random directions
 
 `RandomJet/` is the whole story again for the Default event selection, with random proxy directions as the control in place of the mixed events (`applyProxyDistortion`'s `forceRandJet`: isotropic in solid angle, then gated in $\eta$ like a jet). Its files carry `_forceRandJet` (`POC_RANDJET_TAG`) where the mixed events carry `_MixedEventProxies`: `ConsumerResults_<family>[_useRingZ]_forceRandJet_maxCent50.root` in OO, the same without the centrality tag in pp. Its odd columns are Rand. Jet, and every "Data $-$ Mix. Jet" reads "Data $-$ Rand. Jet". The single-borrow mixed events ride along as a **comparison** in `SineFitQA/` and `SineFitQA_Clean/`, never in plots 1 to 5: one more series on every parameter canvas, Data $-$ Mix. Jet beside Data $-$ Rand. Jet on `Canvas_DeltaR0VsEta` and `Canvas_DeltaR0`, and a third curve on `Canvas_EvenPartVsAbsEta`. A cell is drawn only where the OO random-direction file of its ring definition exists, since without it the folder would only repeat `Default/` (counted), and the selection takes its look from the `_forceRandJet` entry of `sysVariations` (warned and skipped without it). `EQD/` stays the Default selection's.
@@ -2163,7 +2170,7 @@ ProofOfConcept/EQD/<Species>/<Proxy>/
     Rz/                                   the same set for R_z, and R against R_z (below)
 ```
 
-The set shown at the qualifying exam (Exame de Qualificacao de Doutorado): the Default selection's full ring and, in `Rz/`, its $R_z$, for every species and proxy. No number in it is new. Every value is the story's own, from the same single-borrow files (`DrawStoryIntegrated`, `DrawStorySineP0`), so the two folders cannot disagree.
+The set shown at the qualifying exam (Exame de Qualificacao de Doutorado): the Default selection's full ring and, in `Rz/`, its $R_z$, for every species and proxy. No number in it is new. Every value is the story's own, from the same single-borrow files (`DrawStoryIntegrated`, `DrawStorySineP0`), so the two folders cannot disagree. For `BothHyperons` the sine column is plot 4's combination of the species, said so in the note.
 
 - **Plots 1 and 2** are plot 1 of the story, one system each. Zero is not forced into the frame, which zooms onto the points: for the full ring it is no reference anyway, since every level carries the acceptance fake. pp's windows are named after pp's own edges, which match OO's unless the run warned otherwise.
 - **Plots 3 and 4** set three estimates side by side, each system against its own baselines, over the value/sigma strip. Nothing is ever subtracted across systems.
@@ -2301,6 +2308,152 @@ The second file's candidates are a strict subset of the first's: the same events
 
 The V0-level canvases are drawn for the full-ring families only, since a longitudinal sibling holds the same V0s. Every family, longitudinal or not, runs the closure on its own files.
 
+### `TemplateCorrection/` -- note 29's template correction
+
+```
+TemplateCorrection/Gradation/<Species>/<Proxy>/          the corrections step by step, OO and pp26 side by side (stage M4)
+    Canvas_1_Gradation_OO, Canvas_2_Gradation_OOAndPp (and their _10Resamples twins),
+    Canvas_3_GradationOutOfPeak_OOAndPp, Canvas_4_Channels_OOAndPp
+TemplateCorrection/Gradation/Combined/<Proxy>/           the same from both species, and Canvas_LambdaMinusAntiLambda_OOAndPp
+TemplateCorrection/Redux/<Species>/<Proxy>/              the template method alone, OO and pp26 side by side (stage M7)
+    Canvas_1A_Redux_OO, Canvas_1B_Redux_pp, Canvas_2_Redux_OOAndPp (and its _OutOfPeak twin),
+    Canvas_3_RingAmplitude_OOAndPp, Canvas_4_RawRing_OO, Canvas_5_RawRing_OOAndPp
+TemplateCorrection/Redux/Combined/<Proxy>/               the same from both species
+TemplateCorrection/Inputs/<System>/<Species>/<Proxy>/    the template's inputs, made readable (stage M1)
+    Occupancy/      Canvas_CellCounts, Canvas_CountsVs<Axis>
+    LambdaSide/     Canvas_PopulationVsPhiAEE, Canvas_AzimuthalChannelVsPhiAEE, Canvas_PolarChannelVsPhiAEE, Map_SineAmplitude
+                    PerAxis/Canvas_AzimuthalChannelBy<Axis>, LeakVsCellAxes/Canvas_<Parameter>Vs<Axis>
+    PairSide/       Canvas_{Counts,CosChi,SinChi}VsEtaProxy, Canvas_CosChiVsEtaProxyByDeltaR,
+                    Map_{Counts,CosChi,SinChi,CBar,CosChiMinusCBar}
+    Closures/       Canvas_Identities, References/Canvas_CosChiVsEtaProxy, References/<Ref>/Map_*
+    SelfProxy/      Canvas_ClassFractions, Canvas_RingByClass, Canvas_RingOddPartByClass
+TemplateCorrection/Template/<System>/<Species>/<Proxy>/  steps 1 to 3 (stage M2), <Region>: InPeak, OutOfPeak
+    PerSlice/Canvas_EtaSliceXX_<Region>, Canvas_{p0,p1,q1}VsEta_<Region>, Canvas_DeltaP0VsEta_<Region>,
+    Canvas_EvenPartVsAbsEta_<Region>, OddPartClosure/, Populations/, Channels/, Integrated/,
+    RingShare/Canvas_{RingShareVsAbsEta,ResponseVsEta}_<Region>
+TemplateCorrection/Baselines/<System>/<Species>/<Proxy>/ the analytic references against their wagons (stage M2)
+    Canvas_{p0VsEta,EvenPartVsAbsEta,OddPartVsAbsEta}_<Ref>_<Region>, RotatedResponse/Canvas_ResponseVsEta_<Region>
+TemplateCorrection/Closures/<System>/<Species>/<Proxy>/  each reference against its own template (stage M3)
+    References/<Ref>/Canvas_{p0VsEta,EvenPartVsAbsEta,OddPartVsAbsEta}_<Region>, Canvas_ClosureSummary_{Even,Odd}Part
+TemplateCorrection/Closures/SpeciesNullTest/<System>/<Proxy>/Canvas_EvenPartVsAbsEta_<Region>
+TemplateCorrection/NearFar/<System>/<Species>/<Proxy>/   T22 (stage M3)
+    Canvas_NearMinusFar_<Parameter>, Marginals/, Pulls/, Canvas_AnglesByDeltaR
+TemplateCorrection/CellRefinement/<System>/<Species>/<Proxy>/  T39, T43, T55 (stage M3)
+    Canvas_ShiftOfTemplateEvenPart, Canvas_RingShareByCells, Canvas_SelfTerms
+TemplateCorrection/CellRefinement/OO/<Species>/<Proxy>/AbsolutePhi<N>/Canvas_Shifts, Canvas_Identity
+TemplateCorrection/CellRefinement/OO/<Species>/<Proxy>/ZVtx<N>/   T68: the canvases above on the PVz wagon, and LambdaSide/
+TemplateCorrection/Breakdown/<System>/<Species>/<Proxy>/ T21, second half (stage M3)
+    Shares/Canvas_Shares_<Region>, OddEven/Canvas_{Even,Odd}PartVsAbsEta_<Region>, Note27/Canvas_Q1OverP1VsEta_<Region>
+```
+
+The procedure of note 29's appendix A, from the consumer's `TemplateInputs/` (see [its section](#templateinputs)). `<System>` is the story's: `OO`, the centrality-selected files of the wagon, and `pp`, those of `ppRefDir` (pp26). `<Species>` is `Lambda` or `AntiLambda`, never both at once, since the two species' sines cancel in one fit (note 29, T16). Every canvas compares several consumer outputs or computes something from them; no consumer object is redrawn as it is. `Gradation/` and `Redux/` alone put both systems on each canvas, so they have no `<System>` level; they come first in the file.
+
+**The engine.** `LoadTemplateSide` reads `hnLambdaSide` or `hnPairSide` into dense arrays per mass region and cell, in one pass over the filled bins; the sparse is read, never cloned, and the cell axes can be merged in the same pass. `EvaluateTemplate` then evaluates the template for any pair side, in moment sums:
+
+$$T(s,b)=\frac{\sum_k\bigl[W^{\cos}_k(s)\,S^{\mathcal C}_k(b)+W^{\sin}_k(s)\,S^{\mathcal S}_k(b)\bigr]/N_k}{\sum_kn_k(s)\,N_k(b)/N_k},$$
+
+with $N_k(b)$, $S^{\mathcal C}_k(b)$ and $S^{\mathcal S}_k(b)$ the $\Lambda$ side's counts and channel sums, $N_k$ their total over $\varphi_{\rm AEE}$, and $n_k(s)$, $W^{\cos}_k(s)$ and $W^{\sin}_k(s)$ the pair side's counts and $\cos\chi$, $\sin\chi$ sums. The denominator is the count the factorization predicts in $(s,b)$. The pair side is the data's own (the template), a reference's own (its closure), or the analytic one of a uniform relative azimuth, where $\gamma$ becomes $\bar C$ and $\sigma$ zero: with the data's counts for the rotated own jet, with the mixed file's for the mixed events, and with counts proportional to $N_k$ for the random directions.
+
+**The C table.** $C(\eta_\Lambda,\eta_t)$, the mean of $\cos\chi$ over a uniform relative azimuth (note 29, eq. kernel), by the midpoint rule over 4096 values of $\Delta\varphi$, as `kernelCheck.py` (no point at $\Delta\varphi=0$). $\bar C$ averages it over each $(\eta_\Lambda,\eta_{\rm Proxy})$ bin rectangle on an $8\times8$ grid; the bin centre alone would err by up to $7\times10^{-3}$. The rectangles are the sparse's own bins, so the table follows any binning. The first table checks $C$ against note 29's table and its two parities, in the log.
+
+**What `Inputs/` shows.**
+
+- `Occupancy/`: the candidates per cell, with the self-term $K/N$ and the smallest cell in the note (T37: every candidate enters its own template with weight $1/N_k$). A smaller sample, pp26 above all, is checked against it here. The note also gives the candidates outside every cell, axis by axis (one in two flows counts in both). Every cell axis closes with a catch-all bin, so a flow is a bug of the consumer's binning: it is warned about, with the axes in the log (T57, T60).
+- `LambdaSide/`: the fake vector of the cells. `LeakVsCellAxes/` fits $p_0+p_1\sin\varphi_{\rm AEE}$ to $\langle\mathcal C\rangle$ per bin of each cell axis, and gives the plain $\langle\mathcal S\rangle$ and the population's $A_{\rm pop}$ and $B$ (the definitions of `Note27Checks/`): how the leak depends on each cell variable. Against $\Delta R_{\rm own}/R$, this is the near/far test summed over the other cell variables, which mixes compositions; the test itself comes with the near/far stage. `Map_SineAmplitude` fits the same per $(\eta_\Lambda,p_{\rm T})$ cell. These small projections take every error from the mass region's variances (see "Pooled variances" below). An axis with a catch-all bin is drawn as labelled bins, here and wherever a cell axis is drawn.
+- `PairSide/`: the projection. `Map_CosChiMinusCBar` is what the own jet carries beyond a uniform relative azimuth, and `Canvas_CosChiVsEtaProxyByDeltaR` bounds what a true ring, $A\langle\cos\chi\rangle$, can add to a near/far difference.
+- `Closures/Canvas_Identities`: what must hold exactly, with its largest departure, also in the log (a failure is warned about):
+  - the $\Lambda$ side's $N_k$ against the pair side's $\sum_sn_k(s)$, cell by cell (one pass in the data);
+  - the $\Lambda$ side's $N(\varphi_{\rm AEE})$ and the pair side's $n(\eta_{\rm Proxy})$ against the AEE profile's entries, summed over the other axis;
+  - the AEE profile's two parts against the profile, bin by bin, in units of its error;
+  - the rotated jet's pair-side counts against the data's, per cell and $\eta_{\rm Proxy}$ bin, since the rotation keeps $\eta_t$;
+  - the analytic random template odd in $\eta_{\rm Proxy}$.
+- `Closures/References/`: $\langle\cos\chi\rangle$ of the data and its references against $\eta_{\rm Proxy}$, beside $\bar C$ on the data's cells (T10). For Rand. and the rotated jet, whose relative azimuth is uniform, the maps of $(\langle\cos\chi\rangle-\bar C)/\sigma$ and $\langle\sin\chi\rangle/\sigma$, whose means and RMS are in the titles (expected 0 and 1), over the bins of 30 pairs or more (`kTemplateMinPairsForPullStats`): below a few tens of pairs, a bin's own $s/\sqrt N$ is itself noisy and the pulls grow tails. Those bins stay on the maps. A half-filled $\eta_{\rm Proxy}$ bin at the acceptance's edge also departs, as $\bar C$ averages over the whole rectangle (T58): since the consumer's `axisEta` has 40 bins, $\pm0.5$ and $\pm0.9$ are bin edges. A departure of the rotated jet's measures the rectangle average on real kinematics. For Mix., only uniform at first order, the departure itself (note 26).
+- `SelfProxy/`: the candidate's daughters in its proxy (T13), read off `TemplateChecks/SelfProxy/`. The failure mode's signature is the odd part, $\frac12[\langle R\rangle(\eta>0)-\langle R\rangle(\eta<0)]$, per class. Class 3 need not vanish, as the leading particle's direction is at the primary vertex.
+
+The two-channel residual (`TemplateChecks/<Proxy>/hTwoChannelResidual`) is a line in the log per file and proxy, warned about only for entries beyond its axis: the consumer's $\pm10^{-5}$ is some 20 float roundings at $|R|\approx3/\alpha\approx4$, and a sound fill shows a few (T59).
+
+**Reading a prediction.** Every prediction (the template, an analytic baseline) is read on the profile it predicts, slice by slice, with that profile's bins and weights: its value in each fitted bin, the slice's $\eta_{\rm Proxy}$ bins merged with the predicted counts, then the same closed-form fits ($p_0+p_1\sin\varphi_{\rm AEE}$, and with $q_1\cos\varphi_{\rm AEE}$ for $q_1$). The fitted constant is then the same linear functional of both, so $p_0^{\rm data}-p_0^{\rm tmpl}$ is the fit of the difference, and a predicted fake cancels exactly, sine-shaped or not. Fitted with its own weights, the template would weigh a non-sinusoidal fake differently and leave a residual. The pairs are condensed with the profile's errors too. The slices are the story's (`PocEtaSlices` of the all-candidates map, or of the peak's where that is not booked).
+
+**Errors.** A prediction's own errors come from 50 replicas of its inputs (fixed seed; the error of an error is then 10%): each populated (cell, bin) of both sides has its count moved by $\sqrt N$ and its means by their standard errors, independently, and the whole chain (template, fits, pairing, constants) is redone. They keep the correlation between the slices, which share one $\Lambda$ side, and leave out the covariance of the two channels within a cell, which is not booked. A difference (Data $-$ template) adds them in quadrature to the data's PDG-scaled error. This is conservative, since the two share candidates (T30); subsamples remain the route to the full covariance (T38). On such a canvas the box's "PDG" error is the total. A prediction's constant carries the replicas' error, and its $\chi^2$ is that of its points around it with those errors: a measure of flatness, not a test, since its slices are correlated.
+
+**What `Template/` must show** (per mass region):
+
+- `Canvas_EvenPartVsAbsEta`: the pair averages of $p_0$ for the data, the template and Data $-$ template. Data $-$ template's constant is the estimator of note 29, eq. template: the response of the constant to every true polarization, plus whatever breaks the template's hypotheses. Its value is also in the log. Expected 0 in the sideband (T33) and, if the vacuum has no polarization, in pp26.
+- `OddPartClosure/` (T28): the template predicts the whole profile, so it must reproduce what carries no signal: the odd part of $p_0$, $p_1$ and $q_1$. `Canvas_RelativeMiss` gives each miss over the data's value. The toy's jet-aware efficiency missed by up to 5.6%, and the data measure the odd part to 2-3%.
+- `Populations/` (T20): $B$ and $A_{\rm pop}$ per slice from the data's entries, from the template's predicted counts (the denominator of $T$), and from Mix. and Rand. The data's $B$ varies with $\eta_{\rm Proxy}$ while the references' does not: the template must reproduce the data's variation, which is its factorization at the level of the populations.
+- `Channels/` (T27): the polar part's even part is an estimator free of the azimuthal fake (for an efficiency blind to the jet and balanced proxy sides), and the template's polar even part is its closure, expected near zero. Data $-$ template on the azimuthal part sits beside it. Compare within a channel, not across: the two weight the signal by $\cos^2\chi$ and $\sin^2\chi$, so their ratio measures the polarization's shape.
+- `Integrated/`: the plain $\langle R\rangle$ of the data and the template over every fitted bin, the template weighted by the data's candidates: a second reading, since the template predicts the odd part too.
+- `RingShare/` (T26): the fraction of a ring $A\,\hat n_{\rm own}$ the template carries: each cell's channels replaced by its own pairs' mean $\cos\chi$ and $\sin\chi$ (first order, isotropic decays), condensed with the data's weights, so the measured even part reads $A$ times one minus it. With cells of the $\Lambda$ alone it is tiny (below $5\times10^{-4}$ in note 29's toy); a cell axis that ties the candidate to its proxy, $\Delta R_{\rm own}/R$, raises it (13-16% in the toy with four bins; 16-17% for the jets and 6% for LeadP in the first OO and pp26 data). `CellRefinement/Canvas_RingShareByCells` gives it for every binning (T55).
+
+  It is the plain mean's share, though, and the estimator is a constant fitted with a sine. `Canvas_ResponseVsEta_<Region>` (T70) gives what a ring of unit amplitude adds to each constant, per slice, for isotropic decays: $r_0$ to the data's, $\lambda_{\rm tmpl}$ to the template's, and $\rho=r_0-\lambda_{\rm tmpl}$ to Data $-$ template's. A candidate's profile moves at first order by $A[2\cos^2\chi\sin^2\Delta-4\cos\chi\sin\chi\,t\sin\Delta\cos\Delta+\sin^2\chi(2t^2\cos^2\Delta+1-t^2)]$, with $\Delta=\varphi_{\rm AEE}$ and $t=\tanh\eta_\Lambda$, and its bin's count by the factor $1+\alpha A\frac{\pi}{4}(-\cos\chi\sin\Delta+\sin\chi\,t\cos\Delta)$, which reweights the kinematic sine. The data's profile takes both with its candidates' own angles, the template with the cells' ($c_k$, $e_k$: a cell's mean $\cos\chi$ and $\sin\chi$ over all its pairs, read with the slice's $\gamma_k(s)$ and $\sigma_k(s)$). Both are fitted on the data's bins with its weights, as the measurement is. With uniform weights the constants are closed,
+  $$r_0=1-\tfrac{3\pi^2}{32}\bigl(\langle\cos\chi\rangle_s^2+\langle\sin\chi\,t\rangle_s^2\bigr),\qquad \lambda_{\rm tmpl}=\langle\gamma c+\sigma e\rangle_s-\tfrac{3\pi^2}{32}\bigl(\langle\gamma\rangle_s\langle c\rangle_s+\langle\sigma t\rangle_s\langle e\,t\rangle_s\bigr),$$
+  and one candidate per cell gives $\lambda_{\rm tmpl}=r_0$. The data's weights follow ${\rm Var}(R)$, which the decay modulates in $\Delta$ (in the toy below, the weights' mean $\cos2\Delta$ is 0.14-0.20), so they move the constants through the $\cos2\Delta$ parts: in a toy with full 3D decays (`note29/ringResponseCheck.py`), $\rho$ falls by 5-7% against uniform weights, and the macro's response matches the toy's to $10^{-4}$ for $\lambda_{\rm tmpl}$ and $4\times10^{-3}$ for $r_0$ (the pair side holds no sum of $\cos\chi\sin\chi$, taken from the cells' means; it enters through $\sin2\Delta$ only). The dashed curve is $\rho$ with uniform weights.
+
+**What `Baselines/` must show.** Each analytic reference against its wagon, $p_0$ per slice and the even part, with the wagon's weights:
+
+- `RotatedJet`: $\gamma=\bar C$ with the data's counts. Its wagon keeps the own jet's $\eta$ and $p_{\rm T}$, so the two must agree: the closure of the factorization on a reference whose answer is known.
+- `RandomJet`: counts proportional to $N_k$, so the analytic one is exactly odd; the wagon's must be odd within its errors.
+- `MixedJet`: the mixed file's own counts and $\Lambda$ side; the difference is the mixing's second-order departure from a uniform relative azimuth (note 26).
+- `RotatedResponse/`: $\lambda^{\rm rot}_s$ (note 29, eq. rotconstant), $r_0$ and $r_0-\lambda^{\rm rot}_s$, the response of Data $-$ rotated to a ring, for a perfect detector, from the pair side and $\bar C$ ($\langle n_\rho\rangle=\langle\sin\chi\rangle\tanh\eta_\Lambda$ at the cell's centre). Needed only to read Data $-$ rotated as a polarization.
+
+**What `Closures/` must show** (note 29, tab. closure).
+
+- `References/<Ref>/`: each reference (Mix., Rand., the rotated jet) against its own template, built from its own two sides and read with its own weights. These references know nothing of the decay, so the template must close on them whatever the efficiency does near the jet: zero within errors in every part, even and odd. A failure points at the machinery or at the factorization itself, never at a jet-aware efficiency. `Canvas_ClosureSummary_{Even,Odd}Part` condenses all of them.
+- `SpeciesNullTest/`: Data $-$ template for $\Lambda$ and $\bar\Lambda$, and their difference. A polarization from the jet's vorticity is the same for both, while the odd fakes flip with $\alpha$ (note 29, sec. 8.4), so a residual fake that keeps the flip shows in the difference.
+- The sideband closure (T33) is `Template/`'s `_OutOfPeak` canvases: the cells carry the mass region, so the background has its own $\Lambda$ side.
+
+**What `NearFar/` must show** (T22, the main data-driven test of the template's hypothesis). The cells without $\Delta R_{\rm own}/R$, split by it: per cell and $\Delta R$ bin, the leak's parameters of `LeakVsCellAxes/`; per near bin, their cell-by-cell difference to the far bin, condensed over the cells.
+
+*Pooled variances.* Every error of a single cell comes from the mass region's variances: per $\varphi_{\rm AEE}$ bin for the sine fit of $\langle\mathcal C\rangle$, over every bin for $\langle\mathcal S\rangle$, and those of $\sin$ and $\cos\varphi_{\rm AEE}$ for $A_{\rm pop}$ and $B$ (`TemplatePooledVariance`). A bin's own variance would not do: a sparse cell holds a few candidates per bin, $1/s^2$ of two or three values has no finite mean, and since $\mathcal C$ is skewed ($\sin\theta^*$ piles up near 1), $s$ correlates with the mean and the weighting biases $|p_1|$ by an amount that depends on the count. A toy of 32 bins gives pulls of $p_0$ with an RMS of 21 and $|p_1|$ high by 11% at three candidates per bin, 1.1 and 0.8% at thirty. The first OO and pp26 outputs, made with the cells' own variances, showed exactly that: $\chi^2/{\rm ndf}$ of hundreds, the condensed differences pinned by a few sparse cells. With the pooled variances the weights no longer depend on a cell's own sample, at the price of ignoring how the within-bin variance changes between cells (with the $\sin\theta^*$ acceptance, smoothly in $p_{\rm T}$).
+
+- `Canvas_NearMinusFar_<Parameter>`: zero within errors for an efficiency blind to the jet. The expected sensitivity on $p_0$ in OO is about $4\times10^{-4}$. A non-zero difference means an efficiency that knows where the jet is (through the track density in its core, or the candidate's daughters in the proxy), or physics that is not symmetric about the jet.
+- `Marginals/` and `Pulls/`: where in $p_{\rm T}$ and $\eta_\Lambda$ a difference comes from, and whether the cells agree on it (pulls of unit width).
+- `Canvas_AnglesByDeltaR`: a true ring adds $A\langle\cos\chi\rangle$ to $\langle\mathcal C\rangle$, so the own pairs' mean angles per $\Delta R$ bin bound what a ring can contribute to a near/far difference.
+
+The template already resolves $\Delta R$ (a cell axis on both sides), so an efficiency that knows the jet only through $\Delta R$ is absorbed; `CellRefinement/` shows whether that axis matters.
+
+**What `CellRefinement/` must show** (T39, T43, T68).
+
+- `Canvas_ShiftOfTemplateEvenPart`: the template's paired even part with coarser cells minus the nominal one: the phase $u_\Lambda$ halved and dropped, $\Delta R$ dropped, $p_{\rm T}$ and $\eta_\Lambda$ halved, and $\Delta R$'s first two bins merged (what its innermost edge resolves: the jet's core against its edge). The coarse cells are sums of the nominal ones, so one replica of the nominal sides is merged into every binning and the shifts carry only what the binning changes. A variable whose merging moves nothing is resolved by the nominal cells; `Canvas_SelfTerms` gives each binning's $K/N$ (too fine: the self-term grows).
+- `Canvas_RingShareByCells` (T55): `RingShare/`'s fraction for the nominal cells and every coarser binning, also in the log. A shift above is the leak the coarser cells miss minus $A$ times the share they no longer carry, so the shares, with $A$ from the measurement, split the two. Together with `NearFar/`, it decides whether $\Delta R_{\rm own}/R$ stays a cell axis: kept, it resolves any leak that depends on it and carries its share of the ring; dropped, the opposite.
+- `AbsolutePhi<N>/` (OO, wherever the refinement wagon ran, against the bare nominal file of the same species): both files are brought to their common phase bins, the absolute bins folded by sector and the nominal ones merged. The sector equivalence, $T_{\rm abs}-T_{\rm abs,\,folded}$, is what the sector fold assumes away; the intra-sector resolution, $T_{\rm nom}-T_{\rm nom,\,merged}$, what the finer phase bins resolve; their difference is the total. `Canvas_Identity`: the two folded files must hold the same candidates in every cell (float rounding at the bin edges may move a few), and a larger difference is warned about. The fold counts (18 and 1) are hardcoded until the phase axis title states them.
+- `ZVtx<N>/` (OO, wherever the PVz wagon ran, on its own data): the canvases above with $z_{\rm vtx}$ in the cells, whose `PVz N-->1` column is what the nominal cells miss of the leak's PVz dependence, and `LambdaSide/` (as in `Inputs/`), whose `LeakVsCellAxes/` shows that dependence per PVz bin. A PVz-driven fake is odd in $\eta_{\rm Proxy}$ at full size (the A and C sides swap under $z\to-z$) and reaches the even part only through what breaks that mirror, so the column should stay within the odd part's closure (`OddPartClosure/`) times the even/odd ratio. If it does not, the 4-bin PVz cells become the default.
+
+**What `Breakdown/` must show** (T21, the breakdown of a system's result).
+
+- `Shares/`: the three shares of eq. Esplit, measured from the references (Mix., the rotated jet, the data) and predicted by their templates: $E_{\rm class}$, $E_\eta$, $E_{\rm azim}$ and their sum, the data's even part. $E_{\rm azim}$ holds the ring's $(r_0-\lambda^{\rm rot})P_R$ besides the fake; its template prediction holds the fake alone.
+- `OddEven/`: the odd and even parts of $p_0$ for the data and every wagon.
+- `Note27/`: $q_1/p_1$ per slice where $|p_1|\geq2\sigma$ (QA only: no cut on significance enters an estimator).
+
+**What `Gradation/` must show** (the corrections step by step, in `EQD/`'s look). One column per correction, OO filled and pp26 open; `Canvas_1` keeps pp26's slots empty within its frame, so the build-up to `Canvas_2` does not move the points. Every value is the paired, condensed even part of $p_0$ in the peak, with its PDG-scaled error. Data $-$ wagon is formed slice by slice, the errors in quadrature (separate runs), then paired and condensed; the analytic and template columns add the replicas' spread. Each column removes one more share of the even fake (note 29, tab. keeps):
+
+| Column | Removes | Expected |
+|---|---|---|
+| Data | -- | $E_{\rm azim}+E_\eta+E_{\rm class}$, and the signal's response |
+| Data $-$ Rand. Jet | nothing | Data, within the wagon's errors: the random direction's analytic template is exactly odd |
+| Data $-$ Mix. Jet | $E_{\rm class}$ | the story's pair-symmetrised Data $-$ control (`SymmetrizationQA/`), exactly |
+| Data $-$ Rotated Jet | $E_{\rm class}+E_\eta$ | |
+| Data $-$ Rotated Jet (analytic) | the same | the wagon's column, within errors |
+| Data $-$ template | all three | the signal's response; zero in pp26 if the vacuum polarizes nothing |
+
+So pp26 must close in on zero step by step, and OO need not.
+
+- `Canvas_3_GradationOutOfPeak_OOAndPp`: the same in the sideband, where Data $-$ template is the closure on the background (T33): zero in both systems.
+- `Canvas_4_Channels_OOAndPp`: the two parts of `Template/Channels/`, one panel each, compared within a channel only (T27).
+- The `_10Resamples` twins: the Mix. Jet column from the resampled wagon, as in the story.
+- `Combined/`: the same canvases from the two species' values, their inverse-variance mean (the candidates are disjoint), never from a fit of a combined histogram (T16). A fake that flips with $\alpha$ partly cancels in the combination, so the steps are read on each species. `Canvas_LambdaMinusAntiLambda_OOAndPp` gives every column's species difference, the errors in quadrature: a polarization of the jet's vorticity is the same for both species, so what survives in a column is a fake that flips with $\alpha$ and is not yet removed (note 29, sec. 8.4). Its template column is `Closures/SpeciesNullTest/` condensed.
+
+**What `Redux/` must show** (T67, the template method alone, in `Gradation/`'s look). Every value is the paired, condensed even part of $p_0$, as in `Gradation/`.
+
+- `Canvas_1A_Redux_OO`, `Canvas_1B_Redux_pp`: one system, Data, the template and Data $-$ template, InPeak filled and OutOfPeak open. OutOfPeak's Data $-$ template is the closure on the background (T33), so it should be zero.
+- `Canvas_2_Redux_OOAndPp`: the same three columns InPeak, OO filled and pp26 open; `_OutOfPeak` its sideband twin.
+- `Canvas_3_RingAmplitude_OOAndPp`: InPeak, OO filled and pp26 open. The Differential Ring Method's amplitude, $A=(D-T)_{\rm even}/\bar\rho$, with $\bar\rho$ the pair averages of $\rho$ condensed over the same points with the same weights (`TemplateRingAmplitude`), so $A$ is the amplitude of the ring that would leave the measured constant. Beside it, the longitudinal ring's $\langle R_z\rangle/(3\langle uv\rangle)$ (the $R_z$ wagon, `CorrectRing` with $k=0$), with no reference subtracted. Both are InPeak, so both are diluted by the background under the peak, and $A$ is first order and for a perfect detector. The log gives $A$, $\bar\rho$ with the data's and with uniform weights, and $R_z$'s value, raw and over $3\langle uv\rangle$, per region.
+- `Canvas_4_RawRing_OO`, `Canvas_5_RawRing_OOAndPp`: `Canvas_3`'s two numbers before either is divided by its response, InPeak. On the left $\langle R_z\rangle$; on the right Data $-$ template (the third column of `Canvas_1A`), labelled STAR-like. Each panel has its own $y$ range, in scientific notation, on purpose: the two respond to a ring differently ($3\langle uv\rangle$ against $\bar\rho$), so a shared scale would suggest the comparison that only `Canvas_3` makes. Their value/sigma strips do share one range, since a pull has the same unit in both. `Canvas_4` is OO alone within pp26's frame, and `Canvas_5` adds pp26: a build-up, as in `Gradation/`.
+
+`Canvas_1`, `Canvas_2`, `Canvas_4` and `Canvas_5` correct nothing for the ring the template carries; `Canvas_3` does.
+
+The run takes about 10 s per system, species and proxy for the replicas of the template and the closures, about 4 s for the refinement's, and about half a minute per proxy for the 36-bin file.
+
 ### Output layout
 
 Per family ($\Lambda$, $\bar\Lambda$, both), in this order:
@@ -2317,7 +2470,7 @@ Per family ($\Lambda$, $\bar\Lambda$, both), in this order:
 | `ProxyPt/`, `PVz/`, `QA_Mult/`, `OtherAngDepndncs/`, `BruteForce/` | the rest | yes |
 
 Outside any family, at the top level: `RingVsLongitudinal/`, `RingVsLongitudinal_CheapSigExtract/`,
-`Corrections/`, `PerV0Subtraction/` and `CompetingMassQA/` (see
+`Corrections/`, `PerV0Subtraction/`, `CompetingMassQA/` and `TemplateCorrection/` (see
 [their sections](#perv0subtraction----the-paired-subtraction-and-the-error-it-saves)),
 `CrossFamily_Integrated/` (with `SigExtracted/` inside) and `ProofOfConcept/` (see
 [its section](#proofofconcept----the-mass-peak-against-three-controls)).

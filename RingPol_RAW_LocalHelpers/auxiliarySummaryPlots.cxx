@@ -66,6 +66,13 @@
 #include "TLegendEntry.h"
 #include "TObjString.h"
 #include "THashList.h"
+#include "THnBase.h"  // TemplateCorrection/: the consumer's THnSparse (read through THnBase, so a dense THn reads the same)
+#include "TH2D.h"
+#include "TRandom3.h" // TemplateCorrection/: the replicas of the template's inputs
+#include <array>
+#include <memory>
+#include <numeric>    // std::accumulate
+#include <tuple>      // TemplateCorrection/Gradation/: the results keyed (system, species, proxy)
 
 // ---------------------------------------------------------
 // Configuration Data Structures
@@ -119,6 +126,20 @@ struct FamilyConfig {
     double alphaSq;                         // Squared decay constant of the selection (see AlphaSqBoth for the mixture)
     const LongitudinalRing* ring = nullptr; // Set for the longitudinal siblings of a full-ring family
 };
+
+/// @brief The family of both species at once, by its file suffix. None of its histograms is ever fitted: the two
+///        species' sines cancel in one fit (note 29, T16). ProofOfConcept/ combines the species' fits for it instead,
+///        and TemplateCorrection/ draws nothing for it.
+const std::string BOTH_SPECIES_SUFFIX = "BothHyperons";
+
+/// @brief The single species of a family list, in its order (every family but BOTH_SPECIES_SUFFIX). The first two are
+///        the ones combined for both species.
+std::vector<std::string> SingleSpeciesOf(const std::vector<FamilyConfig>& families) {
+    std::vector<std::string> species;
+    for (const auto& fam : families)
+        if (fam.dataSuffix != BOTH_SPECIES_SUFFIX) species.push_back(fam.familyName);
+    return species;
+}
 
 /// @brief One 1D TProfile to extract, together with where it lives and how to label it.
 struct ProfileConfig {
@@ -1715,9 +1736,10 @@ struct FixedScaleDesign {
     std::vector<double> y, w;
 };
 
-FixedScaleDesign FixedScaleDesignOf(const TProfile* prof, const ProfileFitModel& model) {
+/// @brief The same on bins given directly: a prediction (TemplateCorrection/) has values per bin, not a profile.
+FixedScaleDesign FixedScaleDesignOf(const std::vector<ProfileFitBin>& bins, const ProfileFitModel& model) {
     FixedScaleDesign design;
-    design.bins = ProfileFitBins(prof);
+    design.bins = bins;
     for (const ProfileFitBin& bin : design.bins) {
         design.basis.push_back({1., model.odd(bin.x)});
         if (model.withCosine) design.basis.back().push_back(std::cos(bin.x));
@@ -1725,6 +1747,10 @@ FixedScaleDesign FixedScaleDesignOf(const TProfile* prof, const ProfileFitModel&
         design.w.push_back(bin.w);
     }
     return design;
+}
+
+FixedScaleDesign FixedScaleDesignOf(const TProfile* prof, const ProfileFitModel& model) {
+    return FixedScaleDesignOf(ProfileFitBins(prof), model);
 }
 
 /**
@@ -1741,12 +1767,13 @@ FixedScaleDesign FixedScaleDesignOf(const TProfile* prof, const ProfileFitModel&
  * factor, sin(w/2)/(w/2) for bins of width w (0.9984 for 32 bins over a period), into p1 (and q1), as the Minuit fits
  * did; p0 is unaffected.
  * @return valid when the bins leave at least one degree of freedom (status 0); otherwise no parameters, as a failed fit.
+ *         Its entries are the bins' candidates (the profile's own entries, in the TProfile overload).
  */
-ProfileFitResult FitFixedScale(TProfile* prof, const ProfileFitModel& model) {
+ProfileFitResult FitFixedScale(const std::vector<ProfileFitBin>& bins, const ProfileFitModel& model) {
     ProfileFitResult out;
-    if (!prof || !model.fixedScale) return out;
-    out.entries = prof->GetEntries();
-    const FixedScaleDesign design = FixedScaleDesignOf(prof, model);
+    if (!model.fixedScale) return out;
+    for (const ProfileFitBin& bin : bins) out.entries += bin.entries;
+    const FixedScaleDesign design = FixedScaleDesignOf(bins, model);
     const LinearFit fit = SolveLinear(design.basis, design.y, design.w);
     out.ndf = fit.ndf;
     if (!fit.valid) return out;
@@ -1765,6 +1792,13 @@ ProfileFitResult FitFixedScale(TProfile* prof, const ProfileFitModel& model) {
         out.q1 = fit.theta[2];
         out.q1Error = std::sqrt(fit.cov[2][2]);
     }
+    return out;
+}
+
+ProfileFitResult FitFixedScale(TProfile* prof, const ProfileFitModel& model) {
+    if (!prof || !model.fixedScale) return {};
+    ProfileFitResult out = FitFixedScale(ProfileFitBins(prof), model);
+    out.entries = prof->GetEntries(); // As before: the profile's entries, flows included
     return out;
 }
 
@@ -4497,6 +4531,12 @@ void DrawDifferentialRingVsLongitudinal(FileCache& cache, TDirectory* fileRoot, 
 //                  "Data" mixes signal and background over the whole mass range, so dividing it by kappa means nothing.
 // VsMass carries no mass-region columns (a mass region of a mass axis is just a constant), so only the mixed events and pp.
 // Every sample is read only where its file exists; anything absent is a gap, counted in the skip log.
+// BothHyperons (T16): none of its histograms is fitted, as the two species' sines cancel in one fit and the population
+// term then stays in the constant. It keeps every canvas that fits nothing (the folders above, the AEE mass mosaics,
+// the levels and InPeak differences of the summaries and of Redux/); it has no AEE/RingVsPhiAEE/ or EtaFits/, and every
+// fitted constant of its summaries, Redux/ and FreeFrequencyQA/ is the inverse-variance combination of the first two
+// species' values (PocCombineSpecies), said so on every pad that holds one. The amplitudes (p1, and the canvases that
+// only hold them) are left out: they flip with alpha, so their combination would be the failure mode itself.
 
 /// @brief Centrality tag of the ProofOfConcept data and mixed-event files. The pp references are minimum bias, so
 ///        their files carry no centrality tag.
@@ -4514,6 +4554,9 @@ const std::string POC_MIXED_TAG = "_MixedEventProxies";
 /// @brief Random proxy directions (applyProxyDistortion's forceRandJet: isotropic, then gated in eta like a jet), in
 ///        the mixed events' place in the file names. Only StreamlinedStory/'s RandomJet selection reads them.
 const std::string POC_RANDJET_TAG = "_forceRandJet";
+/// @brief The own jet rotated in azimuth (applyProxyDistortion's forceRotatedJet: the own proxy's eta and pT, a uniform
+///        azimuth), in the mixed events' place in the file names. Read by TemplateCorrection/.
+const std::string POC_ROTJET_TAG = "_forceRotatedJet";
 
 /// @brief One event selection: its output folder, its file tag (between the control's tag and the centrality tag), and
 ///        the control the data is set against, by its file tag: the mixed events everywhere but in StreamlinedStory/'s
@@ -4537,6 +4580,17 @@ ValErr PocMean(const CandidateMoments& m) {
 ValErr PocDiff(const ValErr& a, const ValErr& b) {
     if (a.second < 0. || b.second < 0.) return kPocMissing;
     return {a.first - b.first, std::hypot(a.second, b.second)};
+}
+
+/**
+ * @brief One value combined from the Lambda and anti-Lambda fits: their inverse-variance mean, the species being disjoint
+ *        samples. Missing unless both are there, so a combination never stands in for one species alone. Never fit both
+ *        species at once instead: their sines cancel, and the population term stays in the constant (note 29, T16).
+ */
+ValErr PocCombineSpecies(const ValErr& a, const ValErr& b) {
+    if (!(a.second > 0.) || !(b.second > 0.)) return kPocMissing;
+    const double wa = 1. / (a.second * a.second), wb = 1. / (b.second * b.second);
+    return {(wa * a.first + wb * b.first) / (wa + wb), 1. / std::sqrt(wa + wb)};
 }
 
 /**
@@ -5335,6 +5389,7 @@ struct PocFitSample {
     VariationConfig cfg;
     std::string file;
     int regionBin = kPocRegionPeak;
+    std::string mapPath = ""; // Its (phi_AEE, eta_Proxy, region) profile below the task dir; empty: the AEE profile
 };
 
 /// @brief The number of fit groups, and the subfolder each one writes to (see the block comment above).
@@ -5951,16 +6006,16 @@ TProfile2D* PocFetchAeeEtaMap(FileCache& cache, const std::string& file, const s
 }
 
 /**
- * @brief One mass region of a file's <R> vs (phi_AEE, eta_Proxy) map, from
- *        FakePolDrivers/PhiAEE/<Proxy>/p3dRingObservableVsPhiAEEVsProxyEtaVsMassRegion (z: the two-bin region axis).
+ * @brief One mass region of a file's TProfile3D over (phi_AEE, eta_Proxy, two-bin region axis), as a (phi_AEE, eta_Proxy)
+ *        map: the AEE profile, FakePolDrivers/PhiAEE/<Proxy>/p3dRingObservableVsPhiAEEVsProxyEtaVsMassRegion, or one of
+ *        its two parts in TemplateInputs/<Proxy>/ (objPath: below the task dir).
  * The projection is ROOT's own (TProfile3D::Project3DProfile, restricted to the region bin by the z range), so entries,
  * sums and errors stay those of a profile. "yx" keeps phi_AEE on x and eta_Proxy on y, as in the all-candidates map;
  * callers check the binning against that map, which also catches a swapped projection.
  */
-TProfile2D* PocFetchAeeEtaMapRegion(FileCache& cache, const std::string& file, const std::string& proxy, int regionBin) {
+TProfile2D* PocFetchRegionMap(FileCache& cache, const std::string& file, const std::string& objPath, int regionBin) {
     if (file.empty() || !cache.Open(file, false)) return nullptr; // Absent config: only counted
-    TProfile3D* cube = cache.FetchClone<TProfile3D>(file, TASK_DIR_IN_FILE + "FakePolDrivers/PhiAEE/" + proxy +
-                                                              "/p3dRingObservableVsPhiAEEVsProxyEtaVsMassRegion", false);
+    TProfile3D* cube = cache.FetchClone<TProfile3D>(file, TASK_DIR_IN_FILE + objPath, false);
     if (!cube) return nullptr; // Counted by FetchClone
     cube->GetZaxis()->SetRange(regionBin, regionBin);
     TProfile2D* map = cube->Project3DProfile("yx");
@@ -5970,6 +6025,12 @@ TProfile2D* PocFetchAeeEtaMapRegion(FileCache& cache, const std::string& file, c
     map->SetName(Form("pPocAeeRegionMap_%d", counter++));
     delete cube;
     return map;
+}
+
+/// @brief The AEE profile's one mass region as a map (PocFetchRegionMap).
+TProfile2D* PocFetchAeeEtaMapRegion(FileCache& cache, const std::string& file, const std::string& proxy, int regionBin) {
+    return PocFetchRegionMap(cache, file, "FakePolDrivers/PhiAEE/" + proxy + "/p3dRingObservableVsPhiAEEVsProxyEtaVsMassRegion",
+                             regionBin);
 }
 
 /// @brief One mass region of a file's R(eta_Proxy), from Ring/<Proxy>/EtaDependence/
@@ -6070,7 +6131,8 @@ std::vector<PocSystemSlices> PocSliceSamples(FileCache& cache, const TProfile2D*
     std::vector<PocSystemSlices> systems;
     for (size_t i = 0; i < samples.size(); ++i) {
         const PocFitSample& smp = samples[i];
-        TProfile2D* map = PocFetchAeeEtaMapRegion(cache, smp.file, proxy, smp.regionBin);
+        TProfile2D* map = smp.mapPath.empty() ? PocFetchAeeEtaMapRegion(cache, smp.file, proxy, smp.regionBin)
+                                              : PocFetchRegionMap(cache, smp.file, smp.mapPath, smp.regionBin);
         if (map && !PocSameMapBinning(ref, map)) {
             WarnSkip(smp.cfg.legendLabel + ", " + proxy + " AEE vs eta map", "binning differs from the data's", place);
             delete map;
@@ -6344,11 +6406,27 @@ struct PocPanelLook {
     double yTitleSize = 0.05;     // The value pad's y title (the strip keeps its own)
     double titleSize = 0.048;     // The pad title
     double leftMargin = 0.14;     // Of both pads
+    int yMaxDigits = 0;           // The value pad's y labels: a 10^N (N a multiple of 3) factored out once one needs more
+                                  // digits than this (TAxis::SetMaxDigits); 0: ROOT's default
     bool keyTopLeft = false;      // The marker key at the top left; false: at the top right
     bool noteBottomRight = false; // The note at the bottom right; false: at the top left, or under a key that reaches it
     size_t keyRows = 0;           // Room kept for the key, in rows, never fewer than its entries: the key of a build-up's
                                   // step may grow in the next one without moving the frame
 };
+
+/// @brief EQD/'s look, sized for slides: half the default left margin, larger titles, the key at the top left and the
+///        note at the bottom right, with room for two rows of key (OO, then pp). TemplateCorrection/Gradation/ takes it too.
+PocPanelLook PocSlideLook() {
+    PocPanelLook look;
+    look.labelSize = 0.11;
+    look.yTitleSize = 0.08;
+    look.titleSize = 0.07;
+    look.leftMargin = 0.07;
+    look.keyTopLeft = true;
+    look.noteBottomRight = true;
+    look.keyRows = 2;
+    return look;
+}
 
 /// @brief One panel of a summary canvas: labelled columns, one value or more each, with a value/sigma strip under it.
 struct PocPanel {
@@ -6380,11 +6458,14 @@ struct PocPanel {
  * to long entries pushes the note underneath it), or wherever the panel's look puts them (PocPanelLook: a note at the
  * bottom right gets room at the bottom), and the strip's range follows its pulls, however large and on either side,
  * never shorter than the 2 sigma band. Whichever pad carries the column labels has its bottom margin sized to them.
- * @param sharedRange One y range (and one pull range) for every panel, so panels side by side compare by eye (Redux/).
- * @param withStrip   The value/sigma strips; StreamlinedStory/ leaves them out.
+ * @param sharedRange     One y range (and one pull range) for every panel, so panels side by side compare by eye (Redux/).
+ * @param withStrip       The value/sigma strips; StreamlinedStory/ leaves them out.
+ * @param sharedPullRange One pull range for every panel, each keeping its own y range: a pull has one unit whatever the
+ *                        panel's values are (Redux/'s plots 4 and 5).
  */
 void DrawPocPanels(const std::vector<PocPanel>& panels, const std::string& name, const std::string& title,
-                   TDirectory* fileRoot, const std::string& dirPath, bool sharedRange = false, bool withStrip = true) {
+                   TDirectory* fileRoot, const std::string& dirPath, bool sharedRange = false, bool withStrip = true,
+                   bool sharedPullRange = false) {
     bool anyValue = false;
     for (const auto& pn : panels)
         for (const auto& v : pn.vals) anyValue = anyValue || v.second >= 0.;
@@ -6490,7 +6571,8 @@ void DrawPocPanels(const std::vector<PocPanel>& panels, const std::string& name,
         return b;
     };
     // Each panel's value range (and zero, where it is the reference), the fractions of its frame left below the boxes at
-    // the top (free) and taken by those at the bottom (foot), and its pull range, merged when sharedRange is set
+    // the top (free) and taken by those at the bottom (foot), and its pull range, all merged when sharedRange is set, the
+    // pull range alone when sharedPullRange is
     std::vector<double> yMinOf(nP), yMaxOf(nP), freeOf(nP), footOf(nP), pullLoOf(nP), pullHiOf(nP), upBottomOf(nP);
     std::vector<bool> hasOf(nP, false);
     for (int ip = 0; ip < nP; ++ip) {
@@ -6525,7 +6607,7 @@ void DrawPocPanels(const std::vector<PocPanel>& panels, const std::string& name,
         pullLoOf[ip] = lo;
         pullHiOf[ip] = hi;
     }
-    if (sharedRange && nP > 1) {
+    if ((sharedRange || sharedPullRange) && nP > 1) {
         // An empty panel (no value at all) keeps its placeholder out of the shared range
         double lo = 1e300, hi = -1e300, fr = 1., ft = 0., pLo = 1e300, pHi = -1e300;
         for (int ip = 0; ip < nP; ++ip) {
@@ -6538,7 +6620,8 @@ void DrawPocPanels(const std::vector<PocPanel>& panels, const std::string& name,
             pHi = std::max(pHi, pullHiOf[ip]);
         }
         for (int ip = 0; ip < nP; ++ip) {
-            yMinOf[ip] = lo; yMaxOf[ip] = hi; freeOf[ip] = fr; footOf[ip] = ft; pullLoOf[ip] = pLo; pullHiOf[ip] = pHi;
+            if (sharedRange) { yMinOf[ip] = lo; yMaxOf[ip] = hi; freeOf[ip] = fr; footOf[ip] = ft; }
+            pullLoOf[ip] = pLo; pullHiOf[ip] = pHi;
         }
     }
     // Head and foot room: the points keep their range in the part of the frame between the boxes
@@ -6615,6 +6698,7 @@ void DrawPocPanels(const std::vector<PocPanel>& panels, const std::string& name,
         }
         frame->GetYaxis()->SetTitleSize(pn.look.yTitleSize);
         frame->GetYaxis()->SetLabelSize(0.04);
+        if (pn.look.yMaxDigits > 0) frame->GetYaxis()->SetMaxDigits(pn.look.yMaxDigits);
         frame->SetBit(kCanDelete);
         frame->Draw("AXIS");
         if (pn.columnSeparators) drawSeparators(n, yMin, yMax);
@@ -6777,6 +6861,7 @@ struct PocSummaryData {
     std::vector<ValErr> levels;
     std::vector<PocSummaryEntry> entries[2]; // [0] plain Delta p0, [1] pair-symmetrised (SymmetrizationQA/)
     std::string sineName = "sine";           // The sine model's name, for the keys (FreeFrequencyQA/ draws the free one)
+    std::string combinedFrom = "";           // BothHyperons: the species whose fits its fitted constants combine (T16)
     // PpBaselineQA, R units (exact decomposition) and P units (each system against its own mixed events)
     ValErr cheapMinusMixed = kPocMissing, fakeMismatch = kPocMissing, ppResidual = kPocMissing;
     ValErr pOwnData = kPocMissing, pOwnPp = kPocMissing, responseRatio = kPocMissing;
@@ -6952,6 +7037,16 @@ PocSummaryData PocBuildSummary(FileCache& cache, const PocCell& cell, const PocS
     return out;
 }
 
+/// @brief The line every pad of a combined fitted constant carries (empty: the family's own fits).
+std::string PocCombinedNote(const std::string& combinedFrom) {
+    return combinedFrom.empty() ? "" : "Fits: the " + combinedFrom + " fits combined (inverse variance), never fitted together";
+}
+
+/// @brief A note with one more line (either may be empty).
+std::string PocNoteWith(const std::string& note, const std::string& line) {
+    return (note.empty() || line.empty()) ? note + line : note + "\n" + line;
+}
+
 /**
  * @brief Writes the summaries of one <Selection>/<Family>/ folder: the main canvases into each proxy's own folder,
  *        then SymmetrizationQA/, PurityCorrected/ (and its SymmetrizationQA/) and PpBaselineQA/ at the family level,
@@ -6990,6 +7085,7 @@ void DrawPocSummaries(TDirectory* fileRoot, const std::string& rootPath, const s
         }
         // Not an obvious choice, so stated on the canvas: the scaled errors can be conservative
         if (anyPdg) pn.note = "PDG-error: condensed #Deltap_{0} (sine, tanh in #phi slices), #sigma #times #sqrt{#chi^{2}/ndf} if > 1";
+        pn.note = PocNoteWith(pn.note, PocCombinedNote(d.combinedFrom));
         return pn;
     };
     // One fit group's odd amplitudes: a column per sample, sine and tanh side by side (scaled: over the own response)
@@ -7027,6 +7123,10 @@ void DrawPocSummaries(TDirectory* fileRoot, const std::string& rootPath, const s
             DrawPocPanels({estimatePanel(d, which, 1, "Estimates, converted with the data's response" + tag)},
                           "Canvas_SummaryP_" + d.proxy, d.head + ": estimates of P_{R}, diluted by f_{S}" + tag, fileRoot, dir);
             if (which) continue; // No Delta p0 in the amplitudes: they are drawn once
+            if (!d.combinedFrom.empty()) { // The amplitudes flip with alpha: never combined (T16)
+                CountSkip("ProofOfConcept, Canvas_SummaryP1*", "both species: the amplitudes are not combined", dir);
+                continue;
+            }
             DrawPocPanels({p1Panel(d, 0, false), p1Panel(d, 1, false)}, "Canvas_SummaryP1_" + d.proxy,
                           d.head + ": odd amplitudes p_{1} of the fitted samples", fileRoot, dir, true);
             DrawPocPanels({p1Panel(d, 0, true), p1Panel(d, 1, true)}, "Canvas_SummaryP1OverResponse_" + d.proxy,
@@ -7093,6 +7193,7 @@ struct PocReduxData {
     bool valid = false;
     std::string proxy, head;
     const ProfileFitModel* sineModel = &kSineModel; // The sine's model, for the keys and the note
+    std::string combinedFrom = "";                  // BothHyperons: the species whose fits its fitted constants combine (T16)
     ValErr levels[2][3], estR[2][2], estP[2][2], estPure[2][2]; // Integrated: [system][sample or estimate]
     // The fits, [which][system][sample or estimate][method]: which 0 plain, 1 the pair-symmetrised sine; method 0 sine,
     // 1 tanh (the same in both flavours)
@@ -7196,6 +7297,44 @@ PocReduxData PocBuildRedux(FileCache& cache, const PocCell& cell, const PocStyle
     return out;
 }
 
+/// @brief Every fitted constant of a BothHyperons summary from the two species' summaries of the same proxy (nullptr:
+///        not run), entry by entry by tag: R, P and P_S each combined (PocCombineSpecies). Its levels and InPeak
+///        differences, which fit nothing, stay its own; its amplitudes stay empty (T16).
+void PocCombineSummaryFits(PocSummaryData& both, const PocSummaryData* a, const PocSummaryData* b, const std::string& from) {
+    both.combinedFrom = from;
+    auto entryOf = [](const PocSummaryData* d, int which, const std::string& tag) -> const PocSummaryEntry* {
+        if (!d || !d->valid) return nullptr;
+        for (const auto& e : d->entries[which])
+            if (e.tag == tag) return &e;
+        return nullptr;
+    };
+    for (int which = 0; which < 2; ++which)
+        for (auto& e : both.entries[which]) {
+            if (e.method.empty()) continue; // Fits nothing: BothHyperons' own
+            const PocSummaryEntry* ea = entryOf(a, which, e.tag);
+            const PocSummaryEntry* eb = entryOf(b, which, e.tag);
+            if (!ea || !eb) continue;
+            e.r = PocCombineSpecies(ea->r, eb->r);
+            e.p = PocCombineSpecies(ea->p, eb->p);
+            e.pPure = PocCombineSpecies(ea->pPure, eb->pPure);
+            e.pdgError = ea->pdgError || eb->pdgError;
+        }
+}
+
+/// @brief Every fit value of a BothHyperons Redux from the two species' (nullptr: not run), value by value
+///        (PocCombineSpecies); its integrated values stay its own (T16).
+void PocCombineReduxFits(PocReduxData& both, const PocReduxData* a, const PocReduxData* b, const std::string& from) {
+    both.combinedFrom = from;
+    if (!a || !b || !a->valid || !b->valid) return; // Every fit value stays missing
+    auto combine = [](ValErr* out, const ValErr* x, const ValErr* y, size_t n) {
+        for (size_t i = 0; i < n; ++i) out[i] = PocCombineSpecies(x[i], y[i]);
+    };
+    combine(&both.fitLevels[0][0][0][0], &a->fitLevels[0][0][0][0], &b->fitLevels[0][0][0][0], 2 * 2 * 3 * 2);
+    combine(&both.fitR[0][0][0][0], &a->fitR[0][0][0][0], &b->fitR[0][0][0][0], 2 * 2 * 2 * 2);
+    combine(&both.fitP[0][0][0][0], &a->fitP[0][0][0][0], &b->fitP[0][0][0][0], 2 * 2 * 2 * 2);
+    combine(&both.fitPure[0][0][0][0], &a->fitPure[0][0][0][0], &b->fitPure[0][0][0][0], 2 * 2 * 2 * 2);
+}
+
 /// @brief Writes the Redux canvases of one <Selection>/<Family>/ folder, every proxy's next to each other.
 /// @param fitsOnly Only the canvases with fits: for the FreeFrequencyQA/ twin, built on the free sine.
 void DrawPocRedux(TDirectory* fileRoot, const std::string& rootPath, const std::vector<PocReduxData>& data,
@@ -7242,7 +7381,7 @@ void DrawPocRedux(TDirectory* fileRoot, const std::string& rootPath, const std::
     };
     auto fitDecor = [&](const PocReduxData& d, PocPanel& pn) {
         pn.markerLegend = {{d.sineModel->name + ", #eta slices", POC_MARKER_SINE}, {"tanh, integrated", POC_MARKER_TANH}};
-        pn.note = pdgNote(d);
+        pn.note = PocNoteWith(pdgNote(d), PocCombinedNote(d.combinedFrom));
     };
     auto symSuffix = [](int which) { return which ? std::string(", pair-symmetrised sine") : std::string(); };
     auto fitLevelPanel = [&](const PocReduxData& d, int which, int sys) {
@@ -7260,7 +7399,8 @@ void DrawPocRedux(TDirectory* fileRoot, const std::string& rootPath, const std::
         // The two models, written out on the pad: the fitted offset is only meaningful with its model in view
         const std::string eta = "#eta_{" + d.proxy + "}";
         pn.note = d.sineModel->name + ": " + sym + " = " + ModelLatex(*d.sineModel, "#phi_{#Lambda}-#phi_{p}^{*}") + ", in " +
-                  eta + " slices\n" + "tanh: " + sym + " = p_{0} + p_{1} tanh(p_{2} " + eta + ")\n" + pdgNote(d);
+                  eta + " slices\n" + "tanh: " + sym + " = p_{0} + p_{1} tanh(p_{2} " + eta + ")\n" +
+                  PocNoteWith(pdgNote(d), PocCombinedNote(d.combinedFrom));
         return pn;
     };
     auto fitEstimatePanel = [&](const PocReduxData& d, int which, int sys, int unit) {
@@ -7334,7 +7474,8 @@ void DrawPocRedux(TDirectory* fileRoot, const std::string& rootPath, const std::
 // selections compared.
 //   <Sel>/Masters/SpeciesVsRing/        x: species, series: ring definitions. A true aligned ring agrees everywhere:
 //                                       across species (Lambda and AntiLambda are independent samples; Both is their
-//                                       union) and across ring definitions (same Lambdas, very different fakes).
+//                                       union for the InPeak differences, and their fits combined for the fitted
+//                                       estimates) and across ring definitions (same Lambdas, very different fakes).
 //   <Sel>/Masters/SpeciesCombinationQA/ x: ring definitions, series: 1/2 (Lambda + AntiLambda) and 1/2 (Lambda - AntiLambda),
 //                                       disjoint samples, so 1/2 hypot errors. Topological fakes flip with alpha.
 //   Masters/DefaultVsAnalysisCuts/      x: species x ring definition, series: the selections; and Canvas_<Proxy>_Difference,
@@ -7531,6 +7672,12 @@ void DrawProofOfConcept(FileCache& cache, TDirectory* fileRoot, const std::strin
                         const std::vector<FamilyConfig>& families, const PocStyles& st) {
     const std::string centralityLabel = POC_CENTRALITY_TAG.substr(1); // "maxCent50", for the titles
     std::vector<PocCellSummary> allCells; // Every cell's summaries, for the master plots at the end
+    // Each single species' summaries and Redux values, keyed (selection, ring definition, family), one per proxy in
+    // PROXIES order: BothHyperons combines the first two species' instead of fitting its own histograms (T16). The
+    // families come species first, so they are in place when BothHyperons is reached
+    struct SpeciesFits { std::vector<PocSummaryData> summaries, freeSummaries; std::vector<PocReduxData> reduxes, freeReduxes; };
+    std::map<std::tuple<std::string, size_t, std::string>, SpeciesFits> speciesFits;
+    const std::vector<std::string> species = SingleSpeciesOf(families);
     for (const auto& sel : POC_SELECTIONS)
         for (const auto& fam : families)
             for (size_t def = 0; def <= LONGITUDINAL_RINGS.size(); ++def) { // 0 is the full ring, then LONGITUDINAL_RINGS
@@ -7541,6 +7688,10 @@ void DrawProofOfConcept(FileCache& cache, TDirectory* fileRoot, const std::strin
                     CountSkip("ProofOfConcept", "data file not run", sel.folder + "/" + famFolder);
                     continue;
                 }
+                const bool combined = (fam.dataSuffix == BOTH_SPECIES_SUFFIX); // Fits nothing of its own (T16)
+                if (combined)
+                    CountSkip("ProofOfConcept, AEE/RingVsPhiAEE and EtaFits", "both species: never fitted, the species' fits combined",
+                              sel.folder + "/" + famFolder);
 
                 std::vector<PocSummaryData> summaries; // One per proxy, drawn after the loop so their canvases sit together
                 std::vector<PocReduxData> reduxes;     // Likewise, for Redux/
@@ -7558,12 +7709,36 @@ void DrawProofOfConcept(FileCache& cache, TDirectory* fileRoot, const std::strin
                     DrawPocDifferential(cache, fileRoot, cell, st, "Centrality");
                     DrawPocDifferential(cache, fileRoot, cell, st, "ProxyPt");
                     DrawPocAeeMassMosaics(cache, fileRoot, cell, st, !gPocPerBinNominalOnly || isNominal);
-                    const PocSineModelFits sine = DrawPocAeeVsPhi(cache, fileRoot, cell, st, !gPocPerBinNominalOnly || isNominal);
-                    const PocEtaFitResults eta = DrawPocEtaFits(cache, fileRoot, cell, st);
+                    // Both species: no fit, so the summaries hold its own values that fit nothing, and empty fit slots
+                    PocSineModelFits sine;
+                    sine.freeFrequency.model = &kSineFreeModel;
+                    PocEtaFitResults eta;
+                    if (!combined) {
+                        sine = DrawPocAeeVsPhi(cache, fileRoot, cell, st, !gPocPerBinNominalOnly || isNominal);
+                        eta = DrawPocEtaFits(cache, fileRoot, cell, st);
+                    }
                     summaries.push_back(PocBuildSummary(cache, cell, st, sine.fixed, eta));
                     reduxes.push_back(PocBuildRedux(cache, cell, st, sine.fixed, eta));
                     freeSummaries.push_back(PocBuildSummary(cache, cell, st, sine.freeFrequency, eta));
                     freeReduxes.push_back(PocBuildRedux(cache, cell, st, sine.freeFrequency, eta));
+                }
+                if (combined) { // The fit slots from the first two species of the same selection and ring definition
+                    auto fitsOf = [&](size_t sp) -> const SpeciesFits* {
+                        if (sp >= species.size()) return nullptr;
+                        const auto it = speciesFits.find(std::make_tuple(sel.folder, def, species[sp]));
+                        return (it != speciesFits.end()) ? &it->second : nullptr;
+                    };
+                    const SpeciesFits* a = fitsOf(0);
+                    const SpeciesFits* b = fitsOf(1);
+                    const std::string from = (species.size() >= 2) ? species[0] + " and " + species[1] : "species'";
+                    for (size_t p = 0; p < PROXIES.size(); ++p) {
+                        PocCombineSummaryFits(summaries[p], a ? &a->summaries[p] : nullptr, b ? &b->summaries[p] : nullptr, from);
+                        PocCombineSummaryFits(freeSummaries[p], a ? &a->freeSummaries[p] : nullptr, b ? &b->freeSummaries[p] : nullptr, from);
+                        PocCombineReduxFits(reduxes[p], a ? &a->reduxes[p] : nullptr, b ? &b->reduxes[p] : nullptr, from);
+                        PocCombineReduxFits(freeReduxes[p], a ? &a->freeReduxes[p] : nullptr, b ? &b->freeReduxes[p] : nullptr, from);
+                    }
+                } else {
+                    speciesFits[std::make_tuple(sel.folder, def, fam.familyName)] = {summaries, freeSummaries, reduxes, freeReduxes};
                 }
                 const std::string rootPath = "ProofOfConcept/" + sel.folder + "/" + famFolder;
                 DrawPocSummaries(fileRoot, rootPath, summaries, cell.ringSym);
@@ -7625,6 +7800,10 @@ void DrawProofOfConcept(FileCache& cache, TDirectory* fileRoot, const std::strin
 // parameter canvas, Data - Mix. Jet beside Data - Rand. Jet, and a third curve on Canvas_EvenPartVsAbsEta. A random
 // direction leaves p0 odd in eta_Proxy, so Data - Rand. Jet keeps the data's even part whole (see the README,
 // "RandomJet/").
+// BothHyperons (T16) fits nothing: no SineFitQA/ or SineFitQA_Clean/ (Note27Checks/ and the fits' FreeFrequencyQA/
+// with them). Its plots 3 to 5, both twins, and their <Proxy>/FreeFrequencyQA/ twins take every p0, Delta p0 and C_0
+// combined from the first two species' (PocCombineSpecies), with a note on every pad; a combination has no chi2/ndf, so
+// the _PDG canvases lose their quality panels, and C_1 stays empty. EQD/'s sine column is plot 4's combined value.
 
 /// @brief The two systems as the story names them: the centrality-selected heavy-ion data, and the pp reference.
 const std::string STORY_SYSTEM[2] = {"OO", "pp"};
@@ -8191,7 +8370,7 @@ void DrawStoryP0VsP1(TDirectory* fileRoot, const std::string& dirPath, const std
 // comparison where there is one), full ring only, in this one place:
 //   CosineTerm/       Canvas_q1VsEta           q1 of the fit with the cosine, p0 + p1 sin(phi) + q1 cos(phi), per slice,
 //                                              with each sample's chi2 against q1 = 0. q1 = (3 pi/4 alpha)<n_rho> vanishes
-//                                              under east-west balance, and is expected zero in mixed events
+//                                              with the proxy sides balanced, and is expected zero in mixed events
 //                     Canvas_SideTermVsEta     p0 - c0, the main fit's constant minus the Fourier constant c0 of the fit
 //                                              with the cosine, against B q1/(2 - A_pop^2) (note 27, eq. fitconstant):
 //                                              the helicity efficiency's side term, which the main fit keeps out
@@ -8224,6 +8403,33 @@ struct Note27Slice {
     double ratio = 0., ratioError = 0.; // (<R> - c0)/p1, <R> the plain mean of the slice
 };
 
+/// @brief The first harmonics of a population over phi_AEE bins, A_pop = 2<sin phi_AEE> and B = 2<cos phi_AEE>, each
+///        with the error of a sample mean, 2 sigma(sin)/sqrt(N) and 2 sigma(cos)/sqrt(N), at the bin centres. Shared by
+///        Note27Checks/ (a slice's candidates) and TemplateCorrection/ (a cell's), so both read the same definition.
+struct PopulationHarmonics {
+    double nTotal = 0., aPop = 0., aPopError = 0., b = 0., bError = 0.;
+};
+
+PopulationHarmonics PopulationHarmonicsOf(const std::vector<ProfileFitBin>& bins) {
+    PopulationHarmonics out;
+    double sumSin = 0., sumCos = 0., sumSin2 = 0., sumCos2 = 0.;
+    for (const ProfileFitBin& bin : bins) {
+        const double sinX = std::sin(bin.x), cosX = std::cos(bin.x);
+        out.nTotal += bin.entries;
+        sumSin += bin.entries * sinX;
+        sumCos += bin.entries * cosX;
+        sumSin2 += bin.entries * sinX * sinX;
+        sumCos2 += bin.entries * cosX * cosX;
+    }
+    if (!(out.nTotal > 0.)) return out;
+    const double meanSin = sumSin / out.nTotal, meanCos = sumCos / out.nTotal;
+    out.aPop = 2. * meanSin;
+    out.aPopError = 2. * std::sqrt(std::max(0., sumSin2 / out.nTotal - meanSin * meanSin) / out.nTotal);
+    out.b = 2. * meanCos;
+    out.bError = 2. * std::sqrt(std::max(0., sumCos2 / out.nTotal - meanCos * meanCos) / out.nTotal);
+    return out;
+}
+
 /**
  * @brief Reads one slice's profile for Note27Checks/: the fit with the cosine (kSineCosineModel, in closed form), the
  *        measured response, the population's first harmonics, and the ratio of note 27, eq. tanhfromsine.
@@ -8255,24 +8461,19 @@ Note27Slice Note27SliceOf(const TProfile* prof, double k) {
     out.q1Error = std::sqrt(fit.cov[2][2]);
 
     // The population, the plain mean and the response, over the same bins
-    double nTotal = 0., sumSin = 0., sumCos = 0., sumSin2 = 0., sumCos2 = 0., sumR = 0., sumVariance = 0.;
+    const PopulationHarmonics population = PopulationHarmonicsOf(design.bins);
+    out.aPop = population.aPop;
+    out.aPopError = population.aPopError;
+    out.b = population.b;
+    out.bError = population.bError;
+    const double nTotal = population.nTotal;
+    double sumR = 0., sumVariance = 0.;
     for (const ProfileFitBin& bin : design.bins) {
-        const double sinX = std::sin(bin.x), cosX = std::cos(bin.x);
-        nTotal += bin.entries;
-        sumSin += bin.entries * sinX;
-        sumCos += bin.entries * cosX;
-        sumSin2 += bin.entries * sinX * sinX;
-        sumCos2 += bin.entries * cosX * cosX;
         sumR += bin.entries * bin.y;
         sumVariance += bin.variance;
     }
     const size_t nBins = design.bins.size();
     out.r0 = k * sumVariance / nBins;
-    const double meanSin = sumSin / nTotal, meanCos = sumCos / nTotal;
-    out.aPop = 2. * meanSin;
-    out.aPopError = 2. * std::sqrt(std::max(0., sumSin2 / nTotal - meanSin * meanSin) / nTotal);
-    out.b = 2. * meanCos;
-    out.bError = 2. * std::sqrt(std::max(0., sumCos2 / nTotal - meanCos * meanCos) / nTotal);
 
     // The ratio and its error: the bin means at fixed yields, then the yields
     const double plainMean = sumR / nTotal;
@@ -8610,7 +8811,7 @@ void DrawNote27Checks(TDirectory* fileRoot, const std::string& dirPath, const st
     }
     const std::string cosineDir = dirPath + "/CosineTerm";
     DrawPocAsymSeries(q1Series, xLo, xHi, "Canvas_q1VsEta",
-                      head + ": q_{1} of p_{0} + p_{1} sin(" + phiName + ") + q_{1} cos(" + phiName + "), zero under east-west balance",
+                      head + ": q_{1} of p_{0} + p_{1} sin(" + phiName + ") + q_{1} cos(" + phiName + "), zero with balanced proxy sides",
                       fileRoot, cosineDir, etaName, "q_{1}", true);
     DrawPocAsymSeries(sideSeries, xLo, xHi, "Canvas_SideTermVsEta",
                       head + ": p_{0} - c_{0}, the constant without the cosine minus with it, and B q_{1}/(2 - A_{pop}^{2}) (X)",
@@ -8750,11 +8951,6 @@ void DrawNote27Checks(TDirectory* fileRoot, const std::string& dirPath, const st
                   head + ": the intercepts of p_{0} against p_{1}, and their Data - " + controlName + " against plot 4", fileRoot, curveDir);
 }
 
-/// @brief What EQD/ takes from plots 4 and 4_1 of the story (single borrow), by value: each system's condensed Delta R_0.
-struct StorySineResult {
-    PocConstantFit deltaMixed[2], deltaInOut[2]; // [system]: in-peak Data - Mix. Jet (plot 4), InPeak - OutOfPeak (plot 4_1)
-};
-
 /// @brief What plots 3 to 5 of the story draw, for one sine model, [column][region: 0 InPeak, 1 OutOfPeak][twin] (the
 ///        data columns serve both twins). Never copied: the pointers point into its own summaries.
 struct StorySinePlots {
@@ -8765,32 +8961,126 @@ struct StorySinePlots {
     PocLineFit p0Lines[4][2][2];              // As p0: each sample's p0 = C_0 + C_1 p1 (invalid: none)
 };
 
+/// @brief One constant as the story draws it, by value: plain, PDG-scaled, and its chi2/ndf (missing where there is
+///        none: no degree of freedom, or the species combined).
+struct StoryConstant { ValErr plain = kPocMissing, pdg = kPocMissing, redChi2 = kPocMissing; };
+
+/// @brief A condensed constant as the story draws it (missing where absent or invalid).
+StoryConstant StoryConstantOf(const PocConstantFit* f) {
+    StoryConstant c;
+    if (!f || !f->valid) return c;
+    c.plain = {f->value, f->error};
+    c.pdg = {f->value, f->ScaledError()};
+    if (f->ndf > 0) c.redChi2 = {f->chi2 / f->ndf, 0.}; // No error bar: it is a fit quality
+    return c;
+}
+
+/// @brief One coefficient of a line p0 = C_0 + C_1 p1 as the story draws it, with the line's chi2/ndf.
+StoryConstant StoryLineConstantOf(const PocLineFit& line, bool slope) {
+    StoryConstant c;
+    if (!line.valid) return c;
+    const double value = slope ? line.c1 : line.c0, error = slope ? line.c1Error : line.c0Error;
+    c.plain = {value, error};
+    c.pdg = {value, line.PdgScale() * error};
+    c.redChi2 = {line.chi2 / line.ndf, 0.}; // valid implies ndf > 0
+    return c;
+}
+
+/// @brief Two species' constants combined (PocCombineSpecies), the plain and the PDG-scaled each with their own errors.
+///        A combination has no chi2/ndf of its own.
+StoryConstant StoryConstantCombined(const StoryConstant& a, const StoryConstant& b) {
+    return {PocCombineSpecies(a.plain, b.plain), PocCombineSpecies(a.pdg, b.pdg), kPocMissing};
+}
+
+/// @brief What plots 3 to 5 draw for one sine model, by value, indexed as StorySinePlots: each sample's p0 and the
+///        coefficients of its line p0 = C_0 + C_1 p1, and each system's Delta p0 of plots 4 and 4_1. For BothHyperons,
+///        the species' values combined (combinedFrom), with no slope C_1 (T16).
+struct StorySineValues {
+    StoryConstant p0[4][2][2], c0[4][2][2], c1[4][2][2];
+    StoryConstant deltaP0[2][2]; // [system][twin]: the in-peak Data - control (plot 4)
+    StoryConstant deltaInOut[2]; // [system]: the data's InPeak - OutOfPeak (plot 4_1)
+    std::string combinedFrom = "";
+};
+
+/// @brief The story's sine fits by value, for plots 3 to 5, EQD/ and BothHyperons' combination of the species: [model] 0
+///        the main sine (both twins), 1 the free-frequency QA (single borrow). Invalid where nothing was fitted.
+struct StorySineResult {
+    bool valid = false;
+    StorySineValues model[2];
+};
+
+/// @brief One model's values, from the pointers and lines DrawStorySineP0 gathered (missing where they are null or invalid).
+StorySineValues StorySineValuesOf(const StorySinePlots& sp) {
+    StorySineValues v;
+    for (int col = 0; col < 4; ++col)
+        for (int region = 0; region < 2; ++region)
+            for (int twin = 0; twin < 2; ++twin) {
+                v.p0[col][region][twin] = StoryConstantOf(sp.p0[col][region][twin]);
+                v.c0[col][region][twin] = StoryLineConstantOf(sp.p0Lines[col][region][twin], false);
+                v.c1[col][region][twin] = StoryLineConstantOf(sp.p0Lines[col][region][twin], true);
+            }
+    for (int g = 0; g < 2; ++g) {
+        for (int twin = 0; twin < 2; ++twin) v.deltaP0[g][twin] = StoryConstantOf(sp.deltaP0[g][twin]);
+        v.deltaInOut[g] = StoryConstantOf(sp.deltaInOut[g]);
+    }
+    return v;
+}
+
+/**
+ * @brief BothHyperons' plots 3 to 5 from the two species' (T16): every p0, Delta p0 and intercept C_0 combined
+ *        (PocCombineSpecies). The slopes C_1 stay empty, as agreed in the design (macro_design.md, section 17).
+ */
+StorySineResult StorySineCombined(const StorySineResult& a, const StorySineResult& b, const std::string& from) {
+    StorySineResult out;
+    out.valid = a.valid && b.valid;
+    for (int m = 0; m < 2; ++m) {
+        StorySineValues& v = out.model[m];
+        const StorySineValues& x = a.model[m];
+        const StorySineValues& y = b.model[m];
+        v.combinedFrom = from;
+        for (int col = 0; col < 4; ++col)
+            for (int region = 0; region < 2; ++region)
+                for (int twin = 0; twin < 2; ++twin) {
+                    v.p0[col][region][twin] = StoryConstantCombined(x.p0[col][region][twin], y.p0[col][region][twin]);
+                    v.c0[col][region][twin] = StoryConstantCombined(x.c0[col][region][twin], y.c0[col][region][twin]);
+                }
+        for (int g = 0; g < 2; ++g) {
+            for (int twin = 0; twin < 2; ++twin) v.deltaP0[g][twin] = StoryConstantCombined(x.deltaP0[g][twin], y.deltaP0[g][twin]);
+            v.deltaInOut[g] = StoryConstantCombined(x.deltaInOut[g], y.deltaInOut[g]);
+        }
+    }
+    return out;
+}
+
 /**
  * @brief Plots 3 to 5 of the story (see the block comment and DrawStorySineP0) for one sine model, from what
- *        DrawStorySineP0 condensed, into dirPath.
+ *        DrawStorySineP0 condensed or, for BothHyperons, from the species' values combined, into dirPath. A combination
+ *        has no chi2/ndf, so its _PDG canvases carry no quality panel.
  * @param model  The sine model: its name opens every title, and the model is written out in the notes.
  * @param nTwins 2 for both twins, 1 for the single-borrow one alone.
  */
 void DrawStorySinePlots(TDirectory* fileRoot, const std::string& dirPath, const PocCell& cell, const StoryStyles& ss,
-                        const StoryMassKey& key, const StorySinePlots& sp, const ProfileFitModel& model, int nTwins) {
+                        const StoryMassKey& key, const StorySineValues& sv, const ProfileFitModel& model, int nTwins) {
     const std::string phiName = "#phi_{#Lambda}-#phi_{p}^{*}";
     const std::string etaName = "#eta_{" + cell.proxy + "}";
     const std::string yTitle  = "<" + cell.ringSym + ">";
     const std::string sine = model.name; // "sine", or "free-frequency sine" for the QA
-    const std::string modelNote = "per " + etaName + " bin: " + yTitle + " = " + ModelLatex(model, phiName);
+    const std::string combinedNote = PocCombinedNote(sv.combinedFrom);
+    const bool combined = !sv.combinedFrom.empty();
+    const std::string modelNote = PocNoteWith("per " + etaName + " bin: " + yTitle + " = " + ModelLatex(model, phiName), combinedNote);
+    // A _PDG canvas: its PDG panel, and its quality panel unless the species are combined (no chi2/ndf of their own)
+    auto pdgCanvas = [combined](const PocPanel& pdgPanel, const PocPanel& qualityPanel) {
+        return combined ? std::vector<PocPanel>{pdgPanel} : std::vector<PocPanel>{pdgPanel, qualityPanel};
+    };
     for (int twin = 0; twin < nTwins; ++twin) {
         const bool resampled = (twin == 1);
         StoryColumns plain, pdg, redChi2;
         for (int col = 0; col < 4; ++col)
             for (int region = 0; region < 2; ++region) {
-                const PocConstantFit* f = sp.p0[col][region][twin];
-                if (!f || !f->valid) continue;
-                ValErr* plainRow = region ? plain.out : plain.in; // The region's slots on each canvas
-                ValErr* pdgRow   = region ? pdg.out : pdg.in;
-                ValErr* chi2Row  = region ? redChi2.out : redChi2.in;
-                plainRow[col] = {f->value, f->error};
-                pdgRow[col]   = {f->value, f->ScaledError()};
-                if (f->ndf > 0) chi2Row[col] = {f->chi2 / f->ndf, 0.}; // No error bar: it is a fit quality
+                const StoryConstant& c = sv.p0[col][region][twin];
+                (region ? plain.out : plain.in)[col] = c.plain; // The region's slots on each canvas
+                (region ? pdg.out : pdg.in)[col] = c.pdg;
+                (region ? redChi2.out : redChi2.in)[col] = c.redChi2;
             }
         const std::string suffix = resampled ? StoryTwinSuffix() : "";
         if (resampled && !plain.AnyMixed()) {
@@ -8806,7 +9096,7 @@ void DrawStorySinePlots(TDirectory* fileRoot, const std::string& dirPath, const 
         pdgPanel.note = modelNote + "\nPDG-error: #sigma #times #sqrt{#chi^{2}/ndf} where #chi^{2}/ndf > 1";
         PocPanel qualityPanel = StoryRegionsPanel(ss, key, redChi2, resampled, what + ": #chi^{2}/ndf of the constants", "#chi^{2}/ndf");
         qualityPanel.zeroLine = false;
-        DrawPocPanels({pdgPanel, qualityPanel}, "Canvas_3_SineP0R_PDG" + suffix,
+        DrawPocPanels(pdgCanvas(pdgPanel, qualityPanel), "Canvas_3_SineP0R_PDG" + suffix,
                       cell.head + ": " + sine + " p_{0} of every sample, PDG errors", fileRoot, dirPath, false, false);
         // InPeak - OutOfPeak of the condensed p0, per column, as plots 1 and 2 do with their means: the difference of
         // the two levels (disjoint candidates, so quadrature is exact). Plot 4_1 has the data's difference formed bin by
@@ -8826,14 +9116,12 @@ void DrawStorySinePlots(TDirectory* fileRoot, const std::string& dirPath, const 
         ValErr deltaPlain[2] = {kPocMissing, kPocMissing}, deltaPdg[2] = {kPocMissing, kPocMissing};
         ValErr deltaChi2[2] = {kPocMissing, kPocMissing};
         for (int g = 0; g < 2; ++g) {
-            const PocConstantFit* f = sp.deltaP0[g][twin];
-            if (!f || !f->valid) continue;
-            deltaPlain[g] = {f->value, f->error};
-            deltaPdg[g]   = {f->value, f->ScaledError()};
-            if (f->ndf > 0) deltaChi2[g] = {f->chi2 / f->ndf, 0.};
+            deltaPlain[g] = sv.deltaP0[g][twin].plain;
+            deltaPdg[g]   = sv.deltaP0[g][twin].pdg;
+            deltaChi2[g]  = sv.deltaP0[g][twin].redChi2;
         }
-        const std::string deltaNote = "#Deltap_{0} = p_{0}(Data) - p_{0}(" + ss.control + ") in each " + etaName + " bin\n" +
-                                      "both in " + key.peak;
+        const std::string deltaNote = PocNoteWith("#Deltap_{0} = p_{0}(Data) - p_{0}(" + ss.control + ") in each " + etaName +
+                                                  " bin\n" + "both in " + key.peak, combinedNote);
         PocPanel deltaPanel = StoryDeltaPanel(ss, deltaPlain, resampled, what + ": " + sine + " #Deltap_{0}, InPeak", "#Deltap_{0}");
         deltaPanel.note = deltaNote;
         DrawPocPanels({deltaPanel}, "Canvas_4_SineDeltaP0R" + suffix, cell.head + ": " + sine + " #Deltap_{0}, Data - " + ss.control,
@@ -8843,7 +9131,7 @@ void DrawStorySinePlots(TDirectory* fileRoot, const std::string& dirPath, const 
         PocPanel deltaQualityPanel = StoryDeltaPanel(ss, deltaChi2, resampled, what + ": #chi^{2}/ndf of the constants",
                                                      "#chi^{2}/ndf");
         deltaQualityPanel.zeroLine = false;
-        DrawPocPanels({deltaPdgPanel, deltaQualityPanel}, "Canvas_4_SineDeltaP0R_PDG" + suffix,
+        DrawPocPanels(pdgCanvas(deltaPdgPanel, deltaQualityPanel), "Canvas_4_SineDeltaP0R_PDG" + suffix,
                       cell.head + ": " + sine + " #Deltap_{0}, Data - " + ss.control + ", PDG errors", fileRoot, dirPath,
                       false, false);
 
@@ -8855,14 +9143,14 @@ void DrawStorySinePlots(TDirectory* fileRoot, const std::string& dirPath, const 
         std::fill_n(pairChi2, 4, kPocMissing);
         for (int g = 0; g < 2; ++g)
             for (int k = 0; k < 2; ++k) {
-                const PocConstantFit* f = k ? sp.deltaInOut[g] : sp.deltaP0[g][twin];
-                if (!f || !f->valid) continue;
-                pairPlain[2 * g + k] = {f->value, f->error};
-                pairPdg[2 * g + k]   = {f->value, f->ScaledError()};
-                if (f->ndf > 0) pairChi2[2 * g + k] = {f->chi2 / f->ndf, 0.};
+                const StoryConstant& c = k ? sv.deltaInOut[g] : sv.deltaP0[g][twin];
+                pairPlain[2 * g + k] = c.plain;
+                pairPdg[2 * g + k]   = c.pdg;
+                pairChi2[2 * g + k]  = c.redChi2;
             }
-        const std::string pairNote = "#Deltap_{0} in each " + etaName + " bin: Data - " + ss.control + " both in " + key.peak +
-                                     "\nInPeak - OutOfPeak: " + key.peak + " minus " + key.sideband;
+        const std::string pairNote = PocNoteWith("#Deltap_{0} in each " + etaName + " bin: Data - " + ss.control + " both in " +
+                                                 key.peak + "\nInPeak - OutOfPeak: " + key.peak + " minus " + key.sideband,
+                                                 combinedNote);
         PocPanel pairPanel = StoryDeltaInOutPanel(ss, pairPlain, resampled, what + ": " + sine + " #Deltap_{0}", "#Deltap_{0}");
         pairPanel.note = pairNote;
         DrawPocPanels({pairPanel}, "Canvas_4_1_SineDeltaP0R" + suffix,
@@ -8873,7 +9161,7 @@ void DrawStorySinePlots(TDirectory* fileRoot, const std::string& dirPath, const 
         PocPanel pairQualityPanel = StoryDeltaInOutPanel(ss, pairChi2, resampled, what + ": #chi^{2}/ndf of the constants",
                                                          "#chi^{2}/ndf");
         pairQualityPanel.zeroLine = false;
-        DrawPocPanels({pairPdgPanel, pairQualityPanel}, "Canvas_4_1_SineDeltaP0R_PDG" + suffix,
+        DrawPocPanels(pdgCanvas(pairPdgPanel, pairQualityPanel), "Canvas_4_1_SineDeltaP0R_PDG" + suffix,
                       cell.head + ": " + sine + " #Deltap_{0}, Data - " + ss.control + " and InPeak - OutOfPeak, PDG errors",
                       fileRoot, dirPath, false, false);
 
@@ -8882,28 +9170,32 @@ void DrawStorySinePlots(TDirectory* fileRoot, const std::string& dirPath, const 
         StoryColumns c0Plain, c1Plain, c0Pdg, c1Pdg, lineChi2;
         for (int col = 0; col < 4; ++col)
             for (int region = 0; region < 2; ++region) {
-                const PocLineFit& lineFit = sp.p0Lines[col][region][twin];
-                if (!lineFit.valid) continue;
-                const double scale = lineFit.PdgScale();
-                (region ? c0Plain.out : c0Plain.in)[col] = {lineFit.c0, lineFit.c0Error};
-                (region ? c1Plain.out : c1Plain.in)[col] = {lineFit.c1, lineFit.c1Error};
-                (region ? c0Pdg.out : c0Pdg.in)[col]     = {lineFit.c0, scale * lineFit.c0Error};
-                (region ? c1Pdg.out : c1Pdg.in)[col]     = {lineFit.c1, scale * lineFit.c1Error};
-                (region ? lineChi2.out : lineChi2.in)[col] = {lineFit.chi2 / lineFit.ndf, 0.}; // valid implies ndf > 0
+                const StoryConstant& c0 = sv.c0[col][region][twin];
+                const StoryConstant& c1 = sv.c1[col][region][twin];
+                (region ? c0Plain.out : c0Plain.in)[col] = c0.plain;
+                (region ? c1Plain.out : c1Plain.in)[col] = c1.plain;
+                (region ? c0Pdg.out : c0Pdg.in)[col]     = c0.pdg;
+                (region ? c1Pdg.out : c1Pdg.in)[col]     = c1.pdg;
+                (region ? lineChi2.out : lineChi2.in)[col] = c0.redChi2; // The line's
             }
-        const std::string lineNote = "per sample: p_{0} = C_{0} + C_{1} p_{1} over the " + etaName + " bins";
+        const std::string lineNote = PocNoteWith("per sample: p_{0} = C_{0} + C_{1} p_{1} over the " + etaName + " bins", combinedNote);
+        const std::string slopeNote = combined ? "C_{1}: not combined across the species" : "";
         PocPanel c0Panel = StoryRegionsPanel(ss, key, c0Plain, resampled, what + ": C_{0}, p_{0} at zero sine", "C_{0}");
         c0Panel.note = lineNote;
         PocPanel c1Panel = StoryRegionsPanel(ss, key, c1Plain, resampled, what + ": C_{1}, slope of p_{0} in p_{1}", "C_{1}");
+        c1Panel.note = slopeNote;
         DrawPocPanels({c0Panel, c1Panel}, "Canvas_5_SineInterceptR" + suffix,
                       cell.head + ": " + sine + " p_{0} = C_{0} + C_{1} p_{1} of every sample", fileRoot, dirPath, false, false);
         PocPanel c0PdgPanel = StoryRegionsPanel(ss, key, c0Pdg, resampled, what + ": C_{0}, PDG errors", "C_{0}");
         c0PdgPanel.note = lineNote + "\nPDG-error: #sigma #times #sqrt{#chi^{2}/ndf} where #chi^{2}/ndf > 1";
         PocPanel c1PdgPanel = StoryRegionsPanel(ss, key, c1Pdg, resampled, what + ": C_{1}, PDG errors", "C_{1}");
+        c1PdgPanel.note = slopeNote;
         PocPanel lineQualityPanel = StoryRegionsPanel(ss, key, lineChi2, resampled, what + ": #chi^{2}/ndf of the lines",
                                                       "#chi^{2}/ndf");
         lineQualityPanel.zeroLine = false;
-        DrawPocPanels({c0PdgPanel, c1PdgPanel, lineQualityPanel}, "Canvas_5_SineInterceptR_PDG" + suffix,
+        std::vector<PocPanel> linePanels = {c0PdgPanel, c1PdgPanel};
+        if (!combined) linePanels.push_back(lineQualityPanel);
+        DrawPocPanels(linePanels, "Canvas_5_SineInterceptR_PDG" + suffix,
                       cell.head + ": " + sine + " p_{0} = C_{0} + C_{1} p_{1} of every sample, PDG errors", fileRoot, dirPath,
                       false, false);
     }
@@ -8913,7 +9205,8 @@ void DrawStorySinePlots(TDirectory* fileRoot, const std::string& dirPath, const 
  * @brief Plots 3, 4 and 5 of the story (see the block comment): the sine p0 of every sample, condensed over the
  *        eta_Proxy bins; the in-peak Data - control difference of p0 (the control: Mix. Jet, or Rand. Jet in RandomJet/),
  *        formed bin by bin and then condensed; and each sample's line p0 = C_0 + C_1 p1 over the same bins. The sine is
- *        the main fit, p0 + p1 sin(phi_AEE) (kSineModel); the plots themselves are drawn by DrawStorySinePlots.
+ *        the main fit, p0 + p1 sin(phi_AEE) (kSineModel); the plots themselves are drawn by DrawStorySineSet, from the
+ *        values returned here.
  *
  * Plot 4 subtracts before condensing: the eta dependence that p0 keeps, much the same in the data and in its mixed
  * events, cancels bin by bin, so the constant fitted to the differences has a far smaller chi2/ndf than the levels'
@@ -8940,12 +9233,12 @@ void DrawStorySinePlots(TDirectory* fileRoot, const std::string& dirPath, const 
  * @param keys          The mass windows' names, [system]: the story's canvases carry every column, so OO's name them.
  * @param writePerSlice SineFitQA/<System>/PerSlice/, its FreeFrequencyQA/PerSlice/ and SineFitQA_Clean/<System>/PerSlice/,
  *                      one canvas per shown slice.
- * @return The single-borrow Delta R_0 of each system, for EQD/.
+ * @return Every constant of plots 3 to 5, by value, for DrawStorySineSet, EQD/ and BothHyperons' combination; invalid
+ *         where nothing was fitted.
  */
 StorySineResult DrawStorySineP0(FileCache& cache, TDirectory* fileRoot, const PocCell (&cells)[2], const StoryStyles& ss,
                                 const StoryMassKey (&keys)[2], bool writePerSlice) {
     StorySineResult result;
-    const StoryMassKey& key = keys[0];
     const PocCell& cell = cells[0];
     TProfile2D* ref = PocFetchAeeEtaMap(cache, cell.dataFile, cell.proxy);
     if (!ref) return result; // Counted by the fetch
@@ -9251,16 +9544,20 @@ StorySineResult DrawStorySineP0(FileCache& cache, TDirectory* fileRoot, const Po
         cleanDeltaPanel.note = "PDG-error: #sigma #times #sqrt{#chi^{2}/ndf} where #chi^{2}/ndf > 1";
         DrawPocPanels({cleanDeltaPanel}, "Canvas_DeltaR0", cell.head + ", " + STORY_SYSTEM[g] + ": sine #DeltaR_{0}", fileRoot,
                       cell.dirPath + "/SineFitQA_Clean/" + STORY_SYSTEM[g], false, false);
-        // For EQD/, by value: the condensed fits live in summaries, local to this function
-        if (mainFit.deltaP0[g][0]) result.deltaMixed[g] = *mainFit.deltaP0[g][0];
-        if (mainFit.deltaInOut[g]) result.deltaInOut[g] = *mainFit.deltaInOut[g];
     }
     delete ref;
-
-    // Plots 3 to 5: the main fit in both twins, and the free-frequency one, single borrow, in <Proxy>/FreeFrequencyQA/
-    DrawStorySinePlots(fileRoot, cell.dirPath, cell, ss, key, plots[0], *models[0], 2);
-    DrawStorySinePlots(fileRoot, cell.dirPath + "/FreeFrequencyQA", cell, ss, key, plots[1], *models[1], 1);
+    // By value: the condensed fits live in summaries, local to this function
+    result.valid = true;
+    for (int m = 0; m < 2; ++m) result.model[m] = StorySineValuesOf(plots[m]);
     return result;
+}
+
+/// @brief Plots 3 to 5: the main sine in both twins into the proxy's folder, and the free-frequency one, single borrow,
+///        into its FreeFrequencyQA/.
+void DrawStorySineSet(TDirectory* fileRoot, const PocCell& cell, const StoryStyles& ss, const StoryMassKey& key,
+                      const StorySineResult& sine) {
+    DrawStorySinePlots(fileRoot, cell.dirPath, cell, ss, key, sine.model[0], kSineModel, 2);
+    DrawStorySinePlots(fileRoot, cell.dirPath + "/FreeFrequencyQA", cell, ss, key, sine.model[1], kSineFreeModel, 1);
 }
 
 // ===============================
@@ -9305,7 +9602,7 @@ void DrawEqd(TDirectory* fileRoot, const std::string& dirPath, const PocCell& ce
     const std::string sym = "<" + cell.ringSym + ">";
     const std::string token = ring ? ring->shortName : "R"; // The ring in the canvas names
     const int first = ring ? 5 : 1; // A longitudinal set continues the full ring's numbering (1 to 4)
-    const double kLeftMargin = 0.07; // The main canvases': half the default, for slides
+    const PocPanelLook slideLook = PocSlideLook(); // The summaries' look; plot 9 takes it too, and plots 1 and 2 its margin
 
     // Plots 1 and 2 (5 and 6): each system's data and mixed events in both regions. For the full ring zero is not forced
     // into the frame, which zooms onto the points: it is no reference there, since every level carries the acceptance
@@ -9314,7 +9611,7 @@ void DrawEqd(TDirectory* fileRoot, const std::string& dirPath, const PocCell& ce
         PocPanel pn = StoryRegionsPanel(ss, keys[g], integrated.means, false,
                                         cell.proxy + ", " + StorySystemText(g) + ": integrated " + sym, sym, {2 * g, 2 * g + 1});
         pn.zeroLine = (ring != nullptr);
-        pn.look.leftMargin = kLeftMargin;
+        pn.look.leftMargin = slideLook.leftMargin;
         DrawPocPanels({pn}, "Canvas_" + std::to_string(first + g) + "_Integrated" + token + "_" + STORY_SYSTEM[g],
                       cell.head + ", " + STORY_SYSTEM[g] + ": integrated " + sym, fileRoot, dirPath, false, false);
     }
@@ -9330,20 +9627,11 @@ void DrawEqd(TDirectory* fileRoot, const std::string& dirPath, const PocCell& ce
         const ValErr& dataIn = integrated.means.in[2 * g];
         estimate[g][0] = PocDiff(dataIn, integrated.means.out[2 * g]);    // Disjoint regions: quadrature is exact
         estimate[g][1] = PocDiff(dataIn, integrated.means.in[2 * g + 1]); // Same Lambdas: quadrature over-covers (accepted)
-        estimate[g][2] = kPocMissing;
-        if (sine && sine->deltaMixed[g].valid) // As on plot 4's _PDG canvas
-            estimate[g][2] = {sine->deltaMixed[g].value, sine->deltaMixed[g].ScaledError()};
+        estimate[g][2] = sine ? sine->model[0].deltaP0[g][0].pdg : kPocMissing; // As on plot 4's _PDG canvas
     }
-    // The summaries' look, sized for slides; plot 9 takes it too
-    PocPanelLook slideLook;
-    slideLook.labelSize = 0.11;
-    slideLook.yTitleSize = 0.08;
-    slideLook.titleSize = 0.07;
-    slideLook.leftMargin = kLeftMargin;
-    slideLook.keyTopLeft = true;
-    slideLook.noteBottomRight = true;
-    slideLook.keyRows = 2;
-    const std::string sineNote = sine ? "Sine fits: PDG-scaled error (#times #sqrt{#chi^{2}/ndf}, if #chi^{2}/ndf > 1)" : "";
+    const std::string sineNote = sine ? PocNoteWith("Sine fits: PDG-scaled error (#times #sqrt{#chi^{2}/ndf}, if #chi^{2}/ndf > 1)",
+                                                    PocCombinedNote(sine->model[0].combinedFrom))
+                                      : "";
     // One summary panel: a column per estimate, OO on the left of each and pp on the right. Without pp, its slots stay
     // empty (DrawPocPanels keeps their place) and its values only shape the frame. The key tells the systems apart by a
     // plain circle, filled for OO and open for pp, whatever each estimate's own shape; without pp it lists OO alone, but
@@ -9448,6 +9736,10 @@ void DrawEqd(TDirectory* fileRoot, const std::string& dirPath, const PocCell& ce
  */
 void DrawStreamlinedStory(FileCache& cache, TDirectory* fileRoot, const std::string& consumerDir, const std::string& ppRefDir,
                           const std::vector<FamilyConfig>& families, const std::map<std::string, StoryStyles>& stylesByControl) {
+    // Each single species' sine fits, keyed (selection, family, proxy): BothHyperons combines the first two species'
+    // instead of fitting its own histograms (T16). The families come species first
+    const std::vector<std::string> species = SingleSpeciesOf(families);
+    std::map<std::tuple<std::string, std::string, std::string>, StorySineResult> speciesSines;
     const LongitudinalRing* ringZ = nullptr;
     for (const auto& lr : LONGITUDINAL_RINGS)
         if (lr.name == STORY_LONG_RING) ringZ = &lr;
@@ -9522,8 +9814,25 @@ void DrawStreamlinedStory(FileCache& cache, TDirectory* fileRoot, const std::str
                 if (hasLong) integratedLong = DrawStoryIntegrated(cache, fileRoot, longitudinal, "2_Integrated" + ringZ->shortName, ss, key);
                 const std::string eqdDir = EQD_DIR + "/" + fam.familyName + "/" + proxy;
                 if (hasFull) {
-                    const bool isNominal = isNominalSelection && proxy == POC_NOMINAL_PROXY;
-                    const StorySineResult sine = DrawStorySineP0(cache, fileRoot, full, ss, keys, !gPocPerBinNominalOnly || isNominal);
+                    StorySineResult sine;
+                    if (fam.dataSuffix == BOTH_SPECIES_SUFFIX) { // No SineFitQA/: plots 3 to 5 from the species' fits (T16)
+                        CountSkip("StreamlinedStory, SineFitQA/ and SineFitQA_Clean/", "both species: never fitted, the species' fits combined",
+                                  dirPath);
+                        auto sineOf = [&](size_t sp) -> const StorySineResult* {
+                            if (sp >= species.size()) return nullptr;
+                            const auto it = speciesSines.find(std::make_tuple(sel.folder, species[sp], proxy));
+                            return (it != speciesSines.end()) ? &it->second : nullptr;
+                        };
+                        const StorySineResult* a = sineOf(0);
+                        const StorySineResult* b = sineOf(1);
+                        if (a && b) sine = StorySineCombined(*a, *b, species[0] + " and " + species[1]);
+                        if (!sine.valid) CountSkip("StreamlinedStory, plots 3 to 5", "both species: a species' sine fits are missing", dirPath);
+                    } else {
+                        const bool isNominal = isNominalSelection && proxy == POC_NOMINAL_PROXY;
+                        sine = DrawStorySineP0(cache, fileRoot, full, ss, keys, !gPocPerBinNominalOnly || isNominal);
+                        speciesSines[std::make_tuple(sel.folder, fam.familyName, proxy)] = sine;
+                    }
+                    if (sine.valid) DrawStorySineSet(fileRoot, full[0], ss, key, sine);
                     // EQD/: the Default selection's full ring, from the numbers just drawn
                     if (isDefault) DrawEqd(fileRoot, eqdDir, full[0], ss, keys, integrated, &sine);
                 }
@@ -10414,6 +10723,3683 @@ void DrawK0sRejection(FileCache& cache, TDirectory* fileRoot, const std::string&
     }
 }
 
+// ===============================
+// TemplateCorrection: note 29's template correction, from the consumer's TemplateInputs/
+// ===============================
+// Layout: TemplateCorrection/<Step>/<System>/<Species>/<Proxy>/, with <System> the story's (STORY_SYSTEM: OO, the
+// centrality-selected files of consumerDir, and pp, those of ppRefDir) and <Species> the single-species families: the
+// template is never built for both at once, as their sines cancel in one fit (note 29, T16). Every canvas here compares
+// several consumer outputs or computes something from them; no consumer object is redrawn as it is. Gradation/ and
+// Redux/ alone put both systems on each canvas: <Step>/<Species>/<Proxy>/, and <Step>/Combined/<Proxy>/ for the species
+// combined.
+//
+// The engine. LoadTemplateSide reads TemplateInputs/<Proxy>/hnLambdaSide or hnPairSide into dense arrays (TemplateSide),
+// per mass region and cell k = (eta_Lambda, pT_Lambda, u_Lambda, Delta R_own/R, z_vtx), the cell axes optionally merged.
+// EvaluateTemplate then evaluates note 29's eq. exacttemplate for any pair side: the data's own, a reference's own, or
+// the analytic one of a uniform relative azimuth, where gamma is C averaged over the cell's (eta_Lambda, eta_Proxy)
+// rectangle (CBarTableFor) and sigma is 0. In moment sums,
+//   T(s, b) = Sum_k [W_cos,k(s) S_C,k(b) + W_sin,k(s) S_S,k(b)] / N_k  /  Sum_k n_k(s) N_k(b) / N_k,
+// with N_k(b), S_C,k(b) and S_S,k(b) the Lambda side's counts and channel sums per phi_AEE bin b, N_k their total, and
+// n_k(s), W_cos,k(s) and W_sin,k(s) the pair side's counts and cos(chi), sin(chi) sums per eta_Proxy bin s. The
+// denominator is the count the factorization predicts in (s, b), and the two terms of the numerator are the template's
+// azimuthal and polar parts.
+//
+//   Inputs/          the two THnSparse made readable, and the identities they must satisfy
+//     Occupancy/       Canvas_CellCounts          log10 of each cell's candidates (Lambda side, solid; pair side per
+//                                                 eta_Proxy bin, dashed), per mass region, with the self-term K/N (T37:
+//                                                 populated cells over candidates) and the smallest cell in the note, and
+//                                                 the candidates outside every cell axis by axis (a flow is a bug: warned)
+//                      Canvas_CountsVs<Axis>      the candidates along each cell axis
+//     LambdaSide/      Canvas_PopulationVsPhiAEE  N(b)/N over every cell, per mass region
+//                      Canvas_AzimuthalChannelVsPhiAEE, Canvas_PolarChannelVsPhiAEE  <C>(b) and <S>(b), the fake vector
+//                      PerAxis/Canvas_AzimuthalChannelBy<Axis>  <C>(b) per bin (or group of bins) of each cell axis, peak
+//                      LeakVsCellAxes/Canvas_<Parameter>Vs<Axis>  per bin of each cell axis: p0 and p1 of the sine fit of
+//                                                 <C>(phi_AEE), the plain mean of S, and the population's A_pop and B,
+//                                                 every error from the region's variances (TemplatePooledVariance)
+//                      Map_SineAmplitude          p1 of <C>(phi_AEE) over (eta_Lambda, pT_Lambda), peak
+//     PairSide/        Canvas_CountsVsEtaProxy, Canvas_CosChiVsEtaProxy, Canvas_SinChiVsEtaProxy  per mass region
+//                      Canvas_CosChiVsEtaProxyByDeltaR  <cos chi> per Delta R_own/R bin, peak
+//                      Map_Counts, Map_CosChi, Map_SinChi, Map_CBar, Map_CosChiMinusCBar  over (eta_Lambda, eta_Proxy),
+//                                                 peak: what the own jet carries beyond a uniform relative azimuth
+//     Closures/        Canvas_Identities          what must hold exactly, and by how much it does (also in the log)
+//                      References/Canvas_CosChiVsEtaProxy  <cos chi> of the data and every reference, beside the uniform
+//                                                 azimuth on the data's cells (T10)
+//                      References/<Ref>/Map_CosChiPull, Map_SinChiPull  for Rand. and the rotated jet, whose relative
+//                                                 azimuth is uniform: (<cos chi> - CBar)/sigma and <sin chi>/sigma
+//                      References/<Ref>/Map_CosChiMinusCBar  for Mix., whose azimuth is uniform only at first order
+//     SelfProxy/       Canvas_ClassFractions, Canvas_RingByClass, Canvas_RingOddPartByClass  the candidate's daughters
+//                                                 in its proxy (T13): classes per proxy side and mass region, and the
+//                                                 odd part 1/2 [<R>(eta > 0) - <R>(eta < 0)] whose sign flip is the
+//                                                 failure mode's signature
+// The two-channel residual (TemplateChecks/<Proxy>/hTwoChannelResidual) is a line in the log per file and proxy.
+
+/// @brief The top folder of the template correction, beside ProofOfConcept/.
+const std::string TEMPLATE_DIR = "TemplateCorrection";
+/// @brief The consumer's folder of the template's two sides and of the AEE profile's two parts, one subfolder per proxy.
+const std::string TEMPLATE_INPUTS_DIR_IN_FILE = "TemplateInputs/";
+/// @brief The AEE profile the template predicts, below FakePolDrivers/PhiAEE/<Proxy>/ (booked with doFakePolDiagnosticsQA
+///        or doTemplateInputsQA, never copied).
+const std::string TEMPLATE_AEE_PROFILE = "p3dRingObservableVsPhiAEEVsProxyEtaVsMassRegion";
+
+/// @brief The cell axes of both THnSparse, in the cells' order, by the names the consumer gives them (a THnSparse axis
+///        named "x" at booking reads "axis<i>-x"): eta_Lambda, pT_Lambda, the Lambda's phase in a TPC sector,
+///        Delta R_own/R and z_vtx. z_vtx is one bin but in its refinement wagon (T68), and absent from older files, where
+///        it reads as one bin.
+const std::array<std::string, 5> TEMPLATE_CELL_AXES = {"etaLambda", "ptLambda", "phiLambdaPhase", "deltaROwnOverR", "Zvtx"};
+constexpr int kTplEtaLambda = 0, kTplPtLambda = 1, kTplPhiLambda = 2, kTplDeltaR = 3, kTplZVtx = 4, kTplNCellAxes = 5;
+/// @brief The moment axis: counts, then the two channels C and S (Lambda side) or cos(chi) and sin(chi) (pair side).
+constexpr int kTplNMoments = 3;
+/// @brief The two mass regions, as region indices: the consumer's region bin - 1 (kPocRegionSideband, kPocRegionPeak).
+constexpr int kTplNRegions = 2;
+constexpr int kTplSideband = kPocRegionSideband - 1, kTplPeak = kPocRegionPeak - 1;
+
+/// @brief At most this many curves per canvas: neighbouring bins of a finer axis are grouped.
+constexpr int kTemplateMaxCurves = 6;
+/// @brief A cell below this many candidates counts as small in the self-term's note (note 29, T37).
+constexpr double kTemplateSmallCell = 1e3;
+
+/// @brief The looks of TemplateCorrection/, from the macro's own configs (TemplateStylesOf): the mass regions' (as in the
+///        story's mass-region canvases), each sample's sysVariations colour, the template's, and the uniform relative
+///        azimuth's.
+struct TemplateStyles {
+    VariationConfig region[kTplNRegions]; // [region index]: OutOfPeak (sideband), InPeak (peak)
+    VariationConfig data, mixed, mixedResampled, random, rotated, uniform;
+    VariationConfig tmpl, difference;     // The template, and Data - template
+    VariationConfig dataAzimuthal, dataPolar, tmplPolar, differenceAzimuthal; // The AEE profile's two parts (Channels/)
+    VariationConfig ringShare;
+};
+
+/// @brief The files of one (system, species): the data and its references, through PocMakeCell, so they are the story's
+///        own (empty: no pp reference requested).
+struct TemplateFiles {
+    std::string data, mixed, mixedResampled, random, rotated;
+};
+
+TemplateFiles TemplateFilesOf(const std::string& consumerDir, const std::string& ppRefDir, const FamilyConfig& fam, int system) {
+    const PocSelection& nominal = POC_SELECTIONS.front(); // The Default event selection
+    const PocCell mixed     = PocMakeCell(consumerDir, ppRefDir, nominal, fam, nullptr);
+    const PocCell resampled = PocMakeCell(consumerDir, ppRefDir, nominal, fam, nullptr, MIXED_RESAMPLES_TAG);
+    const PocCell random    = PocMakeCell(consumerDir, ppRefDir, {nominal.folder, nominal.tag, POC_RANDJET_TAG}, fam, nullptr);
+    const PocCell rotated   = PocMakeCell(consumerDir, ppRefDir, {nominal.folder, nominal.tag, POC_ROTJET_TAG}, fam, nullptr);
+    const bool oo = (system == 0);
+    return {oo ? mixed.dataFile : mixed.ppFile, oo ? mixed.mixedFile : mixed.ppMixedFile,
+            oo ? resampled.mixedFile : resampled.ppMixedFile, oo ? random.mixedFile : random.ppMixedFile,
+            oo ? rotated.mixedFile : rotated.ppMixedFile};
+}
+
+/// @brief The index of an axis of a THnBase by the consumer's name for it ("axis<i>-<name>"), or -1.
+int TemplateAxisIndex(const THnBase* h, const std::string& name) {
+    const std::string tail = "-" + name;
+    for (int i = 0; i < h->GetNdimensions(); ++i) {
+        const std::string axisName = h->GetAxis(i)->GetName();
+        if (axisName == name) return i;
+        if (axisName.size() > tail.size() && axisName.compare(axisName.size() - tail.size(), tail.size(), tail) == 0) return i;
+    }
+    return -1;
+}
+
+/**
+ * @brief How one cell axis is binned in the cells: each of the file's bins (toCellBin[i] for bin i + 1) to a cell bin
+ *        (0 to nCellBins - 1), or -1 to leave it out. Empty: the file's own bins. Merging builds coarser cells in the same
+ *        pass over the sparse (the refinement and near/far tests), and a map that is not contiguous folds (a sector
+ *        phase from an absolute azimuth).
+ */
+struct TemplateAxisMerge {
+    std::vector<int> toCellBin;
+    int nCellBins = 0;
+};
+using TemplateMerge = std::array<TemplateAxisMerge, kTplNCellAxes>;
+
+/// @brief Neighbouring bins in groups of groupSize, in order (the last group takes what is left).
+TemplateAxisMerge TemplateMergeInGroups(int nBins, int groupSize) {
+    TemplateAxisMerge m;
+    groupSize = std::max(1, groupSize);
+    for (int i = 0; i < nBins; ++i) m.toCellBin.push_back(i / groupSize);
+    m.nCellBins = (nBins + groupSize - 1) / groupSize;
+    return m;
+}
+
+/**
+ * @brief One side of the template, read off its THnSparse into dense arrays (LoadTemplateSide): per mass region, cell and
+ *        bin of the side's own axis (phi_AEE on the Lambda side, eta_Proxy on the pair side), the sums of the three
+ *        moments and their Sumw2. Moment 0 counts the candidates (its Sumw2 is the count again); moments 1 and 2 sum the
+ *        channels C and S (Lambda side) or cos(chi) and sin(chi) (pair side), and their Sumw2 the squares, from which
+ *        every mean's standard error follows.
+ */
+struct TemplateSide {
+    bool valid = false;
+    std::array<int, kTplNCellAxes> nCellBins{};
+    std::array<std::vector<double>, kTplNCellAxes> cellEdges; // The cell bins' edges; empty for a map that is not contiguous
+    std::array<std::string, kTplNCellAxes> cellTitles;       // The consumer's axis titles
+    std::vector<double> ownEdges;
+    std::string ownTitle;
+    int nOwn = 0, nCells = 0;
+    std::array<std::vector<double>, kTplNMoments> sum, sumW2; // [(region * nCells + cell) * nOwn + own]
+    double flowCounts = 0.;  // Candidates (moment 0) in a flow of any axis, or in a bin a merge leaves out
+    std::array<double, kTplNCellAxes + 1> flowsByAxis{}; // Candidates in a flow of each cell axis, then of the own axis (one in two flows counts twice)
+    Long64_t filledBins = 0; // The THnSparse's filled bins (every bin, for a dense THn)
+
+    size_t Index(int region, int cell, int own) const { return (static_cast<size_t>(region) * nCells + cell) * nOwn + own; }
+    /// The cell of its cell bins, and back
+    int CellOf(const std::array<int, kTplNCellAxes>& cellBins) const {
+        int cell = 0;
+        for (int a = 0; a < kTplNCellAxes; ++a) cell = cell * nCellBins[a] + cellBins[a];
+        return cell;
+    }
+    std::array<int, kTplNCellAxes> BinsOf(int cell) const {
+        std::array<int, kTplNCellAxes> cellBins{};
+        for (int a = kTplNCellAxes - 1; a >= 0; --a) {
+            cellBins[a] = cell % nCellBins[a];
+            cell /= nCellBins[a];
+        }
+        return cellBins;
+    }
+    /// A cell's candidates over every own bin
+    double CellCount(int region, int cell) const {
+        double n = 0.;
+        for (int o = 0; o < nOwn; ++o) n += sum[0][Index(region, cell, o)];
+        return n;
+    }
+};
+
+/// @brief The edges of merged cell bins (toCellBin: TemplateAxisMerge's map), where each cell bin is one run of the
+///        original bins, in order and with none left out; empty for any other map (a fold), or without original edges.
+std::vector<double> TemplateMergedEdges(const std::vector<double>& edges, const std::vector<int>& toCellBin, int nCellBins) {
+    std::vector<double> cellEdges;
+    if (edges.size() != toCellBin.size() + 1 || toCellBin.empty()) return cellEdges;
+    for (size_t i = 0; i < toCellBin.size(); ++i) {
+        const int step = toCellBin[i] - (i ? toCellBin[i - 1] : 0);
+        if (toCellBin[i] < 0 || (i ? (step != 0 && step != 1) : (toCellBin[i] != 0))) return {};
+        if (i == 0 || step == 1) cellEdges.push_back(edges[i]);
+    }
+    if (toCellBin.back() != nCellBins - 1) return {};
+    cellEdges.push_back(edges.back());
+    return cellEdges;
+}
+
+/// @brief True when two sides share their cells edge by edge: a pair side is only ever combined with its own cells.
+bool TemplateSameCells(const TemplateSide& a, const TemplateSide& b) {
+    return a.nCellBins == b.nCellBins && a.cellEdges == b.cellEdges;
+}
+
+/**
+ * @brief Reads TemplateInputs/<Proxy>/hnLambdaSide (lambdaSide) or hnPairSide of one file into a TemplateSide, in one
+ *        pass over its filled bins, with the cell axes binned by merge (the file's own bins where a map is empty).
+ *        Axes are found by name, so the booking order does not matter; a sparse without every axis is refused with a
+ *        warning. The sparse is read, never cloned (FetchClone detaches from a directory, which a THnBase has not), and
+ *        freed at once: the 36-bin refinement's is the largest object of any consumer file.
+ * @return False for an absent file or object (counted) or an unusable one (warned).
+ */
+bool LoadTemplateSide(FileCache& cache, const std::string& file, const std::string& proxy, bool lambdaSide, TemplateSide& side,
+                      const TemplateMerge& merge = {}) {
+    side = TemplateSide{};
+    TFile* f = cache.Open(file, false);
+    if (!f) return false; // Absent config: only counted
+    const std::string object = TEMPLATE_INPUTS_DIR_IN_FILE + proxy + (lambdaSide ? "/hnLambdaSide" : "/hnPairSide");
+    std::unique_ptr<TObject> owner(f->Get((TASK_DIR_IN_FILE + object).c_str())); // A THnBase read from a file is the reader's
+    const THnBase* h = dynamic_cast<const THnBase*>(owner.get());
+    if (!h) {
+        if (owner && owner->InheritsFrom(TH1::Class())) owner.release(); // A histogram belongs to its directory
+        CountSkip(object, "object absent (optional)", file); // Behind doTemplateInputsQA, and never booked for both species
+        return false;
+    }
+    std::array<int, kTplNCellAxes> cellAxis{};
+    for (int a = 0; a < kTplNCellAxes; ++a) cellAxis[a] = TemplateAxisIndex(h, TEMPLATE_CELL_AXES[a]);
+    const int ownAxis    = TemplateAxisIndex(h, lambdaSide ? "phiAEE" : "etaProxy");
+    const int regionAxis = TemplateAxisIndex(h, "massRegion");
+    const int momentAxis = TemplateAxisIndex(h, "moment");
+    // z_vtx may be absent (files before T68): then a single bin, read at file bin 1
+    const bool missingAxis = std::any_of(cellAxis.begin(), cellAxis.end() - 1, [](int i) { return i < 0; });
+    if (missingAxis || ownAxis < 0 || regionAxis < 0 || momentAxis < 0 ||
+        h->GetAxis(regionAxis)->GetNbins() != kTplNRegions || h->GetAxis(momentAxis)->GetNbins() != kTplNMoments) {
+        WarnSkip(object, "axes not as the consumer books them (names, two mass regions, three moments)", file);
+        return false;
+    }
+
+    // The cell binning: the file's bins, or the merge's. A cell axis gets edges where each cell bin is one run of the
+    // file's bins, in order and with none left out; any other map (a fold) leaves them empty
+    std::array<std::vector<int>, kTplNCellAxes> toCellBin;
+    for (int a = 0; a < kTplNCellAxes; ++a) {
+        if (cellAxis[a] < 0) { // An absent z_vtx: one bin, no edges (nothing to draw along it)
+            toCellBin[a] = {0};
+            side.nCellBins[a] = 1;
+            continue;
+        }
+        const TAxis* ax = h->GetAxis(cellAxis[a]);
+        const int nFileBins = ax->GetNbins();
+        side.cellTitles[a] = ax->GetTitle();
+        if (merge[a].toCellBin.empty()) {
+            for (int i = 0; i < nFileBins; ++i) toCellBin[a].push_back(i);
+            side.nCellBins[a] = nFileBins;
+        } else if (static_cast<int>(merge[a].toCellBin.size()) == nFileBins) {
+            toCellBin[a] = merge[a].toCellBin;
+            side.nCellBins[a] = merge[a].nCellBins;
+        } else {
+            WarnSkip(object, "a cell merge does not match the axis " + TEMPLATE_CELL_AXES[a], file);
+            return false;
+        }
+        side.cellEdges[a] = TemplateMergedEdges(PocEdgesOf(ax), toCellBin[a], side.nCellBins[a]);
+    }
+    const TAxis* own = h->GetAxis(ownAxis);
+    side.ownEdges = PocEdgesOf(own);
+    side.ownTitle = own->GetTitle();
+    side.nOwn = own->GetNbins();
+    side.nCells = 1;
+    for (int a = 0; a < kTplNCellAxes; ++a) side.nCells *= side.nCellBins[a];
+    const size_t nValues = static_cast<size_t>(kTplNRegions) * side.nCells * side.nOwn;
+    for (int m = 0; m < kTplNMoments; ++m) {
+        side.sum[m].assign(nValues, 0.);
+        side.sumW2[m].assign(nValues, 0.);
+    }
+
+    // One pass over the filled bins: coordinates are 1-based, 0 and n + 1 the flows
+    std::vector<Int_t> coord(h->GetNdimensions());
+    side.filledBins = h->GetNbins();
+    for (Long64_t i = 0; i < side.filledBins; ++i) {
+        const double content = h->GetBinContent(i, coord.data());
+        const double error2 = h->GetBinError2(i);
+        if (content == 0. && error2 == 0.) continue; // Empty (a dense THn visits every bin)
+        const int moment = coord[momentAxis] - 1, region = coord[regionAxis] - 1, ownBin = coord[ownAxis] - 1;
+        bool inCells = moment >= 0 && moment < kTplNMoments && region >= 0 && region < kTplNRegions && ownBin >= 0 &&
+                       ownBin < side.nOwn;
+        std::array<int, kTplNCellAxes> cellBins{};
+        for (int a = 0; a < kTplNCellAxes && inCells; ++a) {
+            const int fileBin = (cellAxis[a] >= 0) ? coord[cellAxis[a]] : 1;
+            inCells = fileBin >= 1 && fileBin <= static_cast<int>(toCellBin[a].size());
+            if (inCells) cellBins[a] = toCellBin[a][fileBin - 1];
+            inCells = inCells && cellBins[a] >= 0;
+        }
+        if (!inCells) {
+            if (moment != 0) continue;
+            side.flowCounts += content;
+            // Which axes it overflows (a bin a merge leaves out is no flow)
+            for (int a = 0; a < kTplNCellAxes; ++a) {
+                const int fileBin = (cellAxis[a] >= 0) ? coord[cellAxis[a]] : 1;
+                if (fileBin < 1 || fileBin > static_cast<int>(toCellBin[a].size())) side.flowsByAxis[a] += content;
+            }
+            if (ownBin < 0 || ownBin >= side.nOwn) side.flowsByAxis[kTplNCellAxes] += content;
+            continue;
+        }
+        const size_t idx = side.Index(region, side.CellOf(cellBins), ownBin);
+        side.sum[moment][idx] += content;
+        side.sumW2[moment][idx] += error2;
+    }
+    side.valid = true;
+    return true;
+}
+
+/// @brief Midpoints of the rule in Delta phi for C. kernelCheck.py uses 2e5 for note 29's table; 4096 keep every value
+///        within about 1e-4 of it away from eta_t = eta_Lambda, at about a second per table of rectangles.
+constexpr int kKernelNPhi = 4096;
+/// @brief Grid points per side of a bin rectangle for its average of C: 8 x 8 (the bin centre alone errs by up to 7e-3).
+constexpr int kKernelRectangleGrid = 8;
+
+/**
+ * @brief C(eta_Lambda, eta_t), the mean of cos(chi) over a uniform azimuth of the reference relative to the Lambda (note
+ *        29, eq. kernel), by the midpoint rule in Delta phi, as kernelCheck.py: no midpoint sits at Delta phi = 0, where the
+ *        reference can lie along the Lambda. cos(chi) in detector variables (note 29, eq. chidetector):
+ *          cos(chi) = [tanh(eta_t)/cosh(eta_L) - tanh(eta_L) cos(Delta phi)/cosh(eta_t)] / sin(Delta theta),
+ *          cos(Delta theta) = cos(Delta phi)/(cosh(eta_t) cosh(eta_L)) + tanh(eta_t) tanh(eta_L).
+ */
+double KernelC(double etaLambda, double etaT) {
+    static std::vector<double> cosGrid; // cos(Delta phi) at the midpoints, computed once
+    if (cosGrid.empty())
+        for (int i = 0; i < kKernelNPhi; ++i) cosGrid.push_back(std::cos(-TMath::Pi() + (i + 0.5) * TMath::TwoPi() / kKernelNPhi));
+    const double coshLambda = std::cosh(etaLambda), coshT = std::cosh(etaT);
+    const double tanhLambda = std::tanh(etaLambda), tanhT = std::tanh(etaT);
+    const double numeratorT = tanhT / coshLambda, numeratorLambda = tanhLambda / coshT;
+    const double openingScale = 1. / (coshT * coshLambda), openingOffset = tanhT * tanhLambda;
+    double sum = 0.;
+    for (const double cosPhi : cosGrid) {
+        const double cosOpening = cosPhi * openingScale + openingOffset;
+        const double sinOpeningSq = 1. - cosOpening * cosOpening;
+        if (!(sinOpeningSq > 0.)) continue; // Only at Delta phi = 0 with eta_t = eta_Lambda, which no midpoint reaches
+        sum += std::max(-1., std::min(1., (numeratorT - numeratorLambda * cosPhi) / std::sqrt(sinOpeningSq)));
+    }
+    return sum / kKernelNPhi;
+}
+
+/// @brief Logs C at three points of note 29's table (tab. kernel, from kernelCheck.py) and its two parities, once per run:
+///        a wrong sign or formula shows here before it reaches any analytic baseline.
+void CheckKernelC() {
+    struct KernelPoint { double etaLambda, etaT, noteValue; };
+    const KernelPoint points[] = {{0.0, 0.3, 0.4925}, {0.6, 0.4, 0.2797}, {0.9, 0.5, 0.2386}};
+    double worst = 0.;
+    for (const KernelPoint& p : points) worst = std::max(worst, std::abs(KernelC(p.etaLambda, p.etaT) - p.noteValue));
+    const double oddness  = std::abs(KernelC(0.37, 0.23) + KernelC(0.37, -0.23));
+    const double evenness = std::abs(KernelC(-0.37, 0.23) - KernelC(0.37, 0.23));
+    std::cout << "    C table check: largest departure from note 29's table " << worst << " (its rounding: 5e-5),"
+              << " |C(eta_L, -eta_t) + C(eta_L, eta_t)| = " << oddness << ", |C(-eta_L, eta_t) - C(eta_L, eta_t)| = "
+              << evenness << "\n";
+    if (worst > 2e-4 || oddness > 1e-9 || evenness > 1e-9)
+        WarnSkip("TemplateCorrection, C table", "C departs from note 29's table or from its parities: every analytic baseline is suspect");
+}
+
+/// @brief C averaged over each (eta_Lambda, eta_Proxy) bin rectangle, [iEtaLambda * nEtaProxy + iEtaProxy].
+struct CBarTable {
+    std::vector<double> etaLambdaEdges, etaProxyEdges;
+    std::vector<double> value;
+    double At(int iEtaLambda, int iEtaProxy) const {
+        return value[static_cast<size_t>(iEtaLambda) * (etaProxyEdges.size() - 1) + iEtaProxy];
+    }
+};
+
+/**
+ * @brief The C table on the sparse's own rectangles (DRY: any binning of the consumer is followed), C averaged over a
+ *        kKernelRectangleGrid^2 grid of midpoints in each. Each binning is computed once per run; the first call also
+ *        runs CheckKernelC.
+ */
+const CBarTable& CBarTableFor(const std::vector<double>& etaLambdaEdges, const std::vector<double>& etaProxyEdges) {
+    static std::vector<std::unique_ptr<CBarTable>> tables; // Pointers, so a reference handed out stays valid
+    for (const auto& t : tables)
+        if (t->etaLambdaEdges == etaLambdaEdges && t->etaProxyEdges == etaProxyEdges) return *t;
+    if (tables.empty()) CheckKernelC();
+    auto table = std::make_unique<CBarTable>();
+    table->etaLambdaEdges = etaLambdaEdges;
+    table->etaProxyEdges = etaProxyEdges;
+    const int nLambda = static_cast<int>(etaLambdaEdges.size()) - 1, nProxy = static_cast<int>(etaProxyEdges.size()) - 1;
+    table->value.assign(static_cast<size_t>(nLambda) * nProxy, 0.);
+    for (int iL = 0; iL < nLambda; ++iL)
+        for (int iP = 0; iP < nProxy; ++iP) {
+            double sum = 0.;
+            for (int gl = 0; gl < kKernelRectangleGrid; ++gl) {
+                const double etaL = etaLambdaEdges[iL] + (gl + 0.5) * (etaLambdaEdges[iL + 1] - etaLambdaEdges[iL]) / kKernelRectangleGrid;
+                for (int gp = 0; gp < kKernelRectangleGrid; ++gp) {
+                    const double etaP = etaProxyEdges[iP] + (gp + 0.5) * (etaProxyEdges[iP + 1] - etaProxyEdges[iP]) / kKernelRectangleGrid;
+                    sum += KernelC(etaL, etaP);
+                }
+            }
+            table->value[static_cast<size_t>(iL) * nProxy + iP] = sum / (kKernelRectangleGrid * kKernelRectangleGrid);
+        }
+    tables.push_back(std::move(table));
+    return *tables.back();
+}
+
+/// @brief Where a template's pair side comes from (note 29, eq. exacttemplate, and its tab. analytic).
+enum class TemplatePairSource {
+    kOwnMoments, // The pair side's own counts and moments: the data's template, or a reference's
+    kAnalytic,   // The pair side's counts, gamma = CBar and sigma = 0: a uniform relative azimuth at the pair side's eta_t
+                 // (the rotated own jet with the data's counts, the mixed events with theirs)
+    kIsotropic   // n_k(s) proportional to N_k, gamma = CBar, sigma = 0: a reference independent of the Lambda (Rand. Jet).
+                 // The pair side then only gives the eta_Proxy bins, and the count is relative within a slice
+};
+
+/// @brief A template's prediction over (eta_Proxy bin s, phi_AEE bin b) of one mass region, [s * nB + b]: the profile,
+///        its azimuthal and polar parts, and the count the factorization predicts (the denominator).
+struct TemplateMap {
+    bool valid = false;
+    int nS = 0, nB = 0;
+    std::vector<double> sEdges, bEdges;
+    std::vector<double> value, azimuthal, polar, count;
+    size_t Index(int s, int b) const { return static_cast<size_t>(s) * nB + b; }
+};
+
+/**
+ * @brief Evaluates the template of one mass region (see the block comment) from a Lambda side and a pair side of the
+ *        same cells. Two loops over the populated cells, about K x nS x nB multiplications: milliseconds per call.
+ */
+TemplateMap EvaluateTemplate(const TemplateSide& lambda, const TemplateSide& pair, TemplatePairSource source, int region) {
+    TemplateMap tmpl;
+    if (!lambda.valid || !pair.valid || !TemplateSameCells(lambda, pair)) return tmpl;
+    const bool analytic = (source != TemplatePairSource::kOwnMoments);
+    const CBarTable* cBar = nullptr;
+    if (analytic) {
+        if (lambda.cellEdges[kTplEtaLambda].empty()) return tmpl; // The rectangles need eta_Lambda cells in one run each
+        cBar = &CBarTableFor(lambda.cellEdges[kTplEtaLambda], pair.ownEdges);
+    }
+    tmpl.nS = pair.nOwn;
+    tmpl.nB = lambda.nOwn;
+    tmpl.sEdges = pair.ownEdges;
+    tmpl.bEdges = lambda.ownEdges;
+    const size_t nMap = static_cast<size_t>(tmpl.nS) * tmpl.nB;
+    std::vector<double> numCos(nMap, 0.), numSin(nMap, 0.), denominator(nMap, 0.);
+    std::vector<double> pairCount(tmpl.nS), weightCos(tmpl.nS), weightSin(tmpl.nS);
+    for (int k = 0; k < lambda.nCells; ++k) {
+        const double nK = lambda.CellCount(region, k);
+        if (!(nK > 0.)) continue;
+        const int iEtaLambda = lambda.BinsOf(k)[kTplEtaLambda];
+        bool anyPair = false; // The pair side of cell k, per eta_Proxy bin: counts and the sums of the two angles
+        for (int s = 0; s < tmpl.nS; ++s) {
+            const size_t idx = pair.Index(region, k, s);
+            pairCount[s] = (source == TemplatePairSource::kIsotropic) ? nK : pair.sum[0][idx];
+            weightCos[s] = analytic ? pairCount[s] * cBar->At(iEtaLambda, s) : pair.sum[1][idx];
+            weightSin[s] = analytic ? 0. : pair.sum[2][idx];
+            anyPair = anyPair || pairCount[s] > 0.;
+        }
+        if (!anyPair) continue;
+        for (int b = 0; b < tmpl.nB; ++b) {
+            const size_t idx = lambda.Index(region, k, b);
+            if (!(lambda.sum[0][idx] > 0.)) continue;
+            const double fraction = lambda.sum[0][idx] / nK; // N_k(b)/N_k
+            const double sumC = lambda.sum[1][idx] / nK, sumS = lambda.sum[2][idx] / nK;
+            for (int s = 0; s < tmpl.nS; ++s) {
+                if (!(pairCount[s] > 0.)) continue;
+                const size_t m = tmpl.Index(s, b);
+                numCos[m] += weightCos[s] * sumC;
+                numSin[m] += weightSin[s] * sumS;
+                denominator[m] += pairCount[s] * fraction;
+            }
+        }
+    }
+    tmpl.value.assign(nMap, 0.);
+    tmpl.azimuthal.assign(nMap, 0.);
+    tmpl.polar.assign(nMap, 0.);
+    tmpl.count = denominator;
+    for (size_t m = 0; m < nMap; ++m) {
+        if (!(denominator[m] > 0.)) continue;
+        tmpl.azimuthal[m] = numCos[m] / denominator[m];
+        tmpl.polar[m] = numSin[m] / denominator[m];
+        tmpl.value[m] = tmpl.azimuthal[m] + tmpl.polar[m];
+    }
+    tmpl.valid = true;
+    return tmpl;
+}
+
+/// @brief The template's self-term (note 29, T37): every candidate enters its own template with weight 1/N_k, so the
+///        leaked fraction is K/N, the populated cells over the candidates; locally it is 1/N_k.
+struct TemplateSelfTerm {
+    double populated = 0., candidates = 0., smallestCell = 0., inSmallCells = 0.; // inSmallCells: a fraction of candidates
+    double KOverN() const { return candidates > 0. ? populated / candidates : 0.; }
+};
+
+TemplateSelfTerm SelfTermOf(const TemplateSide& lambda, int region) {
+    TemplateSelfTerm st;
+    double small = 0.;
+    for (int k = 0; k < lambda.nCells; ++k) {
+        const double n = lambda.CellCount(region, k);
+        if (!(n > 0.)) continue;
+        st.smallestCell = (st.populated > 0.) ? std::min(st.smallestCell, n) : n;
+        st.populated += 1.;
+        st.candidates += n;
+        if (n < kTemplateSmallCell) small += n;
+    }
+    if (st.candidates > 0.) st.inSmallCells = small / st.candidates;
+    return st;
+}
+
+/// @brief A side summed over a group of cells, per own bin: the moments' sums and Sumw2, [moment][own].
+struct TemplateProjection {
+    std::array<std::vector<double>, kTplNMoments> sum, sumW2;
+    double TotalCount() const { return std::accumulate(sum[0].begin(), sum[0].end(), 0.); }
+};
+
+/**
+ * @brief The cells of one mass region summed into nGroups groups, per own bin; groupOf maps a cell's bins to its group,
+ *        or to -1 to leave it out. Moment sums and their Sumw2 add over disjoint candidates, so each group is exact.
+ */
+std::vector<TemplateProjection> ProjectTemplateCells(const TemplateSide& side, int region, int nGroups,
+                                                     const std::function<int(const std::array<int, kTplNCellAxes>&)>& groupOf) {
+    std::vector<TemplateProjection> groups(nGroups);
+    for (auto& g : groups)
+        for (int m = 0; m < kTplNMoments; ++m) {
+            g.sum[m].assign(side.nOwn, 0.);
+            g.sumW2[m].assign(side.nOwn, 0.);
+        }
+    for (int k = 0; k < side.nCells; ++k) {
+        const int g = groupOf(side.BinsOf(k));
+        if (g < 0 || g >= nGroups) continue;
+        for (int m = 0; m < kTplNMoments; ++m)
+            for (int o = 0; o < side.nOwn; ++o) {
+                const size_t idx = side.Index(region, k, o);
+                groups[g].sum[m][o] += side.sum[m][idx];
+                groups[g].sumW2[m][o] += side.sumW2[m][idx];
+            }
+    }
+    return groups;
+}
+
+/// @brief Every cell of one mass region in one projection.
+TemplateProjection ProjectAllTemplateCells(const TemplateSide& side, int region) {
+    return ProjectTemplateCells(side, region, 1, [](const std::array<int, kTplNCellAxes>&) { return 0; }).front();
+}
+
+/// @brief The cells of one mass region per bin of one cell axis.
+std::vector<TemplateProjection> ProjectTemplateAxis(const TemplateSide& side, int region, int axis) {
+    return ProjectTemplateCells(side, region, side.nCellBins[axis],
+                                [axis](const std::array<int, kTplNCellAxes>& cellBins) { return cellBins[axis]; });
+}
+
+/// @brief The count of own bin o with its Poisson error, or missing when empty.
+ValErr TemplateCountOf(const TemplateProjection& p, int o) {
+    const double n = p.sum[0][o];
+    return (n > 0.) ? ValErr{n, std::sqrt(p.sumW2[0][o])} : kPocMissing;
+}
+
+/// @brief The mean of a moment over own bin o's candidates, with its standard error (the moment's Sumw2 is the sum of its
+///        squares), or missing below two candidates.
+ValErr TemplateMeanOf(const TemplateProjection& p, int moment, int o) {
+    const double n = p.sum[0][o];
+    if (n < 2.) return kPocMissing;
+    const double mean = p.sum[moment][o] / n;
+    const double variance = std::max(0., p.sumW2[moment][o] / n - mean * mean);
+    return {mean, std::sqrt(variance / (n - 1.))};
+}
+
+/// @brief The mean of a moment over every own bin, with its standard error.
+ValErr TemplateTotalMeanOf(const TemplateProjection& p, int moment) {
+    const double n = p.TotalCount();
+    if (n < 2.) return kPocMissing;
+    const double mean = std::accumulate(p.sum[moment].begin(), p.sum[moment].end(), 0.) / n;
+    const double variance = std::max(0., std::accumulate(p.sumW2[moment].begin(), p.sumW2[moment].end(), 0.) / n - mean * mean);
+    return {mean, std::sqrt(variance / (n - 1.))};
+}
+
+/**
+ * @brief The variances a small projection's numbers take from a large one (its parent: every cell of the mass region),
+ *        instead of from its own few candidates: per own bin, each channel's variance; over every own bin, each
+ *        channel's variance; and the variances of sin and cos of the own bin's centre over the population.
+ *
+ * Why: a mean weighted by 1/s^2 from its own sample has an unbounded weight when the sample is a few candidates (two
+ * close values give s ~ 0), and C, being skewed (sin theta* piles up near 1), correlates s with the mean, which biases
+ * |p1| upward by an amount that depends on the count (a toy of 32 bins: pulls of p0 with an RMS of 21 and |p1| +11% at
+ * 3 candidates per bin; 1.1 and +0.8% at 30). With the parent's variance the weight N_b/s_b^2 no longer depends on the
+ * cell's own sample: no bias, and a bin with a single candidate is usable. The price is ignoring how the within-bin
+ * variance changes between cells (with the sin theta* acceptance, smoothly in pT), a little efficiency.
+ */
+struct TemplatePooledVariance {
+    std::array<std::vector<double>, kTplNMoments> perOwnBin; // [moment][own bin]; moment 0 unused
+    std::array<double, kTplNMoments> total{};                // [moment], over every own bin
+    double sinCentre = 0., cosCentre = 0.;                   // The population's
+};
+
+TemplatePooledVariance TemplatePooledVarianceOf(const TemplateProjection& parent, const std::vector<double>& ownEdges) {
+    TemplatePooledVariance pooled;
+    const int nOwn = static_cast<int>(ownEdges.size()) - 1;
+    std::array<double, kTplNMoments> sum{}, sum2{};
+    double n = 0., sumSin = 0., sumCos = 0., sumSin2 = 0., sumCos2 = 0.;
+    for (int m = 1; m < kTplNMoments; ++m) pooled.perOwnBin[m].assign(nOwn, 0.);
+    for (int o = 0; o < nOwn; ++o) {
+        const double nb = parent.sum[0][o];
+        if (!(nb > 0.)) continue;
+        for (int m = 1; m < kTplNMoments; ++m) {
+            const double mean = parent.sum[m][o] / nb;
+            pooled.perOwnBin[m][o] = std::max(0., parent.sumW2[m][o] / nb - mean * mean);
+            sum[m] += parent.sum[m][o];
+            sum2[m] += parent.sumW2[m][o];
+        }
+        const double centre = 0.5 * (ownEdges[o] + ownEdges[o + 1]);
+        n += nb;
+        sumSin += nb * std::sin(centre);
+        sumCos += nb * std::cos(centre);
+        sumSin2 += nb * std::sin(centre) * std::sin(centre);
+        sumCos2 += nb * std::cos(centre) * std::cos(centre);
+    }
+    if (!(n > 0.)) return pooled;
+    for (int m = 1; m < kTplNMoments; ++m) pooled.total[m] = std::max(0., sum2[m] / n - (sum[m] / n) * (sum[m] / n));
+    pooled.sinCentre = std::max(0., sumSin2 / n - (sumSin / n) * (sumSin / n));
+    pooled.cosCentre = std::max(0., sumCos2 / n - (sumCos / n) * (sumCos / n));
+    return pooled;
+}
+
+/// @brief The bins of a projection as the closed-form fits take them (ProfileFitBins' convention), for one moment: the
+///        own bin's centre, the moment's mean, the weight 1/sigma^2 of that mean, the candidates and their variance. With
+///        pooled, the variance is the parent's (TemplatePooledVariance) and a bin needs one candidate; without, the bin's
+///        own, from two candidates on (fine for the large projections, wrong for single cells).
+std::vector<ProfileFitBin> TemplateFitBins(const TemplateProjection& p, int moment, const std::vector<double>& ownEdges,
+                                           const TemplatePooledVariance* pooled = nullptr) {
+    std::vector<ProfileFitBin> fitBins;
+    for (size_t o = 0; o + 1 < ownEdges.size(); ++o) {
+        const double n = p.sum[0][o];
+        const double centre = 0.5 * (ownEdges[o] + ownEdges[o + 1]);
+        if (pooled) {
+            const double variance = pooled->perOwnBin[moment][o];
+            if (n > 0. && variance > 0.) fitBins.push_back({centre, p.sum[moment][o] / n, n / variance, n, variance});
+            continue;
+        }
+        const ValErr mean = TemplateMeanOf(p, moment, static_cast<int>(o));
+        if (mean.second <= 0.) continue;
+        fitBins.push_back({centre, mean.first, 1. / (mean.second * mean.second), n, mean.second * mean.second * n});
+    }
+    return fitBins;
+}
+
+/// @brief The bins of a projection's population, for PopulationHarmonicsOf: centres and counts only.
+std::vector<ProfileFitBin> TemplatePopulationBins(const TemplateProjection& p, const std::vector<double>& ownEdges) {
+    std::vector<ProfileFitBin> fitBins;
+    for (size_t o = 0; o + 1 < ownEdges.size(); ++o)
+        if (p.sum[0][o] > 0.) fitBins.push_back({0.5 * (ownEdges[o] + ownEdges[o + 1]), 0., 0., p.sum[0][o], 0.});
+    return fitBins;
+}
+
+/// @brief Unique names for this section's histograms: a name met twice in gDirectory would be reused.
+std::string TemplateName(const std::string& stem) {
+    static int counter = 0;
+    return stem + "_tpl" + std::to_string(counter++);
+}
+
+/// @brief An axis title up to its first parenthesis: the consumer's titles append their bins' meaning there.
+std::string TemplateAxisSymbol(const std::string& title) {
+    const size_t cut = title.find(" (");
+    return (cut == std::string::npos) ? title : title.substr(0, cut);
+}
+
+/// @brief A consumer axis name as a canvas-name word: "etaLambda" --> "EtaLambda".
+std::string TemplateAxisWord(const std::string& name) {
+    std::string word = name;
+    if (!word.empty()) word[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(word[0])));
+    return word;
+}
+
+/// @brief True for an axis one of whose bins spans more than half its range (Delta R_own/R, whose last bin is the away
+///        side): drawn with labelled bins, which a numeric axis would crush.
+bool TemplateAxisIsCategorical(const std::vector<double>& edges) {
+    if (edges.size() < 3) return false;
+    for (size_t i = 0; i + 1 < edges.size(); ++i)
+        if (edges[i + 1] - edges[i] > 0.5 * (edges.back() - edges.front())) return true;
+    return false;
+}
+
+/// @brief A detached TH1D over the given edges, one value per bin; a missing value leaves its bin empty, which the
+///        drawers skip. categorical: labelled bins "[lo, hi)" on a uniform axis (TemplateAxisIsCategorical).
+TH1D* TemplateHistogram(const std::string& stem, const std::vector<double>& edges, const std::vector<ValErr>& values,
+                        const std::string& xTitle, bool categorical = false) {
+    const int n = static_cast<int>(edges.size()) - 1;
+    TH1D* h = categorical ? new TH1D(TemplateName(stem).c_str(), "", n, 0., n)
+                          : new TH1D(TemplateName(stem).c_str(), "", n, edges.data());
+    h->SetDirectory(nullptr);
+    h->GetXaxis()->SetTitle(xTitle.c_str());
+    for (int i = 0; i < n; ++i) {
+        if (categorical) h->GetXaxis()->SetBinLabel(i + 1, Form("[%g, %g)", edges[i], edges[i + 1]));
+        if (i < static_cast<int>(values.size()) && values[i].second >= 0.) {
+            h->SetBinContent(i + 1, values[i].first);
+            h->SetBinError(i + 1, values[i].second);
+        }
+    }
+    return h;
+}
+
+/// @brief A colour per curve along a cell axis: eta_Lambda signed (EtaSliceColor's hues), any other axis in order.
+int TemplateCurveColor(int axis, double centre, double maxAbs, int index) {
+    if (axis == kTplEtaLambda) return EtaSliceColor(centre, maxAbs);
+    static const int sequence[] = {kAzure + 2, kTeal + 3, kGreen + 2, kOrange + 1, kRed + 1, kMagenta + 1, kViolet + 1, kGray + 2};
+    return sequence[index % (sizeof(sequence) / sizeof(sequence[0]))];
+}
+
+/**
+ * @brief DrawComparisonCanvas on TemplateHistogram curves, into fileRoot/dirPath, then deletes them. Curves without a
+ *        filled bin are left out, and a canvas without any is only counted.
+ */
+void DrawTemplateCurves(std::vector<ProfileBundle>& curves, const std::string& name, const std::string& title,
+                        TDirectory* fileRoot, const std::string& dirPath, const std::string& xTitle, const std::string& yTitle,
+                        bool categorical, const std::vector<HorizontalRef>& refs = {}, const std::string& note = "") {
+    std::vector<ProfileBundle> drawn;
+    for (const auto& c : curves) {
+        bool filled = false;
+        for (int i = 1; i <= c.profile->GetNbinsX() && !filled; ++i) filled = c.profile->GetBinError(i) > 0.;
+        if (filled) drawn.push_back(c);
+    }
+    if (drawn.empty()) CountSkip("TemplateCorrection, " + name, "no filled bin to draw", dirPath);
+    else DrawComparisonCanvas(drawn, name, title, EnsureDir(fileRoot, dirPath), ProfileConfig{}, xTitle, yTitle, kNoLowerPad,
+                              categorical, false, refs, {}, {}, note);
+    for (auto& c : curves) delete c.profile;
+    curves.clear();
+}
+
+/**
+ * @brief Distributions as lines, one per entry in its look's colour and line style, with a legend and a boxed note of
+ *        several lines, into fileRoot/dirPath. The histograms stay the caller's; logY for counts that span decades.
+ */
+void DrawTemplateDistributions(const std::vector<std::pair<TH1*, VariationConfig>>& hists, const std::string& name,
+                               const std::string& title, TDirectory* fileRoot, const std::string& dirPath,
+                               const std::string& xTitle, const std::string& yTitle, const std::vector<std::string>& noteLines,
+                               bool logY) {
+    double yMax = 0.;
+    for (const auto& entry : hists) yMax = std::max(yMax, entry.first->GetMaximum());
+    if (!(yMax > 0.)) {
+        CountSkip("TemplateCorrection, " + name, "nothing to draw", dirPath);
+        return;
+    }
+    EnsureDir(fileRoot, dirPath)->cd();
+    TCanvas* c = new TCanvas(name.c_str(), title.c_str(), 800, 600);
+    c->SetLeftMargin(0.12);
+    c->SetBottomMargin(0.12);
+    c->SetLogy(logY);
+    TLegend* leg = new TLegend(0.15, 0.88 - 0.045 * hists.size(), 0.45, 0.88);
+    leg->SetBorderSize(0);
+    leg->SetFillStyle(0);
+    leg->SetTextSize(0.032);
+    leg->SetBit(kCanDelete);
+    bool first = true;
+    for (const auto& entry : hists) {
+        TH1* h = entry.first;
+        h->SetStats(0);
+        h->SetLineColor(entry.second.color);
+        h->SetLineStyle(entry.second.lineStyle);
+        h->SetLineWidth(2);
+        if (first) {
+            h->SetTitle(title.c_str());
+            h->GetXaxis()->SetTitle(xTitle.c_str());
+            h->GetYaxis()->SetTitle(yTitle.c_str());
+            h->SetMaximum(logY ? 20. * yMax : 1.4 * yMax);
+            if (logY) h->SetMinimum(0.5);
+            h->Draw("HIST");
+            first = false;
+        } else {
+            h->Draw("HIST SAME");
+        }
+        leg->AddEntry(h, entry.second.legendLabel.c_str(), "l");
+    }
+    leg->Draw();
+    if (!noteLines.empty()) {
+        TPaveText* note = new TPaveText(0.47, 0.88 - 0.04 * noteLines.size(), 0.88, 0.88, "NDC");
+        note->SetFillColor(kWhite);
+        note->SetBorderSize(1);
+        note->SetTextSize(0.024);
+        note->SetTextAlign(12);
+        for (const auto& line : noteLines) note->AddText(line.c_str());
+        note->SetBit(kCanDelete);
+        note->Draw();
+    }
+    c->Update();
+    c->Write();
+    delete c;
+}
+
+/// @brief A canvas holding a table of text lines (TPaveText), for results that are numbers rather than curves.
+void DrawTemplateTextCanvas(const std::vector<std::string>& lines, const std::string& name, const std::string& title,
+                            TDirectory* fileRoot, const std::string& dirPath) {
+    EnsureDir(fileRoot, dirPath)->cd();
+    TCanvas* c = new TCanvas(name.c_str(), title.c_str(), 1100, 120 + 45 * static_cast<int>(lines.size()));
+    TPaveText* text = new TPaveText(0.02, 0.02, 0.98, 0.98, "NDC");
+    text->SetFillColor(kWhite);
+    text->SetBorderSize(0);
+    text->SetTextAlign(12);
+    text->SetTextFont(42);
+    text->AddText(title.c_str());
+    for (const auto& line : lines) text->AddText(line.c_str());
+    text->SetBit(kCanDelete);
+    text->Draw();
+    c->Update();
+    c->Write();
+    delete c;
+}
+
+/**
+ * @brief A map over two sets of edges from values [ix * nY + iy] (NaN: no value), drawn by DrawMapCanvas with the cells
+ *        without a value hatched, into fileRoot/dirPath.
+ */
+void DrawTemplateMap(const std::vector<double>& xEdges, const std::vector<double>& yEdges, const std::vector<double>& values,
+                     const std::string& name, const std::string& title, const std::string& xTitle, const std::string& yTitle,
+                     const std::string& zTitle, TDirectory* fileRoot, const std::string& dirPath, bool isSigned) {
+    const int nX = static_cast<int>(xEdges.size()) - 1, nY = static_cast<int>(yEdges.size()) - 1;
+    // A categorical axis (a catch-all bin, TemplateAxisIsCategorical) as labelled bins of equal width, as TemplateHistogram does
+    auto drawnEdges = [](const std::vector<double>& edges) {
+        if (!TemplateAxisIsCategorical(edges)) return edges;
+        std::vector<double> index;
+        for (size_t i = 0; i < edges.size(); ++i) index.push_back(i);
+        return index;
+    };
+    const std::vector<double> xDrawn = drawnEdges(xEdges), yDrawn = drawnEdges(yEdges);
+    TH2D map(TemplateName("hMap").c_str(), (";" + xTitle + ";" + yTitle + ";" + zTitle).c_str(), nX, xDrawn.data(), nY, yDrawn.data());
+    TH2D status(TemplateName("hStatus").c_str(), "", nX, xDrawn.data(), nY, yDrawn.data());
+    map.SetDirectory(nullptr);
+    status.SetDirectory(nullptr);
+    if (xDrawn != xEdges)
+        for (int ix = 0; ix < nX; ++ix) map.GetXaxis()->SetBinLabel(ix + 1, Form("[%g, %g)", xEdges[ix], xEdges[ix + 1]));
+    if (yDrawn != yEdges)
+        for (int iy = 0; iy < nY; ++iy) map.GetYaxis()->SetBinLabel(iy + 1, Form("[%g, %g)", yEdges[iy], yEdges[iy + 1]));
+    bool any = false;
+    for (int ix = 0; ix < nX; ++ix)
+        for (int iy = 0; iy < nY; ++iy) {
+            const double v = values[static_cast<size_t>(ix) * nY + iy];
+            if (std::isnan(v)) continue;
+            map.SetBinContent(ix + 1, iy + 1, v);
+            status.SetBinContent(ix + 1, iy + 1, 1.); // Code 1: a value, as DrawMapCanvas reads it
+            any = true;
+        }
+    if (!any) {
+        CountSkip("TemplateCorrection, " + name, "no cell with a value", dirPath);
+        return;
+    }
+    DrawMapCanvas(&map, &status, name, title, EnsureDir(fileRoot, dirPath), isSigned);
+}
+
+/**
+ * @brief Occupancy/: the cells' candidates and the self-term (T37), and the candidates along each cell axis.
+ */
+void DrawTemplateOccupancy(TDirectory* fileRoot, const std::string& dirPath, const std::string& head, const TemplateSide& lambda,
+                           const TemplateSide& pair, const TemplateStyles& ts) {
+    std::vector<std::unique_ptr<TH1D>> owned;
+    std::vector<std::pair<TH1*, VariationConfig>> hists;
+    std::vector<std::string> note;
+    for (int r : {kTplPeak, kTplSideband}) {
+        auto lambdaCells = std::make_unique<TH1D>(TemplateName("hCellCounts").c_str(), "", 80, 0., 8.);
+        auto pairCells = std::make_unique<TH1D>(TemplateName("hPairCellCounts").c_str(), "", 80, 0., 8.);
+        lambdaCells->SetDirectory(nullptr);
+        pairCells->SetDirectory(nullptr);
+        for (int k = 0; k < lambda.nCells; ++k) {
+            const double n = lambda.CellCount(r, k);
+            if (n > 0.) lambdaCells->Fill(std::log10(n));
+            for (int s = 0; s < pair.nOwn; ++s) {
+                const double nPair = pair.sum[0][pair.Index(r, k, s)];
+                if (nPair > 0.) pairCells->Fill(std::log10(nPair));
+            }
+        }
+        const TemplateSelfTerm st = SelfTermOf(lambda, r);
+        // One Form() at a time: its buffer is reused, so each result is copied before the next call
+        std::string line = ts.region[r].legendLabel;
+        line += Form(": %.0f cells, K/N = %.2g, smallest N_{k} = %.0f, ", st.populated, st.KOverN(), st.smallestCell);
+        line += Form("%.2g of the candidates in cells below %.0f", st.inSmallCells, kTemplateSmallCell);
+        note.push_back(line);
+        VariationConfig pairLook = PocRelabel(ts.region[r], ts.region[r].legendLabel + ", pair side per #eta_{Proxy} bin");
+        pairLook.lineStyle = 2;
+        hists.push_back({lambdaCells.get(), PocRelabel(ts.region[r], ts.region[r].legendLabel + ", #Lambda side")});
+        hists.push_back({pairCells.get(), pairLook});
+        owned.push_back(std::move(lambdaCells));
+        owned.push_back(std::move(pairCells));
+    }
+    note.push_back(Form("Filled sparse bins: %lld (#Lambda side), %lld (pair side); candidates in flows: %.0f, %.0f",
+                        static_cast<long long>(lambda.filledBins), static_cast<long long>(pair.filledBins),
+                        lambda.flowCounts, pair.flowCounts));
+    // The flows axis by axis: with every cell axis closed by a catch-all bin, any flow is a bug of the consumer's binning
+    auto flowsText = [](const TemplateSide& side) {
+        std::string text;
+        for (int a = 0; a <= kTplNCellAxes; ++a) {
+            if (a < kTplNCellAxes && side.cellTitles[a].empty()) continue; // An axis the file has not (z_vtx before T68)
+            const std::string symbol = TemplateAxisSymbol(a < kTplNCellAxes ? side.cellTitles[a] : side.ownTitle);
+            text += (text.empty() ? "" : ", ") + symbol + Form(" %.0f", side.flowsByAxis[a]);
+        }
+        return text;
+    };
+    const std::string lambdaFlows = flowsText(lambda), pairFlows = flowsText(pair);
+    note.push_back("Flows by axis, #Lambda side: " + lambdaFlows);
+    note.push_back("Flows by axis, pair side: " + pairFlows);
+    const auto anyFlow = [](const TemplateSide& side) {
+        return std::any_of(side.flowsByAxis.begin(), side.flowsByAxis.end(), [](double n) { return n > 0.; });
+    };
+    if (anyFlow(lambda) || anyFlow(pair)) {
+        std::cout << "    " << head << ": candidates outside every cell, by axis: Lambda side " << lambdaFlows << "; pair side "
+                  << pairFlows << "\n";
+        WarnSkip("TemplateCorrection, flows", "candidates outside every template cell (by axis in the log): each cell axis must close with a catch-all bin", head);
+    }
+    DrawTemplateDistributions(hists, "Canvas_CellCounts", head + ": candidates per cell", fileRoot, dirPath,
+                              "log_{10}(candidates in the cell)", "Cells", note, true);
+
+    for (int a = 0; a < kTplNCellAxes; ++a) {
+        if (lambda.cellEdges[a].empty() || lambda.nCellBins[a] < 2) continue; // Nothing to draw along one bin (z_vtx but in its wagon)
+        const bool categorical = TemplateAxisIsCategorical(lambda.cellEdges[a]);
+        std::vector<ProfileBundle> curves;
+        for (int r : {kTplPeak, kTplSideband}) {
+            std::vector<ValErr> counts;
+            for (const TemplateProjection& p : ProjectTemplateAxis(lambda, r, a)) {
+                const double n = p.TotalCount();
+                counts.push_back(n > 0. ? ValErr{n, std::sqrt(n)} : kPocMissing);
+            }
+            curves.push_back({TemplateHistogram("hCountsVsAxis", lambda.cellEdges[a], counts, lambda.cellTitles[a], categorical),
+                              ts.region[r]});
+        }
+        DrawTemplateCurves(curves, "Canvas_CountsVs" + TemplateAxisWord(TEMPLATE_CELL_AXES[a]),
+                           head + ": candidates vs " + TemplateAxisSymbol(lambda.cellTitles[a]), fileRoot, dirPath,
+                           lambda.cellTitles[a], "Candidates", categorical);
+    }
+}
+
+/// @brief The parameters LambdaSide/LeakVsCellAxes/ reads off one projection of the Lambda side: the sine fit of <C>(b)
+///        (kSineModel, closed form), the plain mean of S, and the population's first harmonics.
+struct TemplateLeak {
+    ValErr p0 = kPocMissing, p1 = kPocMissing, polarMean = kPocMissing, aPop = kPocMissing, b = kPocMissing;
+};
+
+/// @brief The leak of one projection; with pooled, every error from the parent's variances (TemplatePooledVariance), as a
+///        single cell needs, and from one candidate on.
+TemplateLeak TemplateLeakOf(const TemplateProjection& p, const std::vector<double>& ownEdges, const TemplatePooledVariance* pooled = nullptr) {
+    TemplateLeak leak;
+    const ProfileFitResult fit = FitFixedScale(TemplateFitBins(p, 1, ownEdges, pooled), kSineModel);
+    if (fit.valid) {
+        leak.p0 = {fit.p0, fit.p0Hesse};
+        leak.p1 = {fit.p1, fit.p1Hesse};
+    }
+    const double n = p.TotalCount();
+    if (pooled) {
+        if (n > 0. && pooled->total[2] > 0.)
+            leak.polarMean = {std::accumulate(p.sum[2].begin(), p.sum[2].end(), 0.) / n, std::sqrt(pooled->total[2] / n)};
+    } else {
+        leak.polarMean = TemplateTotalMeanOf(p, 2);
+    }
+    const PopulationHarmonics population = PopulationHarmonicsOf(TemplatePopulationBins(p, ownEdges));
+    if (population.nTotal >= (pooled ? 1. : 2.)) {
+        leak.aPop = {population.aPop, pooled ? 2. * std::sqrt(pooled->sinCentre / n) : population.aPopError};
+        leak.b = {population.b, pooled ? 2. * std::sqrt(pooled->cosCentre / n) : population.bError};
+    }
+    return leak;
+}
+
+/// @brief The leak's parameters by name, for the canvases of LambdaSide/LeakVsCellAxes/ and NearFar/.
+struct TemplateLeakParameter { std::string word, yTitle; ValErr TemplateLeak::*value; };
+const std::vector<TemplateLeakParameter> TEMPLATE_LEAK_PARAMETERS = {{"AzimuthalP0", "p_{0} of <#it{C}>(#phi_{AEE})", &TemplateLeak::p0},
+                                                                     {"AzimuthalP1", "p_{1} of <#it{C}>(#phi_{AEE})", &TemplateLeak::p1},
+                                                                     {"PolarMean", "<#it{S}>", &TemplateLeak::polarMean},
+                                                                     {"Apop", "A_{pop} = 2<sin#phi_{AEE}>", &TemplateLeak::aPop},
+                                                                     {"B", "B = 2<cos#phi_{AEE}>", &TemplateLeak::b}};
+
+/**
+ * @brief LambdaSide/: the fake vector of the cells. <C>(b), <S>(b) and the population over every cell; <C>(b) per bin of
+ *        each cell axis (PerAxis/); the leak's parameters per bin of each cell axis (LeakVsCellAxes/); and the sine's
+ *        amplitude over (eta_Lambda, pT_Lambda).
+ */
+void DrawTemplateLambdaSide(TDirectory* fileRoot, const std::string& dirPath, const std::string& head, const TemplateSide& lambda,
+                            const TemplateStyles& ts) {
+    const std::string& phiTitle = lambda.ownTitle;
+    std::vector<ProfileBundle> population, azimuthal, polar;
+    for (int r : {kTplPeak, kTplSideband}) {
+        const TemplateProjection all = ProjectAllTemplateCells(lambda, r);
+        const double total = all.TotalCount();
+        std::vector<ValErr> fraction, meanC, meanS;
+        for (int b = 0; b < lambda.nOwn; ++b) {
+            const double f = (total > 0.) ? all.sum[0][b] / total : 0.;
+            fraction.push_back(all.sum[0][b] > 0. ? ValErr{f, std::sqrt(f * (1. - f) / total)} : kPocMissing);
+            meanC.push_back(TemplateMeanOf(all, 1, b));
+            meanS.push_back(TemplateMeanOf(all, 2, b));
+        }
+        population.push_back({TemplateHistogram("hPopulation", lambda.ownEdges, fraction, phiTitle), ts.region[r]});
+        azimuthal.push_back({TemplateHistogram("hChannelC", lambda.ownEdges, meanC, phiTitle), ts.region[r]});
+        polar.push_back({TemplateHistogram("hChannelS", lambda.ownEdges, meanS, phiTitle), ts.region[r]});
+    }
+    DrawTemplateCurves(population, "Canvas_PopulationVsPhiAEE", head + ": #Lambda-side population over every cell", fileRoot,
+                       dirPath, phiTitle, "N(#phi_{AEE})/N", false);
+    DrawTemplateCurves(azimuthal, "Canvas_AzimuthalChannelVsPhiAEE", head + ": azimuthal channel over every cell", fileRoot,
+                       dirPath, phiTitle, "<#it{C}>", false);
+    DrawTemplateCurves(polar, "Canvas_PolarChannelVsPhiAEE", head + ": polar channel over every cell", fileRoot, dirPath,
+                       phiTitle, "<#it{S}>", false);
+
+    // The variances of the small projections below, per mass region (TemplatePooledVariance)
+    std::array<TemplatePooledVariance, kTplNRegions> pooled;
+    for (int r = 0; r < kTplNRegions; ++r) pooled[r] = TemplatePooledVarianceOf(ProjectAllTemplateCells(lambda, r), lambda.ownEdges);
+
+    for (int a = 0; a < kTplNCellAxes; ++a) {
+        const std::vector<double>& edges = lambda.cellEdges[a];
+        if (edges.empty() || lambda.nCellBins[a] < 2) continue; // Nothing to draw along one bin (z_vtx but in its wagon)
+        const std::string axisWord = TemplateAxisWord(TEMPLATE_CELL_AXES[a]);
+        const std::string symbol = TemplateAxisSymbol(lambda.cellTitles[a]);
+        const bool categorical = TemplateAxisIsCategorical(edges);
+
+        // PerAxis/: <C>(phi_AEE) per bin, or group of neighbouring bins, of the axis (peak)
+        const std::vector<TemplateProjection> perBin = ProjectTemplateAxis(lambda, kTplPeak, a);
+        const int nBins = static_cast<int>(perBin.size());
+        const int groupSize = (nBins + kTemplateMaxCurves - 1) / kTemplateMaxCurves;
+        const double maxAbs = std::max(std::abs(edges.front()), std::abs(edges.back()));
+        std::vector<ProfileBundle> curves;
+        for (int first = 0, index = 0; first < nBins; first += groupSize, ++index) {
+            const int last = std::min(nBins, first + groupSize) - 1;
+            TemplateProjection group = perBin[first];
+            for (int i = first + 1; i <= last; ++i)
+                for (int m = 0; m < kTplNMoments; ++m)
+                    for (int o = 0; o < lambda.nOwn; ++o) {
+                        group.sum[m][o] += perBin[i].sum[m][o];
+                        group.sumW2[m][o] += perBin[i].sumW2[m][o];
+                    }
+            if (!(group.TotalCount() > 0.)) continue;
+            std::vector<ValErr> meanC;
+            for (int b = 0; b < lambda.nOwn; ++b) meanC.push_back(TemplateMeanOf(group, 1, b));
+            const double centre = 0.5 * (edges[first] + edges[last + 1]);
+            const VariationConfig look = {"", symbol + Form(" #in [%g, %g)", edges[first], edges[last + 1]),
+                                          TemplateCurveColor(a, centre, maxAbs, index), 1,
+                                          (a == kTplEtaLambda && centre > 0.) ? 24 : 20, false};
+            curves.push_back({TemplateHistogram("hChannelCBy" + axisWord, lambda.ownEdges, meanC, phiTitle), look});
+        }
+        DrawTemplateCurves(curves, "Canvas_AzimuthalChannelBy" + axisWord, head + ": azimuthal channel by " + symbol + ", " +
+                           ts.region[kTplPeak].legendLabel, fileRoot, dirPath + "/PerAxis", phiTitle, "<#it{C}>", false);
+
+        // LeakVsCellAxes/: the leak's parameters per bin of the axis, per mass region (the parent's variances: the outer
+        // eta_Lambda bins hold a few tens of candidates)
+        std::vector<TemplateLeak> leaks[kTplNRegions];
+        for (int r : {kTplPeak, kTplSideband})
+            for (const TemplateProjection& p : ProjectTemplateAxis(lambda, r, a)) leaks[r].push_back(TemplateLeakOf(p, lambda.ownEdges, &pooled[r]));
+        for (const TemplateLeakParameter& par : TEMPLATE_LEAK_PARAMETERS) {
+            std::vector<ProfileBundle> series;
+            for (int r : {kTplPeak, kTplSideband}) {
+                std::vector<ValErr> values;
+                for (const TemplateLeak& leak : leaks[r]) values.push_back(leak.*par.value);
+                series.push_back({TemplateHistogram("hLeak" + par.word, edges, values, lambda.cellTitles[a], categorical), ts.region[r]});
+            }
+            DrawTemplateCurves(series, "Canvas_" + par.word + "Vs" + axisWord, head + ": " + par.yTitle + " vs " + symbol,
+                               fileRoot, dirPath + "/LeakVsCellAxes", lambda.cellTitles[a], par.yTitle, categorical);
+        }
+    }
+
+    // The sine's amplitude over (eta_Lambda, pT_Lambda), peak
+    const std::vector<double>& etaEdges = lambda.cellEdges[kTplEtaLambda];
+    const std::vector<double>& ptEdges = lambda.cellEdges[kTplPtLambda];
+    if (etaEdges.empty() || ptEdges.empty()) return;
+    const int nEta = lambda.nCellBins[kTplEtaLambda], nPt = lambda.nCellBins[kTplPtLambda];
+    const std::vector<TemplateProjection> etaPt = ProjectTemplateCells(lambda, kTplPeak, nEta * nPt,
+        [nPt](const std::array<int, kTplNCellAxes>& cellBins) { return cellBins[kTplEtaLambda] * nPt + cellBins[kTplPtLambda]; });
+    std::vector<double> amplitude(static_cast<size_t>(nEta) * nPt, std::nan(""));
+    for (size_t i = 0; i < etaPt.size(); ++i) {
+        const ProfileFitResult fit = FitFixedScale(TemplateFitBins(etaPt[i], 1, lambda.ownEdges, &pooled[kTplPeak]), kSineModel);
+        if (fit.valid) amplitude[i] = fit.p1;
+    }
+    DrawTemplateMap(etaEdges, ptEdges, amplitude, "Map_SineAmplitude", head + ": p_{1} of <#it{C}>(#phi_{AEE}), " +
+                    ts.region[kTplPeak].legendLabel, lambda.cellTitles[kTplEtaLambda], lambda.cellTitles[kTplPtLambda],
+                    "p_{1}", fileRoot, dirPath, true);
+}
+
+/// @brief <cos chi> of a pair side over (eta_Lambda, eta_Proxy) and one mass region, [iEtaLambda * nS + s] (NaN: below
+///        two pairs), with its standard errors, from the moment of the given index (1: cos chi, 2: sin chi); and, if
+///        asked, each bin's pairs.
+void TemplatePairMeanMap(const TemplateSide& pair, int region, int moment, std::vector<double>& mean, std::vector<double>& error,
+                         std::vector<double>* counts = nullptr) {
+    const int nEta = pair.nCellBins[kTplEtaLambda];
+    mean.assign(static_cast<size_t>(nEta) * pair.nOwn, std::nan(""));
+    error = mean;
+    if (counts) counts->assign(mean.size(), 0.);
+    const std::vector<TemplateProjection> perEta = ProjectTemplateAxis(pair, region, kTplEtaLambda);
+    for (int iL = 0; iL < nEta; ++iL)
+        for (int s = 0; s < pair.nOwn; ++s) {
+            if (counts) (*counts)[static_cast<size_t>(iL) * pair.nOwn + s] = perEta[iL].sum[0][s];
+            const ValErr v = TemplateMeanOf(perEta[iL], moment, s);
+            if (v.second <= 0.) continue;
+            mean[static_cast<size_t>(iL) * pair.nOwn + s] = v.first;
+            error[static_cast<size_t>(iL) * pair.nOwn + s] = v.second;
+        }
+}
+
+/**
+ * @brief PairSide/: the projection. Counts, <cos chi> and <sin chi> vs eta_Proxy per mass region; <cos chi> per
+ *        Delta R_own/R bin; and the maps over (eta_Lambda, eta_Proxy) beside the uniform azimuth's CBar.
+ */
+void DrawTemplatePairSide(TDirectory* fileRoot, const std::string& dirPath, const std::string& head, const TemplateSide& pair,
+                          const TemplateStyles& ts) {
+    const std::string& etaTitle = pair.ownTitle;
+    std::vector<ProfileBundle> counts, cosChi, sinChi;
+    for (int r : {kTplPeak, kTplSideband}) {
+        const TemplateProjection all = ProjectAllTemplateCells(pair, r);
+        std::vector<ValErr> n, c, s;
+        for (int o = 0; o < pair.nOwn; ++o) {
+            n.push_back(TemplateCountOf(all, o));
+            c.push_back(TemplateMeanOf(all, 1, o));
+            s.push_back(TemplateMeanOf(all, 2, o));
+        }
+        counts.push_back({TemplateHistogram("hPairCounts", pair.ownEdges, n, etaTitle), ts.region[r]});
+        cosChi.push_back({TemplateHistogram("hPairCosChi", pair.ownEdges, c, etaTitle), ts.region[r]});
+        sinChi.push_back({TemplateHistogram("hPairSinChi", pair.ownEdges, s, etaTitle), ts.region[r]});
+    }
+    DrawTemplateCurves(counts, "Canvas_CountsVsEtaProxy", head + ": pairs vs #eta_{Proxy}", fileRoot, dirPath, etaTitle, "Pairs", false);
+    DrawTemplateCurves(cosChi, "Canvas_CosChiVsEtaProxy", head + ": <cos#chi> of the own pairs", fileRoot, dirPath, etaTitle,
+                       "<cos#chi>", false);
+    DrawTemplateCurves(sinChi, "Canvas_SinChiVsEtaProxy", head + ": <sin#chi> of the own pairs", fileRoot, dirPath, etaTitle,
+                       "<sin#chi>", false);
+
+    // <cos chi> per Delta R_own/R bin, peak: a true ring adds A <cos chi> to <C>, so this bounds the ring's share of a
+    // near/far difference of the Lambda side (note 29, sec. 10.6)
+    std::vector<ProfileBundle> byDeltaR;
+    const std::vector<double>& deltaREdges = pair.cellEdges[kTplDeltaR];
+    if (!deltaREdges.empty()) {
+        const std::vector<TemplateProjection> perDeltaR = ProjectTemplateAxis(pair, kTplPeak, kTplDeltaR);
+        for (size_t i = 0; i < perDeltaR.size(); ++i) {
+            std::vector<ValErr> c;
+            for (int o = 0; o < pair.nOwn; ++o) c.push_back(TemplateMeanOf(perDeltaR[i], 1, o));
+            const VariationConfig look = {"", TemplateAxisSymbol(pair.cellTitles[kTplDeltaR]) +
+                                                  Form(" #in [%g, %g)", deltaREdges[i], deltaREdges[i + 1]),
+                                          TemplateCurveColor(kTplDeltaR, 0., 1., static_cast<int>(i)), 1, 20, false};
+            byDeltaR.push_back({TemplateHistogram("hPairCosChiByDeltaR", pair.ownEdges, c, etaTitle), look});
+        }
+    }
+    DrawTemplateCurves(byDeltaR, "Canvas_CosChiVsEtaProxyByDeltaR", head + ": <cos#chi> by distance to the own jet, " +
+                       ts.region[kTplPeak].legendLabel, fileRoot, dirPath, etaTitle, "<cos#chi>", false);
+
+    // Maps over (eta_Lambda, eta_Proxy), peak
+    const std::vector<double>& etaLambdaEdges = pair.cellEdges[kTplEtaLambda];
+    if (etaLambdaEdges.empty()) return;
+    const std::string& etaLambdaTitle = pair.cellTitles[kTplEtaLambda];
+    const std::string peak = ", " + ts.region[kTplPeak].legendLabel;
+    const int nEta = pair.nCellBins[kTplEtaLambda];
+    std::vector<double> countMap(static_cast<size_t>(nEta) * pair.nOwn, std::nan(""));
+    const std::vector<TemplateProjection> perEta = ProjectTemplateAxis(pair, kTplPeak, kTplEtaLambda);
+    for (int iL = 0; iL < nEta; ++iL)
+        for (int s = 0; s < pair.nOwn; ++s)
+            if (perEta[iL].sum[0][s] > 0.) countMap[static_cast<size_t>(iL) * pair.nOwn + s] = perEta[iL].sum[0][s];
+    std::vector<double> cosMap, cosError, sinMap, sinError;
+    TemplatePairMeanMap(pair, kTplPeak, 1, cosMap, cosError);
+    TemplatePairMeanMap(pair, kTplPeak, 2, sinMap, sinError);
+    const CBarTable& cBar = CBarTableFor(etaLambdaEdges, pair.ownEdges);
+    std::vector<double> cBarMap = cBar.value, departure(cosMap.size(), std::nan(""));
+    for (size_t i = 0; i < cosMap.size(); ++i)
+        if (!std::isnan(cosMap[i])) departure[i] = cosMap[i] - cBarMap[i];
+    DrawTemplateMap(etaLambdaEdges, pair.ownEdges, countMap, "Map_Counts", head + ": own pairs" + peak, etaLambdaTitle, etaTitle,
+                    "Pairs", fileRoot, dirPath, false);
+    DrawTemplateMap(etaLambdaEdges, pair.ownEdges, cosMap, "Map_CosChi", head + ": <cos#chi>" + peak, etaLambdaTitle, etaTitle,
+                    "<cos#chi>", fileRoot, dirPath, true);
+    DrawTemplateMap(etaLambdaEdges, pair.ownEdges, sinMap, "Map_SinChi", head + ": <sin#chi>" + peak, etaLambdaTitle, etaTitle,
+                    "<sin#chi>", fileRoot, dirPath, true);
+    DrawTemplateMap(etaLambdaEdges, pair.ownEdges, cBarMap, "Map_CBar", "#bar{C}: <cos#chi> over a uniform relative azimuth, "
+                    "averaged over each bin", etaLambdaTitle, etaTitle, "#bar{C}", fileRoot, dirPath, true);
+    DrawTemplateMap(etaLambdaEdges, pair.ownEdges, departure, "Map_CosChiMinusCBar", head + ": <cos#chi> - #bar{C}" + peak,
+                    etaLambdaTitle, etaTitle, "<cos#chi> - #bar{C}", fileRoot, dirPath, true);
+}
+
+/// @brief The fewest pairs whose own standard error a pull map's statistics trust: below a few tens, s/sqrt(N) is itself
+///        noisy and the pulls grow tails (Student's t alone has an RMS of 1.13 at N = 10 and 1.04 at N = 30, before the
+///        skewness of a bounded variable adds its own). Such bins are still drawn.
+constexpr double kTemplateMinPairsForPullStats = 30.;
+
+/// @brief Mean and RMS of the finite values of a list (the pulls of a map), for its title; with counts, only of the
+///        values whose count reaches kTemplateMinPairsForPullStats.
+std::pair<double, double> TemplateMeanAndRms(const std::vector<double>& values, const std::vector<double>* counts = nullptr) {
+    double n = 0., sum = 0., sum2 = 0.;
+    for (size_t i = 0; i < values.size(); ++i) {
+        const double v = values[i];
+        if (!std::isnan(v) && (!counts || (*counts)[i] >= kTemplateMinPairsForPullStats)) {
+            n += 1.;
+            sum += v;
+            sum2 += v * v;
+        }
+    }
+    if (!(n > 0.)) return {0., 0.};
+    const double mean = sum / n;
+    return {mean, std::sqrt(std::max(0., sum2 / n - mean * mean))};
+}
+
+/// @brief One identity of Closures/Canvas_Identities: what must hold, its largest departure and the tolerance (a negative
+///        departure: not checked, its input absent).
+struct TemplateIdentity { std::string what; double departure, tolerance; };
+
+/**
+ * @brief Closures/: the identities the two sides must satisfy (Canvas_Identities, and the log), and the references' pair
+ *        sides against the uniform relative azimuth (References/).
+ *  - The Lambda side's N_k against the pair side's Sum_s n_k(s): both are filled once per candidate in the data's single
+ *    pass (the Lambda side in pass 0 only).
+ *  - The Lambda side's N(b) and the pair side's n(s) against the AEE profile's entries summed over the other axis, flows
+ *    included: the same candidates fill all three.
+ *  - The AEE profile's two parts against the profile, bin by bin, in units of its error.
+ *  - The rotated jet's pair-side counts against the data's, per cell and eta_Proxy bin: the rotation keeps eta_t.
+ *  - The analytic Rand. template odd in eta_Proxy: CBar odd in eta_t (note 29, sec. 3.2), on mirror-symmetric bins.
+ */
+void DrawTemplateClosures(FileCache& cache, TDirectory* fileRoot, const std::string& dirPath, const std::string& head,
+                          const TemplateFiles& files, const std::string& proxy, const TemplateSide& lambda,
+                          const TemplateSide& pair, const TemplateStyles& ts) {
+    std::vector<TemplateIdentity> identities;
+    auto relative = [](double a, double b) { // |a - b| over the larger, 0 for two zeros
+        const double scale = std::max(std::abs(a), std::abs(b));
+        return (scale > 0.) ? std::abs(a - b) / scale : 0.;
+    };
+
+    // The two sides' totals per cell
+    double worstTotals = 0.;
+    for (int r = 0; r < kTplNRegions; ++r)
+        for (int k = 0; k < lambda.nCells; ++k) worstTotals = std::max(worstTotals, relative(lambda.CellCount(r, k), pair.CellCount(r, k)));
+    identities.push_back({"#Lambda side N_{k} = pair side #Sigma_{s} n_{k}(s), every cell", worstTotals, 1e-12});
+
+    // The two sides against the AEE profile's entries, and the profile's two parts against it
+    const std::string aeePath = TASK_DIR_IN_FILE + "FakePolDrivers/PhiAEE/" + proxy + "/" + TEMPLATE_AEE_PROFILE;
+    const std::string partsPath = TASK_DIR_IN_FILE + TEMPLATE_INPUTS_DIR_IN_FILE + proxy + "/";
+    std::unique_ptr<TProfile3D> aee(cache.FetchClone<TProfile3D>(files.data, aeePath, false));
+    std::unique_ptr<TProfile3D> partC(cache.FetchClone<TProfile3D>(files.data, partsPath + "p3dRingAzimuthalPartVsPhiAEEVsProxyEtaVsMassRegion", false));
+    std::unique_ptr<TProfile3D> partS(cache.FetchClone<TProfile3D>(files.data, partsPath + "p3dRingPolarPartVsPhiAEEVsProxyEtaVsMassRegion", false));
+    double worstLambda = -1., worstPair = -1., worstParts = -1.;
+    if (aee && PocEdgesOf(aee->GetXaxis()) == lambda.ownEdges && PocEdgesOf(aee->GetYaxis()) == pair.ownEdges &&
+        aee->GetNbinsZ() == kTplNRegions) {
+        worstLambda = worstPair = 0.;
+        const int nX = aee->GetNbinsX(), nY = aee->GetNbinsY();
+        for (int r = 0; r < kTplNRegions; ++r) {
+            const TemplateProjection lambdaAll = ProjectAllTemplateCells(lambda, r), pairAll = ProjectAllTemplateCells(pair, r);
+            for (int ix = 1; ix <= nX; ++ix) {
+                double entries = 0.;
+                for (int iy = 0; iy <= nY + 1; ++iy) entries += aee->GetBinEntries(aee->GetBin(ix, iy, r + 1));
+                worstLambda = std::max(worstLambda, relative(lambdaAll.sum[0][ix - 1], entries));
+            }
+            for (int iy = 1; iy <= nY; ++iy) {
+                double entries = 0.;
+                for (int ix = 0; ix <= nX + 1; ++ix) entries += aee->GetBinEntries(aee->GetBin(ix, iy, r + 1));
+                worstPair = std::max(worstPair, relative(pairAll.sum[0][iy - 1], entries));
+            }
+        }
+        if (partC && partS) {
+            worstParts = 0.;
+            for (int ix = 1; ix <= nX; ++ix)
+                for (int iy = 1; iy <= nY; ++iy)
+                    for (int iz = 1; iz <= kTplNRegions; ++iz) {
+                        const int bin = aee->GetBin(ix, iy, iz);
+                        const double error = aee->GetBinError(bin);
+                        if (aee->GetBinEntries(bin) < 2. || !(error > 0.)) continue;
+                        const double residual = partC->GetBinContent(bin) + partS->GetBinContent(bin) - aee->GetBinContent(bin);
+                        worstParts = std::max(worstParts, std::abs(residual) / error);
+                    }
+        }
+    } else if (aee) {
+        WarnSkip("TemplateCorrection, identities", "the AEE profile's binning differs from the THnSparse's", files.data);
+    }
+    identities.push_back({"#Lambda side N(#phi_{AEE}) = AEE profile entries over every #eta_{Proxy}", worstLambda, 1e-12});
+    identities.push_back({"pair side n(#eta_{Proxy}) = AEE profile entries over every #phi_{AEE}", worstPair, 1e-12});
+    identities.push_back({"<cos#chi #it{C}> + <sin#chi #it{S}> = <#it{R}>, every bin, in units of its error", worstParts, 1e-2});
+
+    // The references' pair sides: the rotated jet's counts, and every reference's <cos chi> and <sin chi>
+    struct Reference { std::string file, word; VariationConfig look; bool uniform; };
+    const Reference references[] = {{files.random, "RandomJet", ts.random, true},
+                                    {files.rotated, "RotatedJet", ts.rotated, true},
+                                    {files.mixed, "MixedJet", ts.mixed, false}};
+    const std::string& etaTitle = pair.ownTitle;
+    const std::vector<double>& etaLambdaEdges = pair.cellEdges[kTplEtaLambda];
+    std::vector<ProfileBundle> cosChi;
+    auto cosChiCurve = [&](const TemplateSide& side, const VariationConfig& look) {
+        const TemplateProjection all = ProjectAllTemplateCells(side, kTplPeak);
+        std::vector<ValErr> c;
+        for (int o = 0; o < side.nOwn; ++o) c.push_back(TemplateMeanOf(all, 1, o));
+        cosChi.push_back({TemplateHistogram("hRefCosChi", side.ownEdges, c, etaTitle), look});
+    };
+    cosChiCurve(pair, ts.data);
+    double worstRotated = -1.;
+    for (const Reference& ref : references) {
+        TemplateSide refPair;
+        if (ref.file.empty() || !LoadTemplateSide(cache, ref.file, proxy, false, refPair)) continue;
+        if (!TemplateSameCells(refPair, pair) || refPair.ownEdges != pair.ownEdges) {
+            WarnSkip("TemplateCorrection, references", "a reference's cells differ from the data's", ref.file);
+            continue;
+        }
+        cosChiCurve(refPair, ref.look);
+        if (ref.word == "RotatedJet") {
+            worstRotated = 0.;
+            for (size_t i = 0; i < pair.sum[0].size(); ++i) worstRotated = std::max(worstRotated, relative(refPair.sum[0][i], pair.sum[0][i]));
+        }
+        if (etaLambdaEdges.empty()) continue;
+        const std::string refDir = dirPath + "/References/" + ref.word;
+        const std::string peak = ", " + ts.region[kTplPeak].legendLabel;
+        std::vector<double> cosMap, cosError, sinMap, sinError, pairCounts;
+        TemplatePairMeanMap(refPair, kTplPeak, 1, cosMap, cosError, &pairCounts);
+        TemplatePairMeanMap(refPair, kTplPeak, 2, sinMap, sinError);
+        const CBarTable& cBar = CBarTableFor(etaLambdaEdges, pair.ownEdges);
+        if (ref.uniform) { // A uniform relative azimuth: <cos chi> = CBar and <sin chi> = 0, up to the errors
+            std::vector<double> cosPull(cosMap.size(), std::nan("")), sinPull(sinMap.size(), std::nan(""));
+            for (size_t i = 0; i < cosMap.size(); ++i) {
+                if (!std::isnan(cosMap[i]) && cosError[i] > 0.) cosPull[i] = (cosMap[i] - cBar.value[i]) / cosError[i];
+                if (!std::isnan(sinMap[i]) && sinError[i] > 0.) sinPull[i] = sinMap[i] / sinError[i];
+            }
+            // The statistics skip the bins of few pairs (kTemplateMinPairsForPullStats), which stay on the map
+            const auto cosStats = TemplateMeanAndRms(cosPull, &pairCounts), sinStats = TemplateMeanAndRms(sinPull, &pairCounts);
+            const std::string statsOf = Form(" (mean %%.2f, RMS %%.2f in the bins of %.0f pairs or more)", kTemplateMinPairsForPullStats);
+            DrawTemplateMap(etaLambdaEdges, pair.ownEdges, cosPull, "Map_CosChiPull", head + ", " + ref.look.legendLabel +
+                            Form((": (<cos#chi> - #bar{C})/#sigma%s" + statsOf).c_str(), peak.c_str(), cosStats.first, cosStats.second),
+                            pair.cellTitles[kTplEtaLambda], etaTitle, "pull", fileRoot, refDir, true);
+            DrawTemplateMap(etaLambdaEdges, pair.ownEdges, sinPull, "Map_SinChiPull", head + ", " + ref.look.legendLabel +
+                            Form((": <sin#chi>/#sigma%s" + statsOf).c_str(), peak.c_str(), sinStats.first, sinStats.second),
+                            pair.cellTitles[kTplEtaLambda], etaTitle, "pull", fileRoot, refDir, true);
+        } else { // Mixed events: uniform only at first order, so the departure itself (note 26's kernel)
+            std::vector<double> departure(cosMap.size(), std::nan(""));
+            for (size_t i = 0; i < cosMap.size(); ++i)
+                if (!std::isnan(cosMap[i])) departure[i] = cosMap[i] - cBar.value[i];
+            DrawTemplateMap(etaLambdaEdges, pair.ownEdges, departure, "Map_CosChiMinusCBar", head + ", " + ref.look.legendLabel +
+                            ": <cos#chi> - #bar{C}" + peak, pair.cellTitles[kTplEtaLambda], etaTitle, "<cos#chi> - #bar{C}",
+                            fileRoot, refDir, true);
+        }
+    }
+    identities.push_back({"rotated jet's n_{k}(#eta_{Proxy}) = data's, every cell and bin", worstRotated, 1e-12});
+
+    // The uniform azimuth on the data's cells: Sum_k n_k(s) CBar_k(s) / Sum_k n_k(s), the rotated jet's expectation
+    if (!etaLambdaEdges.empty()) {
+        const CBarTable& cBar = CBarTableFor(etaLambdaEdges, pair.ownEdges);
+        const std::vector<TemplateProjection> perEta = ProjectTemplateAxis(pair, kTplPeak, kTplEtaLambda);
+        std::vector<ValErr> uniform;
+        for (int s = 0; s < pair.nOwn; ++s) {
+            double n = 0., weighted = 0.;
+            for (size_t iL = 0; iL < perEta.size(); ++iL) {
+                n += perEta[iL].sum[0][s];
+                weighted += perEta[iL].sum[0][s] * cBar.At(static_cast<int>(iL), s);
+            }
+            uniform.push_back(n > 0. ? ValErr{weighted / n, 1e-6} : kPocMissing); // No error: a prediction (1e-6 keeps it drawn)
+        }
+        cosChi.push_back({TemplateHistogram("hUniformCosChi", pair.ownEdges, uniform, etaTitle), ts.uniform});
+    }
+    DrawTemplateCurves(cosChi, "Canvas_CosChiVsEtaProxy", head + ": <cos#chi> of the data and its references, " +
+                       ts.region[kTplPeak].legendLabel, fileRoot, dirPath + "/References", etaTitle, "<cos#chi>", false);
+
+    // The analytic Rand. template, odd in eta_Proxy on mirror-symmetric bins
+    double worstOddness = -1.;
+    const TemplateMap isotropic = EvaluateTemplate(lambda, pair, TemplatePairSource::kIsotropic, kTplPeak);
+    const std::vector<double>& sEdges = pair.ownEdges;
+    bool mirrorBins = isotropic.valid;
+    for (size_t i = 0; i < sEdges.size() && mirrorBins; ++i) mirrorBins = std::abs(sEdges[i] + sEdges[sEdges.size() - 1 - i]) < 1e-6;
+    if (mirrorBins) {
+        double largest = 0., worst = 0.;
+        for (int s = 0; s < isotropic.nS; ++s)
+            for (int b = 0; b < isotropic.nB; ++b) {
+                largest = std::max(largest, std::abs(isotropic.value[isotropic.Index(s, b)]));
+                worst = std::max(worst, std::abs(isotropic.value[isotropic.Index(s, b)] + isotropic.value[isotropic.Index(isotropic.nS - 1 - s, b)]));
+            }
+        worstOddness = (largest > 0.) ? worst / largest : 0.;
+    }
+    identities.push_back({"analytic Rand. template odd in #eta_{Proxy}, relative to its largest value", worstOddness, 1e-9});
+
+    // The table, and the log
+    std::vector<std::string> lines;
+    for (const TemplateIdentity& id : identities) {
+        const bool checked = id.departure >= 0.;
+        const bool holds = checked && id.departure <= id.tolerance;
+        lines.push_back(id.what + ": " + (checked ? Form("largest departure %.2g (tolerance %.0g): %s", id.departure, id.tolerance,
+                                                         holds ? "holds" : "FAILS")
+                                                  : std::string("not checked (input absent)")));
+        if (checked && !holds) {
+            std::cout << "    [Identity] " << head << ": " << id.what << " departs by " << id.departure << "\n";
+            WarnSkip("TemplateCorrection, identities", "an identity of the template's inputs fails (see the log)", head);
+        }
+    }
+    DrawTemplateTextCanvas(lines, "Canvas_Identities", head + ": identities of the template's inputs", fileRoot, dirPath);
+}
+
+/**
+ * @brief SelfProxy/: TemplateChecks/SelfProxy/<Proxy>/p3dRingObservableVsSelfProxyClassVsProxySideVsMassRegion read per
+ *        class (x), proxy side (y) and mass region (z): the classes' fractions, their <R>, and the odd part
+ *        1/2 [<R>(eta > 0) - <R>(eta < 0)] per class. Daughters in the proxy put rings of opposite signs on the two sides
+ *        (note 29, sec. 4.5); class 3's <R> need not vanish, as the leading particle is at the primary vertex.
+ */
+void DrawTemplateSelfProxy(FileCache& cache, TDirectory* fileRoot, const std::string& dirPath, const std::string& head,
+                           const std::string& file, const std::string& proxy, const TemplateStyles& ts) {
+    std::unique_ptr<TProfile3D> p(cache.FetchClone<TProfile3D>(
+        file, TASK_DIR_IN_FILE + "TemplateChecks/SelfProxy/" + proxy + "/p3dRingObservableVsSelfProxyClassVsProxySideVsMassRegion", false));
+    if (!p) return; // Counted by FetchClone (doSelfProxyQA)
+    if (p->GetNbinsY() != 2 || p->GetNbinsZ() != kTplNRegions) {
+        WarnSkip("TemplateCorrection, SelfProxy", "not the consumer's (class, two proxy sides, two mass regions) profile", file);
+        return;
+    }
+    const int nClass = p->GetNbinsX();
+    std::vector<double> classEdges;
+    for (int i = 0; i <= nClass; ++i) classEdges.push_back(i);
+    const std::string classTitle = p->GetXaxis()->GetTitle();
+    auto labelled = [&](TH1D* h) { // The consumer's class labels on the categorical axis
+        for (int i = 1; i <= nClass; ++i) h->GetXaxis()->SetBinLabel(i, p->GetXaxis()->GetBinLabel(i));
+        return h;
+    };
+    std::vector<ProfileBundle> fractions, rings, oddParts;
+    for (int r : {kTplPeak, kTplSideband}) {
+        std::vector<ValErr> ring[2]; // [proxy side][class]
+        for (int side = 0; side < 2; ++side) {
+            double total = 0.;
+            for (int ix = 1; ix <= nClass; ++ix) total += p->GetBinEntries(p->GetBin(ix, side + 1, r + 1));
+            std::vector<ValErr> fraction, mean;
+            for (int ix = 1; ix <= nClass; ++ix) {
+                const int bin = p->GetBin(ix, side + 1, r + 1);
+                const double n = p->GetBinEntries(bin);
+                const double f = (total > 0.) ? n / total : 0.;
+                fraction.push_back(n > 0. ? ValErr{f, std::sqrt(f * (1. - f) / total)} : kPocMissing);
+                mean.push_back(PocMean(CellMoments(p.get(), bin)));
+                ring[side].push_back(mean.back());
+            }
+            VariationConfig look = PocRelabel(ts.region[r], ts.region[r].legendLabel + ", " + p->GetYaxis()->GetBinLabel(side + 1));
+            look.markerStyle = side ? 24 : 20;
+            fractions.push_back({labelled(TemplateHistogram("hSelfProxyFraction", classEdges, fraction, classTitle, true)), look});
+            rings.push_back({labelled(TemplateHistogram("hSelfProxyRing", classEdges, mean, classTitle, true)), look});
+        }
+        std::vector<ValErr> odd;
+        for (int ix = 0; ix < nClass; ++ix) {
+            const ValErr& neg = ring[0][ix];
+            const ValErr& pos = ring[1][ix];
+            odd.push_back((neg.second >= 0. && pos.second >= 0.)
+                              ? ValErr{0.5 * (pos.first - neg.first), 0.5 * std::sqrt(pos.second * pos.second + neg.second * neg.second)}
+                              : kPocMissing);
+        }
+        oddParts.push_back({labelled(TemplateHistogram("hSelfProxyOdd", classEdges, odd, classTitle, true)), ts.region[r]});
+    }
+    DrawTemplateCurves(fractions, "Canvas_ClassFractions", head + ": the candidate's daughters in its proxy, fractions", fileRoot,
+                       dirPath, classTitle, "fraction of the side's candidates", true);
+    DrawTemplateCurves(rings, "Canvas_RingByClass", head + ": <#it{R}> by class", fileRoot, dirPath, classTitle, "<#it{R}>", true);
+    DrawTemplateCurves(oddParts, "Canvas_RingOddPartByClass", head + ": odd part of <#it{R}> across the proxy sides", fileRoot,
+                       dirPath, classTitle, "#frac{1}{2}[<#it{R}>(#eta > 0) - <#it{R}>(#eta < 0)]", true);
+}
+
+/// @brief The two-channel residual of one file and proxy, as a line in the log: the largest |R - (cos chi C + sin chi S)|
+///        among the filled bins of TemplateChecks/<Proxy>/hTwoChannelResidual, and the entries beyond its axis.
+void LogTwoChannelResidual(FileCache& cache, const std::string& file, const std::string& proxy, const std::string& head) {
+    std::unique_ptr<TH1> h(cache.FetchClone<TH1>(file, TASK_DIR_IN_FILE + "TemplateChecks/" + proxy + "/hTwoChannelResidual", false));
+    if (!h) return; // Counted by FetchClone (doTemplateChecksQA)
+    double largest = 0.;
+    const int n = h->GetNbinsX();
+    for (int i = 1; i <= n; ++i)
+        if (h->GetBinContent(i) > 0.)
+            largest = std::max({largest, std::abs(h->GetXaxis()->GetBinLowEdge(i)), std::abs(h->GetXaxis()->GetBinUpEdge(i))});
+    const double beyond = h->GetBinContent(0) + h->GetBinContent(n + 1);
+    std::cout << "    " << head << ": two-channel residual within " << largest << ", " << beyond << " entries beyond the axis\n";
+    // The consumer's axis is the tolerance: +-1e-5 is some 20 float roundings at |R| ~ 3/alpha ~ 4, and a sound fill shows
+    // a few (T59)
+    if (beyond > 0.)
+        WarnSkip("TemplateCorrection, two-channel residual", "R differs from cos(chi) C + sin(chi) S beyond float rounding", head);
+}
+
+/**
+ * @brief TemplateCorrection/Inputs/<System>/<Species>/<Proxy>/ (see the block comment): the data's two sides made
+ *        readable, their identities, the references' pair sides, and the self-proxy classes.
+ */
+void DrawTemplateInputs(FileCache& cache, TDirectory* fileRoot, const TemplateFiles& files, const std::string& proxy,
+                        const TemplateSide& lambda, const TemplateSide& pair, const std::string& dirPath, const std::string& head,
+                        const TemplateStyles& ts) {
+    DrawTemplateOccupancy(fileRoot, dirPath + "/Occupancy", head, lambda, pair, ts);
+    DrawTemplateLambdaSide(fileRoot, dirPath + "/LambdaSide", head, lambda, ts);
+    DrawTemplatePairSide(fileRoot, dirPath + "/PairSide", head, pair, ts);
+    DrawTemplateClosures(cache, fileRoot, dirPath + "/Closures", head, files, proxy, lambda, pair, ts);
+    DrawTemplateSelfProxy(cache, fileRoot, dirPath + "/SelfProxy", head, files.data, proxy, ts);
+    LogTwoChannelResidual(cache, files.data, proxy, head);
+}
+
+/// @brief The looks of TemplateCorrection/ (TemplateStyles), from the main function's configs: the mass regions' as in the
+///        story (kStyleInPeak, kStyleOutOfPeak), and each reference's sysVariations entry (grey where absent).
+TemplateStyles TemplateStylesOf(const VariationConfig& dataConfig, const std::vector<VariationConfig>& sysVariations) {
+    TemplateStyles ts;
+    ts.region[kTplPeak]     = {"", "InPeak", kStyleInPeak.color, 1, kStyleInPeak.marker, false};
+    ts.region[kTplSideband] = {"", "OutOfPeak", kStyleOutOfPeak.color, 1, kStyleOutOfPeak.marker, false};
+    ts.data = PocRelabel(dataConfig, dataConfig.legendLabel);
+    auto lookOf = [&](const std::string& tag, const std::string& label) {
+        const auto it = std::find_if(sysVariations.begin(), sysVariations.end(), [&](const VariationConfig& v) { return v.suffix == tag; });
+        return (it != sysVariations.end()) ? PocRelabel(*it, label) : VariationConfig{"", label, kGray + 1, 1, 25, false};
+    };
+    ts.mixed   = lookOf(POC_MIXED_TAG, STORY_MIXED_LABEL);
+    ts.mixedResampled = lookOf(POC_MIXED_TAG + MIXED_RESAMPLES_TAG, STORY_MIXED_LABEL + " (" + ResampleCountOf(MIXED_RESAMPLES_TAG) +
+                                                                     " resamp.)");
+    ts.random  = lookOf(POC_RANDJET_TAG, STORY_RANDOM_LABEL);
+    ts.rotated = lookOf(POC_ROTJET_TAG, "Rotated Jet");
+    ts.uniform = {"", "#bar{C} on the data's cells (uniform relative azimuth)", kGray + 2, 2, 1, false};
+    ts.tmpl       = {"", "Template", kRed + 1, 1, 21, false};
+    ts.difference = {"", "Data - template", kViolet + 1, 1, 33, false};
+    ts.dataAzimuthal = PocMethodStyle(PocRelabel(ts.data, "Data, azimuthal part"), 22);
+    ts.dataPolar     = PocMethodStyle(PocRelabel(ts.data, "Data, polar part"), 23);
+    ts.tmplPolar     = PocMethodStyle(PocRelabel(ts.tmpl, "Template, polar part"), 32);
+    ts.differenceAzimuthal = {"", "Data - template, azimuthal part", kOrange + 3, 1, 26, false};
+    ts.ringShare  = {"", "Fraction of the ring in the template", kOrange + 7, 1, 29, false};
+    return ts;
+}
+
+/// @brief An analytic prediction's look beside its wagon's: the same colour, the open twin of its marker, dashed.
+VariationConfig TemplateAnalyticLook(const VariationConfig& wagon) {
+    static const std::map<int, int> openOf = {{20, 24}, {21, 25}, {22, 26}, {23, 32}, {29, 30}, {33, 27}, {34, 28}, {47, 46}, {8, 4}};
+    VariationConfig look = wagon;
+    const auto it = openOf.find(wagon.markerStyle);
+    look.markerStyle = (it != openOf.end()) ? it->second : 24;
+    look.lineStyle = 2;
+    look.isData = false;
+    return look;
+}
+
+// ---- Template/ and Baselines/: the template against the data, and the analytic references against their wagons ----
+//   Template/        steps 1 to 3 of note 29's appendix A, per mass region (<Region>: InPeak, OutOfPeak)
+//     PerSlice/Canvas_EtaSliceXX_<Region>  the data's profile and the template's, Data - template below (shown slices)
+//     Canvas_{p0,p1,q1}VsEta_<Region>    per eta_Proxy slice, data and template (q1: the fit with the cosine)
+//     Canvas_DeltaP0VsEta_<Region>       Data - template per slice, with the plain constant over the slices (QA)
+//     Canvas_EvenPartVsAbsEta_<Region>   the pair averages of p0 for the data, the template and Data - template, a
+//                                        constant fitted to each: Data - template's is the estimator of note 29, eq.
+//                                        template, with the data's error and the replicas' in quadrature
+//     OddPartClosure/                    T28: Canvas_OddPartVsAbsEta_<Region> (the pair half-differences of p0: data,
+//                                        template, their difference) and Canvas_RelativeMiss (the condensed miss of the
+//                                        odd part of p0, of p1 and of q1, over the data's condensed value, per region)
+//     Populations/Canvas_{B,Apop}VsEta_<Region>  T20: the data's, the template's predicted counts', Mix.'s and Rand.'s
+//     Channels/                          T27: Canvas_EvenPartVsAbsEta_<Region> (the polar part's even part, data and
+//                                        template, and Data - template on the azimuthal part and on the whole), and
+//                                        Canvas_PolarP0VsEta_<Region>
+//     Integrated/Canvas_IntegratedMean   the plain <R> of the data and of the template over every fitted bin, the
+//                                        template weighted by the data's candidates, per region
+//     RingShare/Canvas_RingShareVsAbsEta_<Region>  T26: the fraction of a ring A n_own the template carries (first order,
+//                                        isotropic decays), paired, condensed with the data's weights: the plain mean's
+//                                        share of the ring
+//     RingShare/Canvas_ResponseVsEta_<Region>  T70: the constant's responses per slice, perfect detector: r0 the data's,
+//                                        lambda_tmpl the template's, and r0 - lambda_tmpl, Data - template's, which
+//                                        Redux/'s ring amplitude divides by (TemplateRingResponseOf)
+//   Baselines/       the analytic references (note 29, tab. analytic) against their wagons, per region
+//     Canvas_{p0VsEta,EvenPartVsAbsEta}_<Ref>_<Region>, <Ref>: RotatedJet (gamma = CBar with the data's counts),
+//                                        RandomJet (counts proportional to N_k), MixedJet (the mixed file's own counts and
+//                                        Lambda side)
+//     RotatedResponse/Canvas_ResponseVsEta_<Region>  lambda_rot (note 29, eq. rotconstant), r0 and r0 - lambda_rot, for a
+//                                        perfect detector, from the pair side and CBar
+// Every prediction is read on the profile it predicts with that profile's bins and weights, so a constant difference
+// is the fit of the difference and a predicted fake cancels exactly, sine-shaped or not; the pairs are condensed with
+// the profile's errors too. A prediction's own errors come from kTemplateReplicas replicas of its inputs: each populated
+// (cell, bin) of both sides has its count moved by sqrt(N) and its means by their standard errors, independently, and the
+// whole chain is redone. They keep the correlation between slices, which share one Lambda side, and leave out the
+// covariance of the two channels within a cell (not booked). A difference adds them in quadrature to the profile's own:
+// conservative, since the two share candidates.
+
+/// @brief Replicas of a template's inputs for its errors, with a fixed seed: a rerun gives the same errors. 50 put the
+///        error of an error at 10%, enough for error bars dominated by the data's own.
+constexpr int kTemplateReplicas = 50;
+constexpr UInt_t kTemplateReplicaSeed = 29;
+
+/// @brief A side moved by its statistical errors, for one replica (see the block comment). replica starts as a copy of
+///        nominal; only its populated sums are overwritten, so an empty bin stays empty.
+void FluctuateTemplateSide(const TemplateSide& nominal, TemplateSide& replica, TRandom3& rng) {
+    for (size_t i = 0; i < nominal.sum[0].size(); ++i) {
+        const double n = nominal.sum[0][i];
+        if (!(n > 0.)) continue;
+        const double nReplica = std::max(0., n + std::sqrt(n) * rng.Gaus());
+        replica.sum[0][i] = nReplica;
+        for (int m = 1; m < kTplNMoments; ++m) {
+            const double mean = nominal.sum[m][i] / n;
+            const double variance = std::max(0., nominal.sumW2[m][i] / n - mean * mean);
+            const double error = (n > 1.) ? std::sqrt(variance / (n - 1.)) : 0.;
+            replica.sum[m][i] = nReplica * (mean + error * rng.Gaus());
+        }
+    }
+}
+
+/// @brief A Lambda side carrying a ring A n_own with A = 1 (T26): at first order and for isotropic decays a candidate's
+///        channels average to cos(chi_own) and sin(chi_own), so each cell's sums become N_k(b) times its own pairs' mean
+///        cos(chi) and sin(chi) over every eta_Proxy bin. Read through the template, it gives the fraction of the ring the
+///        template carries.
+TemplateSide TemplateRingLambdaSide(const TemplateSide& lambda, const TemplateSide& pair) {
+    TemplateSide ring = lambda;
+    for (int r = 0; r < kTplNRegions; ++r)
+        for (int k = 0; k < lambda.nCells; ++k) {
+            double n = 0., sumCos = 0., sumSin = 0.;
+            for (int s = 0; s < pair.nOwn; ++s) {
+                const size_t idx = pair.Index(r, k, s);
+                n += pair.sum[0][idx];
+                sumCos += pair.sum[1][idx];
+                sumSin += pair.sum[2][idx];
+            }
+            const double meanCos = (n > 0.) ? sumCos / n : 0., meanSin = (n > 0.) ? sumSin / n : 0.;
+            for (int b = 0; b < lambda.nOwn; ++b) {
+                const size_t idx = lambda.Index(r, k, b);
+                ring.sum[1][idx] = lambda.sum[0][idx] * meanCos;
+                ring.sum[2][idx] = lambda.sum[0][idx] * meanSin;
+            }
+        }
+    return ring;
+}
+
+/// @brief One slice of a profile a prediction is read on (the data's, a part's, a wagon's): its fitted bins
+///        (ProfileFitBins: its own weights), the phi_AEE bin of each, and the slice's eta_Proxy bins.
+struct TemplateTargetSlice {
+    bool valid = false;
+    int firstS = 0, lastS = 0;   // eta_Proxy bins, 0-based, inclusive
+    std::vector<ProfileFitBin> bins;
+    std::vector<int> ownBin;     // phi_AEE bin of each fitted bin, 0-based
+    TProfile* profile = nullptr; // The slice's profile (owned by the caller), for PerSlice/
+};
+
+/// @brief A profile a prediction is read on, slice by slice (aligned with PocEtaSlices), with its look.
+struct TemplateTarget {
+    bool valid = false;
+    VariationConfig look;
+    std::vector<TemplateTargetSlice> slices;
+};
+
+TemplateTarget TemplateTargetOf(const PocSystemSlices& sys, const std::vector<PocSlice>& slices) {
+    TemplateTarget target;
+    target.look = sys.cfg;
+    for (size_t k = 0; k < slices.size(); ++k) {
+        TemplateTargetSlice slice;
+        slice.firstS = slices[k].first - 1;
+        slice.lastS = slices[k].last - 1;
+        slice.profile = sys.profiles[k];
+        if (slice.profile && slices[k].fitted) {
+            slice.bins = ProfileFitBins(slice.profile);
+            for (const ProfileFitBin& bin : slice.bins) slice.ownBin.push_back(slice.profile->GetXaxis()->FindFixBin(bin.x) - 1);
+            slice.valid = !slice.bins.empty();
+        }
+        target.valid = target.valid || slice.valid;
+        target.slices.push_back(slice);
+    }
+    return target;
+}
+
+/// @brief What a profile's fits give per slice: p0 and p1 (kSineModel), q1 (kSineCosineModel), A_pop and B.
+struct TemplateSliceValues {
+    bool valid = false;
+    ValErr p0 = kPocMissing, p1 = kPocMissing, q1 = kPocMissing, aPop = kPocMissing, b = kPocMissing;
+};
+
+/// @brief The parameters TemplateCompare pairs over the mirror slices: p0, and the two odd amplitudes of T28.
+const std::array<ValErr TemplateSliceValues::*, 3> TEMPLATE_PAIRED_PARAMETERS = {&TemplateSliceValues::p0, &TemplateSliceValues::p1,
+                                                                                &TemplateSliceValues::q1};
+
+/// @brief The values of one slice from its fitted bins, with the fits' errors (a prediction's are replaced by the replicas').
+TemplateSliceValues TemplateValuesOf(const std::vector<ProfileFitBin>& bins) {
+    TemplateSliceValues v;
+    const ProfileFitResult sine = FitFixedScale(bins, kSineModel);
+    if (!sine.valid) return v;
+    v.valid = true;
+    v.p0 = {sine.p0, sine.p0Hesse};
+    v.p1 = {sine.p1, sine.p1Hesse};
+    const ProfileFitResult withCosine = FitFixedScale(bins, kSineCosineModel);
+    if (withCosine.valid) v.q1 = {withCosine.q1, withCosine.q1Error};
+    const PopulationHarmonics population = PopulationHarmonicsOf(bins);
+    if (population.nTotal >= 2.) {
+        v.aPop = {population.aPop, population.aPopError};
+        v.b = {population.b, population.bError};
+    }
+    return v;
+}
+
+/// @brief Which part of a template a prediction reads (EvaluateTemplate's value, azimuthal or polar).
+enum class TemplatePart { kTotal, kAzimuthal, kPolar };
+
+/**
+ * @brief A template over one target slice's fitted bins: its value per bin, the slice's eta_Proxy bins merged with the
+ *        predicted counts, in the target's bins with the target's weights, and the predicted counts as entries (so the
+ *        population's harmonics are the template's). False where the template predicts no candidate in one of the bins.
+ */
+bool TemplatePredictionBins(const TemplateMap& tmpl, TemplatePart part, const TemplateTargetSlice& target,
+                            std::vector<ProfileFitBin>& bins) {
+    bins = target.bins;
+    if (target.firstS < 0 || target.lastS >= tmpl.nS) return false;
+    for (size_t i = 0; i < bins.size(); ++i) {
+        const int b = target.ownBin[i];
+        if (b < 0 || b >= tmpl.nB) return false;
+        double count = 0., weighted = 0.;
+        for (int s = target.firstS; s <= target.lastS; ++s) {
+            const size_t m = tmpl.Index(s, b);
+            const double value = (part == TemplatePart::kTotal) ? tmpl.value[m]
+                               : (part == TemplatePart::kAzimuthal) ? tmpl.azimuthal[m] : tmpl.polar[m];
+            count += tmpl.count[m];
+            weighted += tmpl.count[m] * value;
+        }
+        if (!(count > 0.)) return false;
+        bins[i].y = weighted / count;
+        bins[i].entries = count;
+        bins[i].variance = 0.;
+    }
+    return true;
+}
+
+/// @brief A prediction read on every slice of a target: its values (TemplateValuesOf, errors to be replaced) and its value
+///        on each fitted bin.
+void ReadTemplatePrediction(const TemplateMap& tmpl, TemplatePart part, const TemplateTarget& target,
+                            std::vector<TemplateSliceValues>& values, std::vector<std::vector<double>>& binValues) {
+    values.assign(target.slices.size(), TemplateSliceValues{});
+    binValues.assign(target.slices.size(), {});
+    for (size_t k = 0; k < target.slices.size(); ++k) {
+        std::vector<ProfileFitBin> bins;
+        if (!target.slices[k].valid || !TemplatePredictionBins(tmpl, part, target.slices[k], bins)) continue;
+        values[k] = TemplateValuesOf(bins);
+        for (const ProfileFitBin& bin : bins) binValues[k].push_back(bin.y);
+    }
+}
+
+/// @brief The pair averages (even part) and half-differences (odd part) of per-slice values over the mirror pairs
+///        (PocSymmetrize), each condensed with a constant (PocFitConstant).
+struct TemplatePaired {
+    std::vector<PocAsymPoint> evenPoints, oddPoints;
+    PocConstantFit even, odd;
+};
+
+TemplatePaired TemplatePair(const std::vector<PocSlice>& slices, const std::vector<int>& mirror, const std::vector<ValErr>& perSlice) {
+    TemplatePaired paired;
+    std::vector<ValErr> evenValues, oddValues;
+    PocSymmetrize(slices, mirror, perSlice, paired.evenPoints, paired.oddPoints, evenValues);
+    for (const PocAsymPoint& pt : paired.oddPoints) oddValues.push_back({pt.y, pt.eLow});
+    paired.even = PocFitConstant(evenValues);
+    paired.odd = PocFitConstant(oddValues);
+    return paired;
+}
+
+/// @brief One parameter per slice; with weightsFrom, the values of the first with the errors of the second (a
+///        prediction weighted as its target, which is how every constant here is condensed).
+std::vector<ValErr> TemplateParameter(const std::vector<TemplateSliceValues>& values, ValErr TemplateSliceValues::*par,
+                                      const std::vector<TemplateSliceValues>* weightsFrom = nullptr) {
+    std::vector<ValErr> out;
+    for (size_t k = 0; k < values.size(); ++k) {
+        const ValErr& v = values[k].*par;
+        const bool ok = values[k].valid && v.second >= 0. &&
+                        (!weightsFrom || (k < weightsFrom->size() && (*weightsFrom)[k].valid && ((*weightsFrom)[k].*par).second >= 0.));
+        out.push_back(ok ? ValErr{v.first, weightsFrom ? ((*weightsFrom)[k].*par).second : v.second} : kPocMissing);
+    }
+    return out;
+}
+
+/// @brief A condensed constant with an extra error in quadrature to its PDG-scaled one, chi2 kept: the box then prints the
+///        true chi2/ndf, and ScaledError() is sqrt(scaled^2 + extra^2).
+PocConstantFit TemplateWithExtraError(PocConstantFit fit, double extra) {
+    if (!fit.valid) return fit;
+    const double scale2 = (fit.ndf > 0 && fit.chi2 > fit.ndf) ? fit.chi2 / fit.ndf : 1.;
+    fit.error = std::sqrt(fit.error * fit.error + extra * extra / scale2);
+    return fit;
+}
+
+/// @brief A running spread of one quantity over the replicas.
+struct TemplateSpread {
+    double n = 0., sum = 0., sum2 = 0.;
+    void Add(double v) { n += 1.; sum += v; sum2 += v * v; }
+    double Std() const { return (n > 1.) ? std::sqrt(std::max(0., (sum2 - sum * sum / n) / (n - 1.))) : 0.; }
+};
+
+/**
+ * @brief One prediction read on one target (RunTemplatePredictions), per slice and paired over the mirror pairs:
+ *  - target: the target's values, with its fits' errors;
+ *  - prediction: the prediction's, with the replicas' spread; predictedBins its value on each fitted bin;
+ *  - paired[parameter][0 target, 1 prediction, 2 target - prediction] for p0, p1 and q1 (TEMPLATE_PAIRED_PARAMETERS),
+ *    all condensed with the target's errors; the prediction's points and constants carry the replicas' spread, and the
+ *    difference's the target's errors and the replicas' in quadrature;
+ *  - the plain means over every fitted bin, both weighted by the target's candidates.
+ */
+struct TemplateComparison {
+    bool valid = false;
+    std::vector<TemplateSliceValues> target, prediction;
+    std::vector<std::vector<ValErr>> predictedBins;
+    TemplatePaired paired[3][3];
+    ValErr targetMean = kPocMissing, predictionMean = kPocMissing;
+};
+
+/// @brief A prediction to read: its pair source, mass region and part, the target it is read on, and its comparison.
+struct TemplatePredictionSpec {
+    TemplatePairSource source;
+    int region;
+    TemplatePart part;
+    const TemplateTarget* target;
+    TemplateComparison* comparison;
+};
+
+/// @brief The plain mean of a prediction over every fitted bin of a target, weighted by the target's candidates; with
+///        ofTarget, the target's own mean and its standard error (the bins' spreads and the spread between them).
+ValErr TemplatePlainMean(const TemplateTarget& target, const std::vector<std::vector<double>>* binValues) {
+    double n = 0., sum = 0.;
+    for (size_t k = 0; k < target.slices.size(); ++k) {
+        const TemplateTargetSlice& slice = target.slices[k];
+        if (!slice.valid || (binValues && (*binValues)[k].size() != slice.bins.size())) continue;
+        for (size_t i = 0; i < slice.bins.size(); ++i) {
+            n += slice.bins[i].entries;
+            sum += slice.bins[i].entries * (binValues ? (*binValues)[k][i] : slice.bins[i].y);
+        }
+    }
+    if (n < 2.) return kPocMissing;
+    const double mean = sum / n;
+    if (binValues) return {mean, 0.}; // A prediction's error is the replicas'
+    double spread = 0.;
+    for (const TemplateTargetSlice& slice : target.slices)
+        if (slice.valid)
+            for (const ProfileFitBin& bin : slice.bins) spread += bin.entries * (bin.variance + (bin.y - mean) * (bin.y - mean));
+    return {mean, std::sqrt(spread / n / n)};
+}
+
+/**
+ * @brief Evaluates every spec's template from one pair of sides, reads it on its target, and repeats over nReplicas
+ *        replicas of the two sides for the prediction's errors (see the block comment). Specs sharing a (source, region)
+ *        share one evaluation per replica.
+ */
+void RunTemplatePredictions(const TemplateSide& lambda, const TemplateSide& pair, const std::vector<PocSlice>& slices,
+                            const std::vector<int>& mirror, const std::vector<TemplatePredictionSpec>& specs, int nReplicas) {
+    // The template of each (source, region), keyed by both
+    auto keyOf = [](const TemplatePredictionSpec& spec) { return static_cast<int>(spec.source) * kTplNRegions + spec.region; };
+    auto evaluateAll = [&](const TemplateSide& lambdaSide, const TemplateSide& pairSide) {
+        std::map<int, TemplateMap> maps;
+        for (const TemplatePredictionSpec& spec : specs)
+            if (!maps.count(keyOf(spec))) maps[keyOf(spec)] = EvaluateTemplate(lambdaSide, pairSide, spec.source, spec.region);
+        return maps;
+    };
+    // One read of every spec: per slice values, per bin values, and the paired constants with the target's weights
+    struct Read {
+        std::vector<TemplateSliceValues> values;
+        std::vector<std::vector<double>> binValues;
+        TemplatePaired paired[3];
+        ValErr mean = kPocMissing;
+    };
+    auto readAll = [&](const std::map<int, TemplateMap>& maps) {
+        std::vector<Read> reads(specs.size());
+        for (size_t i = 0; i < specs.size(); ++i) {
+            const TemplateMap& tmpl = maps.at(keyOf(specs[i]));
+            if (!tmpl.valid || specs[i].comparison->target.empty()) continue; // No template, or no target to read it on
+            ReadTemplatePrediction(tmpl, specs[i].part, *specs[i].target, reads[i].values, reads[i].binValues);
+            for (size_t p = 0; p < TEMPLATE_PAIRED_PARAMETERS.size(); ++p)
+                reads[i].paired[p] = TemplatePair(slices, mirror, TemplateParameter(reads[i].values, TEMPLATE_PAIRED_PARAMETERS[p],
+                                                                                     &specs[i].comparison->target));
+            reads[i].mean = TemplatePlainMean(*specs[i].target, &reads[i].binValues);
+        }
+        return reads;
+    };
+
+    // The targets' own values first: the weights of every prediction's constants
+    for (const TemplatePredictionSpec& spec : specs) {
+        TemplateComparison& cmp = *spec.comparison;
+        cmp = TemplateComparison{};
+        if (!spec.target || !spec.target->valid) continue;
+        for (const TemplateTargetSlice& slice : spec.target->slices)
+            cmp.target.push_back(slice.valid ? TemplateValuesOf(slice.bins) : TemplateSliceValues{});
+        cmp.targetMean = TemplatePlainMean(*spec.target, nullptr);
+    }
+
+    // The nominal reads
+    const std::vector<Read> nominal = readAll(evaluateAll(lambda, pair));
+
+    // The replicas: per spec, the spread of every per-slice value, bin value, paired point and constant, and mean
+    struct Spreads {
+        std::vector<std::array<TemplateSpread, 5>> values;     // [slice][p0, p1, q1, aPop, b]
+        std::vector<std::vector<TemplateSpread>> bins;         // [slice][fitted bin]
+        std::array<std::vector<TemplateSpread>, 3> evenPoints, oddPoints; // [parameter][pair]
+        std::array<TemplateSpread, 3> even, odd;               // [parameter]
+        TemplateSpread mean;
+    };
+    std::vector<Spreads> spreads(specs.size());
+    for (size_t i = 0; i < specs.size(); ++i) {
+        spreads[i].values.resize(nominal[i].values.size());
+        spreads[i].bins.resize(nominal[i].binValues.size());
+        for (size_t k = 0; k < nominal[i].binValues.size(); ++k) spreads[i].bins[k].resize(nominal[i].binValues[k].size());
+        for (size_t p = 0; p < 3; ++p) {
+            spreads[i].evenPoints[p].resize(nominal[i].paired[p].evenPoints.size());
+            spreads[i].oddPoints[p].resize(nominal[i].paired[p].oddPoints.size());
+        }
+    }
+    TRandom3 rng(kTemplateReplicaSeed);
+    TemplateSide lambdaReplica = lambda, pairReplica = pair;
+    const std::array<ValErr TemplateSliceValues::*, 5> allValues = {&TemplateSliceValues::p0, &TemplateSliceValues::p1,
+                                                                    &TemplateSliceValues::q1, &TemplateSliceValues::aPop,
+                                                                    &TemplateSliceValues::b};
+    for (int r = 0; r < nReplicas; ++r) {
+        FluctuateTemplateSide(lambda, lambdaReplica, rng);
+        FluctuateTemplateSide(pair, pairReplica, rng);
+        const std::vector<Read> reads = readAll(evaluateAll(lambdaReplica, pairReplica));
+        for (size_t i = 0; i < specs.size(); ++i) {
+            Spreads& sp = spreads[i];
+            for (size_t k = 0; k < sp.values.size() && k < reads[i].values.size(); ++k) {
+                if (!reads[i].values[k].valid || !nominal[i].values[k].valid) continue;
+                for (size_t v = 0; v < allValues.size(); ++v)
+                    if ((reads[i].values[k].*allValues[v]).second >= 0.) sp.values[k][v].Add((reads[i].values[k].*allValues[v]).first);
+                if (reads[i].binValues[k].size() == sp.bins[k].size())
+                    for (size_t j = 0; j < sp.bins[k].size(); ++j) sp.bins[k][j].Add(reads[i].binValues[k][j]);
+            }
+            for (size_t p = 0; p < 3; ++p) {
+                // The pairs are those of the nominal read only where the replica kept every one of them
+                if (reads[i].paired[p].evenPoints.size() == sp.evenPoints[p].size())
+                    for (size_t j = 0; j < sp.evenPoints[p].size(); ++j) sp.evenPoints[p][j].Add(reads[i].paired[p].evenPoints[j].y);
+                if (reads[i].paired[p].oddPoints.size() == sp.oddPoints[p].size())
+                    for (size_t j = 0; j < sp.oddPoints[p].size(); ++j) sp.oddPoints[p][j].Add(reads[i].paired[p].oddPoints[j].y);
+                if (reads[i].paired[p].even.valid) sp.even[p].Add(reads[i].paired[p].even.value);
+                if (reads[i].paired[p].odd.valid) sp.odd[p].Add(reads[i].paired[p].odd.value);
+            }
+            if (reads[i].mean.second >= 0.) sp.mean.Add(reads[i].mean.first);
+        }
+    }
+
+    // A prediction's paired points and constant with the replicas' spreads; the constant's chi2 is then that of the points
+    // around it with those errors, a measure of its flatness rather than a test, since the slices share one Lambda side
+    // (none without replicas)
+    auto withReplicaErrors = [](std::vector<PocAsymPoint>& points, const std::vector<TemplateSpread>& pointSpreads,
+                                PocConstantFit& fit, const TemplateSpread& fitSpread) {
+        int used = 0;
+        fit.chi2 = 0.;
+        for (size_t j = 0; j < points.size() && j < pointSpreads.size(); ++j) {
+            const double e = pointSpreads[j].Std();
+            points[j].eLow = points[j].eHigh = e;
+            if (!(e > 0.)) continue;
+            fit.chi2 += (points[j].y - fit.value) * (points[j].y - fit.value) / (e * e);
+            ++used;
+        }
+        fit.error = fitSpread.Std();
+        fit.ndf = (used > 1) ? used - 1 : 0;
+    };
+
+    // The comparisons: the nominal values with the replicas' spreads, and the differences
+    for (size_t i = 0; i < specs.size(); ++i) {
+        TemplateComparison& cmp = *specs[i].comparison;
+        if (cmp.target.empty()) continue;
+        const Read& nom = nominal[i];
+        const Spreads& sp = spreads[i];
+        cmp.prediction = nom.values;
+        for (size_t k = 0; k < cmp.prediction.size(); ++k)
+            for (size_t v = 0; v < allValues.size(); ++v)
+                if ((cmp.prediction[k].*allValues[v]).second >= 0.) (cmp.prediction[k].*allValues[v]).second = sp.values[k][v].Std();
+        cmp.predictedBins.assign(nom.binValues.size(), {});
+        for (size_t k = 0; k < nom.binValues.size(); ++k)
+            for (size_t j = 0; j < nom.binValues[k].size(); ++j) cmp.predictedBins[k].push_back({nom.binValues[k][j], sp.bins[k][j].Std()});
+        for (size_t p = 0; p < TEMPLATE_PAIRED_PARAMETERS.size(); ++p) {
+            const auto par = TEMPLATE_PAIRED_PARAMETERS[p];
+            cmp.paired[p][0] = TemplatePair(slices, mirror, TemplateParameter(cmp.target, par));
+            TemplatePaired predicted = nom.paired[p];
+            withReplicaErrors(predicted.evenPoints, sp.evenPoints[p], predicted.even, sp.even[p]);
+            withReplicaErrors(predicted.oddPoints, sp.oddPoints[p], predicted.odd, sp.odd[p]);
+            cmp.paired[p][1] = predicted;
+            // Target - prediction, per slice with the target's errors, then the replicas' added to every point and constant
+            std::vector<ValErr> difference;
+            const std::vector<ValErr> targetValues = TemplateParameter(cmp.target, par);
+            const std::vector<ValErr> predictionValues = TemplateParameter(nom.values, par);
+            for (size_t k = 0; k < targetValues.size(); ++k)
+                difference.push_back((targetValues[k].second >= 0. && predictionValues[k].second >= 0.)
+                                         ? ValErr{targetValues[k].first - predictionValues[k].first, targetValues[k].second}
+                                         : kPocMissing);
+            TemplatePaired diff = TemplatePair(slices, mirror, difference);
+            if (diff.evenPoints.size() == sp.evenPoints[p].size())
+                for (size_t j = 0; j < diff.evenPoints.size(); ++j) {
+                    const double e = std::sqrt(diff.evenPoints[j].eLow * diff.evenPoints[j].eLow + sp.evenPoints[p][j].Std() * sp.evenPoints[p][j].Std());
+                    diff.evenPoints[j].eLow = diff.evenPoints[j].eHigh = e;
+                }
+            if (diff.oddPoints.size() == sp.oddPoints[p].size())
+                for (size_t j = 0; j < diff.oddPoints.size(); ++j) {
+                    const double e = std::sqrt(diff.oddPoints[j].eLow * diff.oddPoints[j].eLow + sp.oddPoints[p][j].Std() * sp.oddPoints[p][j].Std());
+                    diff.oddPoints[j].eLow = diff.oddPoints[j].eHigh = e;
+                }
+            diff.even = TemplateWithExtraError(diff.even, sp.even[p].Std());
+            diff.odd = TemplateWithExtraError(diff.odd, sp.odd[p].Std());
+            cmp.paired[p][2] = diff;
+        }
+        cmp.predictionMean = (nom.mean.second >= 0.) ? ValErr{nom.mean.first, sp.mean.Std()} : kPocMissing;
+        cmp.valid = true;
+    }
+}
+
+/// @brief One series over the slices (x the slice centre, width the slice's), from per-slice values.
+PocAsymSeries TemplateSliceSeries(const VariationConfig& look, const std::vector<PocSlice>& slices, const std::vector<ValErr>& values) {
+    PocAsymSeries series{look, {}};
+    for (size_t k = 0; k < slices.size() && k < values.size(); ++k)
+        if (values[k].second >= 0.)
+            series.points.push_back({0.5 * (slices[k].lo + slices[k].hi), slices[k].hi - slices[k].lo, values[k].first,
+                                     values[k].second, values[k].second});
+    return series;
+}
+
+/// @brief The difference of two per-slice values, the errors in quadrature (Data - wagon: separate consumer runs).
+std::vector<ValErr> TemplateDifference(const std::vector<ValErr>& a, const std::vector<ValErr>& b) {
+    std::vector<ValErr> out;
+    for (size_t k = 0; k < a.size() && k < b.size(); ++k)
+        out.push_back((a[k].second >= 0. && b[k].second >= 0.)
+                          ? ValErr{a[k].first - b[k].first, std::sqrt(a[k].second * a[k].second + b[k].second * b[k].second)}
+                          : kPocMissing);
+    return out;
+}
+
+/// @brief The looks of one comparison's three series: the target's, the prediction's, and their difference's.
+struct TemplateLooks { VariationConfig target, prediction, difference; };
+
+/**
+ * @brief The canvases of one comparison in one folder: p0 per slice (target and prediction), and the even and odd parts of
+ *        p0 over |eta_Proxy| (target, prediction, target - prediction), each with its constant. stem names them
+ *        ("Canvas_p0VsEta<stem>", "Canvas_EvenPartVsAbsEta<stem>", "Canvas_OddPartVsAbsEta<stem>").
+ */
+void DrawTemplateComparisonP0(const TemplateComparison& cmp, const std::vector<PocSlice>& slices, const TemplateLooks& looks,
+                              const std::string& stem, const std::string& head, TDirectory* fileRoot, const std::string& dirPath,
+                              const std::string& etaTitle, const std::string& yTitle) {
+    if (!cmp.valid) return;
+    const double xLo = slices.front().lo, xHi = slices.back().hi;
+    DrawPocAsymSeries({TemplateSliceSeries(looks.target, slices, TemplateParameter(cmp.target, &TemplateSliceValues::p0)),
+                       TemplateSliceSeries(looks.prediction, slices, TemplateParameter(cmp.prediction, &TemplateSliceValues::p0))},
+                      xLo, xHi, "Canvas_p0VsEta" + stem, head + ": p_{0} per slice", fileRoot, dirPath, etaTitle, "p_{0} of " + yTitle, true);
+    const TemplatePaired* p0 = cmp.paired[0];
+    DrawPocAsymSeries({{looks.target, p0[0].evenPoints}, {looks.prediction, p0[1].evenPoints}, {looks.difference, p0[2].evenPoints}},
+                      0., xHi, "Canvas_EvenPartVsAbsEta" + stem, head + ": even part of p_{0} over the mirror pairs", fileRoot,
+                      dirPath, "|" + etaTitle + "|", "#frac{1}{2}[p_{0}(+#eta) + p_{0}(-#eta)]", true, {p0[0].even, p0[1].even, p0[2].even});
+    DrawPocAsymSeries({{looks.target, p0[0].oddPoints}, {looks.prediction, p0[1].oddPoints}, {looks.difference, p0[2].oddPoints}},
+                      0., xHi, "Canvas_OddPartVsAbsEta" + stem, head + ": odd part of p_{0} over the mirror pairs", fileRoot,
+                      dirPath, "|" + etaTitle + "|", "#frac{1}{2}[p_{0}(+#eta) - p_{0}(-#eta)]", true, {p0[0].odd, p0[1].odd, p0[2].odd});
+}
+
+/// @brief What Template/ keeps of one (system, species, proxy) for the stages that follow: the slices, and every
+///        comparison per mass region.
+
+/// @brief The profiles a cell's predictions are read on (BuildTemplateTargets), per mass region: the data and its two parts,
+///        and the wagons.
+enum TemplateTargetIndex { kTgtData, kTgtDataAzimuthal, kTgtDataPolar, kTgtMixed, kTgtMixedResampled, kTgtRandom, kTgtRotated, kTgtN };
+
+/// @brief The references of Closures/ and Breakdown/, in the order of TemplateCellResult::closures.
+enum TemplateReference { kRefMixed, kRefRandom, kRefRotated, kRefN };
+
+/// @brief The slices of one (system, species, proxy), the story's, and every target on them. The slice profiles are owned
+///        here, and the targets point at them.
+struct TemplateCellTargets {
+    std::vector<PocSlice> slices;
+    std::vector<int> mirror;
+    TemplateTarget targets[kTgtN][kTplNRegions];
+    std::vector<std::unique_ptr<TH1>> owned;
+};
+
+/**
+ * @brief The slices and the targets of one (system, species, proxy). The slices are PocEtaSlices of the data's
+ *        all-candidates map (booked with doFakePolDiagnosticsQA), or else of its peak, which has the same occupancy to the
+ *        bin. A target whose file is empty or absent stays invalid.
+ * @return False without the data's map, or with a binning other than the THnSparse's.
+ */
+bool BuildTemplateTargets(FileCache& cache, const TemplateFiles& files, const std::string& proxy, const TemplateSide& lambda,
+                          const TemplateSide& pair, const std::string& where, const std::string& head, const TemplateStyles& ts,
+                          TemplateCellTargets& tg) {
+    std::unique_ptr<TProfile2D> ref(PocFetchAeeEtaMap(cache, files.data, proxy));
+    if (!ref) ref.reset(PocFetchAeeEtaMapRegion(cache, files.data, proxy, kPocRegionPeak));
+    if (!ref) return false; // Counted by the fetch
+    if (PocEdgesOf(ref->GetXaxis()) != lambda.ownEdges || PocEdgesOf(ref->GetYaxis()) != pair.ownEdges) {
+        WarnSkip("TemplateCorrection, Template", "the AEE profile's binning differs from the THnSparse's", files.data);
+        return false;
+    }
+    tg.slices = PocEtaSlices(ref.get(), head + " template eta slices");
+    if (tg.slices.empty()) return false; // Warned by PocEtaSlices
+    tg.mirror = PocMirrorOf(tg.slices);
+
+    const std::string partsDir = TEMPLATE_INPUTS_DIR_IN_FILE + proxy + "/";
+    struct TargetSpec { std::string file, mapPath; VariationConfig look; };
+    const TargetSpec targetSpecs[kTgtN] = {
+        {files.data, "", ts.data},
+        {files.data, partsDir + "p3dRingAzimuthalPartVsPhiAEEVsProxyEtaVsMassRegion", ts.dataAzimuthal},
+        {files.data, partsDir + "p3dRingPolarPartVsPhiAEEVsProxyEtaVsMassRegion", ts.dataPolar},
+        {files.mixed, "", ts.mixed},
+        {files.mixedResampled, "", ts.mixedResampled},
+        {files.random, "", ts.random},
+        {files.rotated, "", ts.rotated}};
+    for (int r = 0; r < kTplNRegions; ++r) {
+        std::vector<PocFitSample> samples;
+        for (int t = 0; t < kTgtN; ++t) {
+            VariationConfig look = targetSpecs[t].look;
+            look.legendLabel += " " + ts.region[r].legendLabel; // Unique, to find each sample back
+            samples.push_back({look, targetSpecs[t].file, r + 1, targetSpecs[t].mapPath});
+        }
+        std::vector<TH1*> owned;
+        const std::vector<PocSystemSlices> systems = PocSliceSamples(cache, ref.get(), tg.slices, samples, proxy, where, owned);
+        for (TH1* h : owned) tg.owned.emplace_back(h);
+        for (const PocSystemSlices& sys : systems)
+            for (int t = 0; t < kTgtN; ++t)
+                if (sys.cfg.legendLabel == samples[t].cfg.legendLabel) {
+                    tg.targets[t][r] = TemplateTargetOf(sys, tg.slices);
+                    tg.targets[t][r].look = targetSpecs[t].look;
+                }
+    }
+    return tg.targets[kTgtData][kTplPeak].valid || tg.targets[kTgtData][kTplSideband].valid;
+}
+
+/// @brief What one (system, species, proxy) computes (ComputeTemplateCell), for its canvases and for the stages that
+///        compare cells: the slices, and every comparison per mass region.
+struct TemplateCellResult {
+    bool valid = false;
+    std::vector<PocSlice> slices;
+    std::vector<int> mirror;
+    std::string etaTitle; // The eta_Proxy axis title, for the canvases drawn across cells
+    TemplateComparison onData[kTplNRegions];                          // The template read on the data
+    TemplateComparison azimuthal[kTplNRegions], polar[kTplNRegions];  // Its parts read on the data's parts
+    TemplateComparison rotatedOnData[kTplNRegions];                   // The analytic rotated jet read on the data
+    TemplateComparison rotated[kTplNRegions], random[kTplNRegions], mixed[kTplNRegions]; // The analytic baselines on their wagons
+    TemplateComparison closures[kRefN][kTplNRegions];                 // Each reference's own template on its wagon
+    TemplateComparison ringShare[kTplNRegions];                       // T26
+    std::vector<TemplateSliceValues> wagons[4][kTplNRegions];         // The wagons' own values: Mix., Mix. resampled, Rand., rotated
+};
+
+/**
+ * @brief Every comparison of one (system, species, proxy), on the targets of BuildTemplateTargets:
+ *  - from the data's two sides, with replicas: the template on the data and its parts on the data's parts, the analytic
+ *    rotated jet on the data and on its wagon, and the analytic random direction on its wagon;
+ *  - from each reference's own two sides, with replicas: its template on its wagon (Closures/), and for Mix. the analytic
+ *    baseline too, which keeps the mixed file's pools;
+ *  - the ring share, nominal only (a fraction, with no statistics of its own to speak of).
+ */
+TemplateCellResult ComputeTemplateCell(FileCache& cache, const TemplateFiles& files, const std::string& proxy,
+                                       const TemplateSide& lambda, const TemplateSide& pair, const TemplateCellTargets& tg) {
+    TemplateCellResult result;
+    result.slices = tg.slices;
+    result.mirror = tg.mirror;
+    result.etaTitle = pair.ownTitle;
+    std::vector<TemplatePredictionSpec> specs;
+    for (int r = 0; r < kTplNRegions; ++r) {
+        specs.push_back({TemplatePairSource::kOwnMoments, r, TemplatePart::kTotal, &tg.targets[kTgtData][r], &result.onData[r]});
+        specs.push_back({TemplatePairSource::kOwnMoments, r, TemplatePart::kAzimuthal, &tg.targets[kTgtDataAzimuthal][r], &result.azimuthal[r]});
+        specs.push_back({TemplatePairSource::kOwnMoments, r, TemplatePart::kPolar, &tg.targets[kTgtDataPolar][r], &result.polar[r]});
+        specs.push_back({TemplatePairSource::kAnalytic, r, TemplatePart::kTotal, &tg.targets[kTgtData][r], &result.rotatedOnData[r]});
+        specs.push_back({TemplatePairSource::kAnalytic, r, TemplatePart::kTotal, &tg.targets[kTgtRotated][r], &result.rotated[r]});
+        specs.push_back({TemplatePairSource::kIsotropic, r, TemplatePart::kTotal, &tg.targets[kTgtRandom][r], &result.random[r]});
+    }
+    RunTemplatePredictions(lambda, pair, tg.slices, tg.mirror, specs, kTemplateReplicas);
+
+    struct Reference { const std::string* file; int target; TemplateComparison* closures; TemplateComparison* analytic; };
+    const Reference references[kRefN] = {{&files.mixed, kTgtMixed, result.closures[kRefMixed], result.mixed},
+                                         {&files.random, kTgtRandom, result.closures[kRefRandom], nullptr},
+                                         {&files.rotated, kTgtRotated, result.closures[kRefRotated], nullptr}};
+    for (const Reference& ref : references) {
+        TemplateSide refLambda, refPair;
+        if (ref.file->empty() || !LoadTemplateSide(cache, *ref.file, proxy, true, refLambda) ||
+            !LoadTemplateSide(cache, *ref.file, proxy, false, refPair))
+            continue; // Counted by the loader
+        if (!TemplateSameCells(refLambda, refPair) || !TemplateSameCells(refLambda, lambda) || refLambda.ownEdges != lambda.ownEdges ||
+            refPair.ownEdges != pair.ownEdges) {
+            WarnSkip("TemplateCorrection, references", "a reference's cells or bins differ from the data's", *ref.file);
+            continue;
+        }
+        std::vector<TemplatePredictionSpec> refSpecs;
+        for (int r = 0; r < kTplNRegions; ++r) {
+            refSpecs.push_back({TemplatePairSource::kOwnMoments, r, TemplatePart::kTotal, &tg.targets[ref.target][r], &ref.closures[r]});
+            if (ref.analytic)
+                refSpecs.push_back({TemplatePairSource::kAnalytic, r, TemplatePart::kTotal, &tg.targets[ref.target][r], &ref.analytic[r]});
+        }
+        RunTemplatePredictions(refLambda, refPair, tg.slices, tg.mirror, refSpecs, kTemplateReplicas);
+    }
+
+    std::vector<TemplatePredictionSpec> ringSpecs;
+    for (int r = 0; r < kTplNRegions; ++r)
+        ringSpecs.push_back({TemplatePairSource::kOwnMoments, r, TemplatePart::kTotal, &tg.targets[kTgtData][r], &result.ringShare[r]});
+    RunTemplatePredictions(TemplateRingLambdaSide(lambda, pair), pair, tg.slices, tg.mirror, ringSpecs, 0);
+
+    const int wagonTargets[4] = {kTgtMixed, kTgtMixedResampled, kTgtRandom, kTgtRotated};
+    for (int w = 0; w < 4; ++w)
+        for (int r = 0; r < kTplNRegions; ++r)
+            for (const TemplateTargetSlice& slice : tg.targets[wagonTargets[w]][r].slices)
+                result.wagons[w][r].push_back(slice.valid ? TemplateValuesOf(slice.bins) : TemplateSliceValues{});
+    result.valid = true;
+    return result;
+}
+
+/// @brief One column per mass region, labelled by the regions' looks, from values per region index.
+TH1D* TemplateRegionHistogram(const std::vector<ValErr>& values, const std::string& stem, const TemplateStyles& ts) {
+    TH1D* h = TemplateHistogram(stem, {0., 1., 2.}, values, "mass region", true);
+    for (int r = 0; r < kTplNRegions; ++r) h->GetXaxis()->SetBinLabel(r + 1, ts.region[r].legendLabel.c_str());
+    return h;
+}
+
+/**
+ * @brief Template/ of one (system, species, proxy) (see the block comment above), from ComputeTemplateCell's result.
+ * @param writePerSlice PerSlice/ (one canvas per shown slice and region, the bulk of the folder).
+ */
+void DrawTemplateStep(TDirectory* fileRoot, const TemplateCellResult& result, const TemplateCellTargets& tg, const TemplateSide& lambda,
+                      const std::string& where, const std::string& head, const TemplateStyles& ts, bool writePerSlice) {
+    const std::vector<PocSlice>& slices = result.slices;
+    const std::string templateDir = TEMPLATE_DIR + "/Template/" + where;
+    const std::string& etaTitle = result.etaTitle;
+    const std::string& phiTitle = lambda.ownTitle;
+    const std::string ringTitle = "<#it{R}>";
+    const double xLo = slices.front().lo, xHi = slices.back().hi;
+    std::vector<ValErr> integratedValues[3]; // [data, template, Data - template][region index]
+    for (auto& v : integratedValues) v.assign(kTplNRegions, kPocMissing);
+    std::vector<ValErr> relativeMiss[kTplNRegions];
+    for (int r : {kTplPeak, kTplSideband}) { // Creation order is browsing order: the peak first
+        const std::string region = ts.region[r].legendLabel, tail = "_" + region, headR = head + ", " + region;
+        const TemplateComparison& onData = result.onData[r];
+        relativeMiss[r].assign(3, kPocMissing);
+        if (!onData.valid) {
+            CountSkip("TemplateCorrection, Template", "no data profile in this region", where + "/" + region);
+            continue;
+        }
+
+        // PerSlice/: the profiles, Data - template below
+        for (size_t k = 0; k < slices.size() && writePerSlice; ++k) {
+            const TemplateTargetSlice& slice = tg.targets[kTgtData][r].slices[k];
+            if (!slices[k].shown || !slice.valid || onData.predictedBins[k].size() != slice.bins.size()) continue;
+            std::vector<ValErr> predicted(lambda.nOwn, kPocMissing);
+            for (size_t i = 0; i < slice.bins.size(); ++i) predicted[slice.ownBin[i]] = onData.predictedBins[k][i];
+            std::unique_ptr<TH1D> tmplHist(TemplateHistogram("hTemplateSlice", lambda.ownEdges, predicted, phiTitle));
+            VariationConfig dataLook = ts.data;
+            dataLook.isData = true; // The reference of the lower pad
+            DrawComparisonCanvas({{slice.profile, dataLook}, {tmplHist.get(), ts.tmpl}}, Form("Canvas_EtaSlice%02zu%s", k, tail.c_str()),
+                                 headR + ", " + slices[k].label + ": data and template", EnsureDir(fileRoot, templateDir + "/PerSlice"),
+                                 ProfileConfig{}, phiTitle, ringTitle, kDifference);
+        }
+
+        // The parameters per slice, and the even part of p0
+        const std::string pName[3] = {"p0", "p1", "q1"}, pText[3] = {"p_{0}", "p_{1}", "q_{1}"};
+        for (int p = 0; p < 3; ++p) {
+            const auto par = TEMPLATE_PAIRED_PARAMETERS[p];
+            DrawPocAsymSeries({TemplateSliceSeries(ts.data, slices, TemplateParameter(onData.target, par)),
+                               TemplateSliceSeries(ts.tmpl, slices, TemplateParameter(onData.prediction, par))},
+                              xLo, xHi, "Canvas_" + pName[p] + "VsEta" + tail, headR + ": " + pText[p] + " per slice" +
+                              (p == 2 ? " (fit with the cosine)" : ""), fileRoot, templateDir, etaTitle, pText[p] + " of " + ringTitle, true);
+        }
+        const std::vector<ValErr> deltaP0 = TemplateDifference(TemplateParameter(onData.target, &TemplateSliceValues::p0),
+                                                               TemplateParameter(onData.prediction, &TemplateSliceValues::p0));
+        std::vector<ValErr> deltaP0Data; // For the plain constant: the data's errors as weights, as everywhere
+        for (size_t k = 0; k < deltaP0.size(); ++k)
+            deltaP0Data.push_back(deltaP0[k].second >= 0. ? ValErr{deltaP0[k].first, onData.target[k].p0.second} : kPocMissing);
+        DrawPocAsymSeries({TemplateSliceSeries(ts.difference, slices, deltaP0)}, xLo, xHi, "Canvas_DeltaP0VsEta" + tail,
+                          headR + ": Data - template per slice (QA: the plain constant)", fileRoot, templateDir, etaTitle,
+                          "#Deltap_{0}", true, {PocFitConstant(deltaP0Data)});
+        const TemplatePaired* p0 = onData.paired[0];
+        DrawPocAsymSeries({{ts.data, p0[0].evenPoints}, {ts.tmpl, p0[1].evenPoints}, {ts.difference, p0[2].evenPoints}}, 0., xHi,
+                          "Canvas_EvenPartVsAbsEta" + tail, headR + ": even part of p_{0} over the mirror pairs", fileRoot,
+                          templateDir, "|" + etaTitle + "|", "#frac{1}{2}[p_{0}(+#eta) + p_{0}(-#eta)]", true,
+                          {p0[0].even, p0[1].even, p0[2].even});
+        std::cout << "    " << headR << ": Data - template, even part of p0 = " << p0[2].even.value << " +- "
+                  << p0[2].even.ScaledError() << " (data alone: " << p0[0].even.value << ")\n";
+
+        // OddPartClosure/ (T28): the template must reproduce what carries no signal
+        DrawPocAsymSeries({{ts.data, p0[0].oddPoints}, {ts.tmpl, p0[1].oddPoints}, {ts.difference, p0[2].oddPoints}}, 0., xHi,
+                          "Canvas_OddPartVsAbsEta" + tail, headR + ": odd part of p_{0} over the mirror pairs", fileRoot,
+                          templateDir + "/OddPartClosure", "|" + etaTitle + "|", "#frac{1}{2}[p_{0}(+#eta) - p_{0}(-#eta)]", true,
+                          {p0[0].odd, p0[1].odd, p0[2].odd});
+        for (int p = 0; p < 3; ++p) {
+            const PocConstantFit& dataOdd = onData.paired[p][0].odd;
+            const PocConstantFit& missOdd = onData.paired[p][2].odd;
+            if (dataOdd.valid && missOdd.valid && dataOdd.value != 0.)
+                relativeMiss[r][p] = {missOdd.value / dataOdd.value, missOdd.ScaledError() / std::abs(dataOdd.value)};
+        }
+
+        // Populations/ (T20): the data's harmonics against the template's predicted counts and the wagons'
+        const std::string popName[2] = {"B", "Apop"}, popText[2] = {"B = 2<cos#phi_{AEE}>", "A_{pop} = 2<sin#phi_{AEE}>"};
+        ValErr TemplateSliceValues::*popPar[2] = {&TemplateSliceValues::b, &TemplateSliceValues::aPop};
+        for (int q = 0; q < 2; ++q) {
+            std::vector<PocAsymSeries> series = {TemplateSliceSeries(ts.data, slices, TemplateParameter(onData.target, popPar[q])),
+                                                 TemplateSliceSeries(ts.tmpl, slices, TemplateParameter(onData.prediction, popPar[q]))};
+            const int wagonIndex[3] = {0, 2, 3}; // Mix., Rand. and the rotated jet of TemplateCellResult::wagons
+            const int wagonTarget[3] = {kTgtMixed, kTgtRandom, kTgtRotated};
+            for (int w = 0; w < 3; ++w)
+                if (tg.targets[wagonTarget[w]][r].valid)
+                    series.push_back(TemplateSliceSeries(tg.targets[wagonTarget[w]][r].look, slices,
+                                                         TemplateParameter(result.wagons[wagonIndex[w]][r], popPar[q])));
+            DrawPocAsymSeries(series, xLo, xHi, "Canvas_" + popName[q] + "VsEta" + tail, headR + ": " + popText[q] + " per slice",
+                              fileRoot, templateDir + "/Populations", etaTitle, popText[q], false);
+        }
+
+        // Channels/ (T27): the polar channel's even part, and Data - template on the azimuthal part
+        const TemplateComparison& az = result.azimuthal[r];
+        const TemplateComparison& pol = result.polar[r];
+        if (az.valid && pol.valid) {
+            DrawPocAsymSeries({{ts.dataPolar, pol.paired[0][0].evenPoints}, {ts.tmplPolar, pol.paired[0][1].evenPoints},
+                               {ts.differenceAzimuthal, az.paired[0][2].evenPoints}, {ts.difference, p0[2].evenPoints}}, 0., xHi,
+                              "Canvas_EvenPartVsAbsEta" + tail, headR + ": even part of p_{0} by channel", fileRoot,
+                              templateDir + "/Channels", "|" + etaTitle + "|", "#frac{1}{2}[p_{0}(+#eta) + p_{0}(-#eta)]", true,
+                              {pol.paired[0][0].even, pol.paired[0][1].even, az.paired[0][2].even, p0[2].even});
+            DrawPocAsymSeries({TemplateSliceSeries(ts.dataPolar, slices, TemplateParameter(pol.target, &TemplateSliceValues::p0)),
+                               TemplateSliceSeries(ts.tmplPolar, slices, TemplateParameter(pol.prediction, &TemplateSliceValues::p0))},
+                              xLo, xHi, "Canvas_PolarP0VsEta" + tail, headR + ": p_{0} of the polar part per slice", fileRoot,
+                              templateDir + "/Channels", etaTitle, "p_{0} of <sin#chi #it{S}>", true);
+        }
+
+        // RingShare/ (T26)
+        const TemplateComparison& ring = result.ringShare[r];
+        if (ring.valid)
+            DrawPocAsymSeries({{ts.ringShare, ring.paired[0][1].evenPoints}}, 0., xHi, "Canvas_RingShareVsAbsEta" + tail,
+                              headR + ": the fraction of a ring A #hat{n}_{own} the template carries (CellRefinement/: per binning)",
+                              fileRoot, templateDir + "/RingShare", "|" + etaTitle + "|", "even part of p_{0} per unit A", true,
+                              {ring.paired[0][1].even});
+
+        // Integrated/: the plain means
+        integratedValues[0][r] = onData.targetMean;
+        integratedValues[1][r] = onData.predictionMean;
+        integratedValues[2][r] = PocDiff(onData.targetMean, onData.predictionMean);
+    }
+    std::vector<ProfileBundle> integrated = {{TemplateRegionHistogram(integratedValues[0], "hIntegratedData", ts), ts.data},
+                                             {TemplateRegionHistogram(integratedValues[1], "hIntegratedTemplate", ts), ts.tmpl},
+                                             {TemplateRegionHistogram(integratedValues[2], "hIntegratedDifference", ts), ts.difference}};
+    DrawTemplateCurves(integrated, "Canvas_IntegratedMean", head + ": plain <#it{R}> over every fitted bin", fileRoot,
+                       templateDir + "/Integrated", "mass region", ringTitle, true);
+    // OddPartClosure/Canvas_RelativeMiss: one column per parameter, one series per region
+    std::vector<ProfileBundle> miss;
+    const char* parameterLabels[3] = {"odd part of p_{0}", "p_{1}", "q_{1}"};
+    for (int r : {kTplPeak, kTplSideband}) {
+        TH1D* h = TemplateHistogram("hRelativeMiss", {0., 1., 2., 3.}, relativeMiss[r], "", true);
+        for (int p = 0; p < 3; ++p) h->GetXaxis()->SetBinLabel(p + 1, parameterLabels[p]);
+        miss.push_back({h, ts.region[r]});
+    }
+    DrawTemplateCurves(miss, "Canvas_RelativeMiss", head + ": the template's miss on what carries no signal, over the data's value",
+                       fileRoot, templateDir + "/OddPartClosure", "pair half-differences, condensed", "(data - template)/data", true);
+}
+
+/**
+ * @brief Baselines/ of one (system, species, proxy) (see the block comment above): each analytic reference against its
+ *        wagon, and the response of Data - rotated (RotatedResponse/).
+ */
+void DrawTemplateBaselines(TDirectory* fileRoot, const TemplateCellResult& result, const TemplateSide& pair, const std::string& where,
+                           const std::string& head, const TemplateStyles& ts) {
+    const std::vector<PocSlice>& slices = result.slices;
+    const std::string baselineDir = TEMPLATE_DIR + "/Baselines/" + where;
+    const std::string& etaTitle = result.etaTitle;
+    struct Baseline { std::string word; const TemplateComparison* comparisons; VariationConfig wagon; };
+    const Baseline baselines[3] = {{"RotatedJet", result.rotated, ts.rotated}, {"RandomJet", result.random, ts.random},
+                                   {"MixedJet", result.mixed, ts.mixed}};
+    for (const Baseline& bl : baselines)
+        for (int r : {kTplPeak, kTplSideband}) {
+            const TemplateLooks looks = {bl.wagon, PocRelabel(TemplateAnalyticLook(bl.wagon), bl.wagon.legendLabel + " (analytic)"),
+                                         PocRelabel(ts.difference, "wagon - analytic")};
+            DrawTemplateComparisonP0(bl.comparisons[r], slices, looks, "_" + bl.word + "_" + ts.region[r].legendLabel,
+                                     head + ", " + ts.region[r].legendLabel + ", " + bl.wagon.legendLabel + ": wagon and analytic",
+                                     fileRoot, baselineDir, etaTitle, "<#it{R}>");
+        }
+
+    // RotatedResponse/: lambda_rot (eq. rotconstant) and r0, per slice, for a perfect detector. At cell level: CBar over the
+    // cell's rectangle, <n_rho> = <sin chi> tanh(eta_Lambda) at the cell's centre (n_rho = sin chi theta_hat . rho_hat)
+    const std::vector<double>& etaLambdaEdges = pair.cellEdges[kTplEtaLambda];
+    if (etaLambdaEdges.empty()) return;
+    const CBarTable& cBar = CBarTableFor(etaLambdaEdges, pair.ownEdges);
+    const double kResponse = 3. * TMath::Pi() * TMath::Pi() / 32.;
+    const double xLo = slices.front().lo, xHi = slices.back().hi;
+    for (int r : {kTplPeak, kTplSideband}) {
+        const std::vector<TemplateProjection> perEta = ProjectTemplateAxis(pair, r, kTplEtaLambda);
+        std::vector<ValErr> lambdaRot, r0, response;
+        for (const PocSlice& sl : slices) {
+            double n = 0., sumCos = 0., sumC = 0., sumCCos = 0., sumNRho = 0.;
+            for (int s = sl.first - 1; s <= sl.last - 1; ++s)
+                for (size_t iL = 0; iL < perEta.size(); ++iL) {
+                    const double c = cBar.At(static_cast<int>(iL), s);
+                    const double tanhEta = std::tanh(0.5 * (etaLambdaEdges[iL] + etaLambdaEdges[iL + 1]));
+                    n += perEta[iL].sum[0][s];
+                    sumCos += perEta[iL].sum[1][s];
+                    sumC += perEta[iL].sum[0][s] * c;
+                    sumCCos += perEta[iL].sum[1][s] * c;
+                    sumNRho += perEta[iL].sum[2][s] * tanhEta;
+                }
+            if (!sl.fitted || !(n > 0.)) {
+                lambdaRot.push_back(kPocMissing);
+                r0.push_back(kPocMissing);
+                response.push_back(kPocMissing);
+                continue;
+            }
+            const double meanCos = sumCos / n, meanC = sumC / n, meanNRho = sumNRho / n;
+            const double lr = sumCCos / n - kResponse * meanC * meanCos;
+            const double r0Value = 1. - kResponse * (meanCos * meanCos + meanNRho * meanNRho);
+            // No error: kinematics of every pair, far better known than anything they multiply (1e-6 keeps them drawn)
+            lambdaRot.push_back({lr, 1e-6});
+            r0.push_back({r0Value, 1e-6});
+            response.push_back({r0Value - lr, 1e-6});
+        }
+        DrawPocAsymSeries({TemplateSliceSeries(PocRelabel(ts.rotated, "#lambda^{rot}: the ring the rotated jet keeps"), slices, lambdaRot),
+                           TemplateSliceSeries(PocRelabel(ts.data, "r_{0}: the data's response"), slices, r0),
+                           TemplateSliceSeries(PocRelabel(ts.difference, "r_{0} - #lambda^{rot}: Data - rotated's response"), slices, response)},
+                          xLo, xHi, "Canvas_ResponseVsEta_" + ts.region[r].legendLabel, head + ", " + ts.region[r].legendLabel +
+                          ": the response to a ring A #hat{n}_{own}, perfect detector", fileRoot, baselineDir + "/RotatedResponse",
+                          etaTitle, "fraction of A", true);
+    }
+}
+
+// ---- Closures/, NearFar/, CellRefinement/ and Breakdown/: the tests of step 4 ----
+//   Closures/        tab. closure of note 29
+//     References/<Ref>/Canvas_{p0VsEta,EvenPartVsAbsEta,OddPartVsAbsEta}_<Region>  each reference (MixedJet, RandomJet,
+//                                        RotatedJet) against its own template, from its own two sides: these references
+//                                        know nothing of the decay, so the template must close on them whatever the
+//                                        efficiency, and a failure means broken machinery or factorization
+//     Canvas_ClosureSummary_{Even,Odd}Part  the condensed wagon - own template of every reference, per region
+//     SpeciesNullTest/<System>/<Proxy>/Canvas_EvenPartVsAbsEta_<Region>  Data - template of each species and their
+//                                        difference: the signal is the same for both, while the odd fakes flip with alpha
+//   (The sideband closure, T33, is Template/'s _OutOfPeak canvases: the cells carry the mass region.)
+//   NearFar/         T22, the cells without Delta R_own/R, k' = (eta_Lambda, pT_Lambda, u_Lambda), split by Delta R_own/R
+//     Canvas_NearMinusFar_<Parameter>    per Delta R bin, the cell-by-cell difference to the far bin of the leak's
+//                                        parameters (LeakVsCellAxes/'s), condensed over the cells, per region; every
+//                                        cell's errors from the region's variances (TemplatePooledVariance)
+//     Marginals/Canvas_NearMinusFarAzimuthalP0Vs{PtLambda,EtaLambda}_<Region>  the same for p0, condensed per bin of one
+//                                        cell variable
+//     Pulls/Canvas_PullsAzimuthalP0_<Region>  the cells' pulls about each condensed difference
+//     Canvas_AnglesByDeltaR              the own pairs' <cos chi> and <sin chi> per Delta R bin: a true ring adds
+//                                        A <cos chi> to <C>, so this bounds the ring's share of a near/far difference
+//   CellRefinement/  T39, T43, T55, T68: does the template move with the cells?
+//     Canvas_ShiftOfTemplateEvenPart     the template's paired even part with coarser cells minus the nominal one, per
+//                                        coarsening and region, the replicas jointly (the coarse cells are sums of the
+//                                        nominal ones; Delta R's first two bins merged is one of them); Canvas_SelfTerms
+//                                        the K/N of each
+//     Canvas_RingShareByCells            RingShare/'s fraction for the nominal cells and every coarsening (also in the
+//                                        log): with A from the measurement, it splits a shift into leak and ring
+//     AbsolutePhi<N>/ (OO, the refinement wagon against the bare nominal file)  Canvas_Shifts: sector equivalence
+//                                        (T_abs - T_abs folded), intra-sector resolution (T_4 - T_4 merged) and the total,
+//                                        and Canvas_Identity: both folded to the common phase bins, the two files' cells
+//                                        must hold the same candidates
+//     ZVtx<N>/ (OO, the PVz refinement wagon on its own data)  the canvases above on its cells, whose "PVz N-->1" column
+//                                        is what the nominal cells miss of the leak's PVz dependence, and LambdaSide/,
+//                                        whose LeakVsCellAxes/ shows that dependence per PVz bin
+//   Breakdown/       T21, second half
+//     Shares/Canvas_Shares_<Region>      E_class, E_eta, E_azim (note 29, eq. Esplit) and their sum, measured from the
+//                                        references and predicted by their templates
+//     OddEven/Canvas_{Even,Odd}PartVsAbsEta_<Region>  the data and every wagon
+//     Note27/Canvas_Q1OverP1VsEta_<Region>  q1/p1 of the data and every wagon, where |p1| >= 2 sigma (QA only)
+
+/// @brief Replicas of the refinement test, joint over the coarsenings. 30 suffice: its shifts are read against their size.
+constexpr int kTemplateRefinementReplicas = 30;
+/// @brief The refinement wagon (local config JustLambda_templateAbsPhi36) and the fold counts of both files, which the files
+///        do not record: the nominal folds are the consumer's default templatePhiLambdaFolds (o2::constants::math::NSectors),
+///        the refinement's its config's. To be read from the files once the phase axis title states them.
+const std::string TEMPLATE_REFINEMENT_TAG = "_templateAbsPhi36";
+constexpr int kTemplateNominalFolds = 18, kTemplateRefinementFolds = 1;
+/// @brief The PVz refinement wagon (local configs JustLambda_templateZVtx4 and JustAntiLambda_templateZVtx4): the nominal
+///        cells with templateZVtxBins = 4, on the bare OO files.
+const std::string TEMPLATE_ZVTX_REFINEMENT_TAG = "_templateZVtx4";
+
+/**
+ * @brief Closures/References/ and the closure summary of one (system, species, proxy): each reference against its own
+ *        template (ComputeTemplateCell), with the reference's weights.
+ */
+void DrawTemplateClosureStep(TDirectory* fileRoot, const TemplateCellResult& result, const std::string& where,
+                             const std::string& head, const TemplateStyles& ts) {
+    const std::string closureDir = TEMPLATE_DIR + "/Closures/" + where;
+    const std::string words[kRefN] = {"MixedJet", "RandomJet", "RotatedJet"};
+    const VariationConfig wagons[kRefN] = {ts.mixed, ts.random, ts.rotated};
+    std::vector<ValErr> evenSummary[kTplNRegions], oddSummary[kTplNRegions];
+    for (int ref = 0; ref < kRefN; ++ref)
+        for (int r : {kTplPeak, kTplSideband}) {
+            const TemplateComparison& cmp = result.closures[ref][r];
+            const TemplateLooks looks = {wagons[ref], PocRelabel(TemplateAnalyticLook(wagons[ref]), wagons[ref].legendLabel + "'s template"),
+                                         PocRelabel(ts.difference, "wagon - its template")};
+            DrawTemplateComparisonP0(cmp, result.slices, looks, "_" + ts.region[r].legendLabel,
+                                     head + ", " + ts.region[r].legendLabel + ", " + wagons[ref].legendLabel + " against its template",
+                                     fileRoot, closureDir + "/References/" + words[ref], result.etaTitle, "<#it{R}>");
+            const PocConstantFit& even = cmp.paired[0][2].even;
+            const PocConstantFit& odd = cmp.paired[0][2].odd;
+            evenSummary[r].push_back((cmp.valid && even.valid) ? ValErr{even.value, even.ScaledError()} : kPocMissing);
+            oddSummary[r].push_back((cmp.valid && odd.valid) ? ValErr{odd.value, odd.ScaledError()} : kPocMissing);
+        }
+    const std::string partName[2] = {"Even", "Odd"};
+    const std::vector<ValErr>* summaries[2] = {evenSummary, oddSummary};
+    for (int part = 0; part < 2; ++part) {
+        std::vector<ProfileBundle> columns;
+        for (int r : {kTplPeak, kTplSideband}) {
+            TH1D* h = TemplateHistogram("hClosureSummary", {0., 1., 2., 3.}, summaries[part][r], "", true);
+            for (int ref = 0; ref < kRefN; ++ref) h->GetXaxis()->SetBinLabel(ref + 1, wagons[ref].legendLabel.c_str());
+            columns.push_back({h, ts.region[r]});
+        }
+        DrawTemplateCurves(columns, "Canvas_ClosureSummary_" + partName[part] + "Part",
+                           head + ": every reference minus its own template, " + (part ? "odd" : "even") + " part of p_{0}, condensed",
+                           fileRoot, closureDir, "reference", "wagon - its template", true);
+    }
+}
+
+/// @brief The points of two paired series at the same |eta_Proxy| (their slices can differ at the acceptance's edges), and
+///        their difference with the errors in quadrature (disjoint candidates).
+std::vector<PocAsymPoint> TemplatePointDifference(const std::vector<PocAsymPoint>& a, const std::vector<PocAsymPoint>& b) {
+    std::vector<PocAsymPoint> out;
+    for (const PocAsymPoint& pa : a)
+        for (const PocAsymPoint& pb : b)
+            if (std::abs(pa.x - pb.x) < 1e-6) {
+                const double e = std::sqrt(pa.eLow * pa.eLow + pb.eLow * pb.eLow);
+                out.push_back({pa.x, pa.width, pa.y - pb.y, e, e});
+            }
+    return out;
+}
+
+/// @brief A constant fitted to paired points (PocFitConstant on their values and errors).
+PocConstantFit TemplateFitPoints(const std::vector<PocAsymPoint>& points) {
+    std::vector<ValErr> values;
+    for (const PocAsymPoint& pt : points) values.push_back({pt.y, pt.eLow});
+    return PocFitConstant(values);
+}
+
+/**
+ * @brief Closures/SpeciesNullTest/<System>/<Proxy>/: Data - template's even part for two species and their difference. A
+ *        true polarization of the jet's vorticity is the same for Lambda and anti-Lambda, while the fakes' odd parts flip
+ *        with alpha (note 29, sec. 8.4): a residual fake that keeps that flip shows in the difference.
+ */
+void DrawTemplateSpeciesNullTest(TDirectory* fileRoot, const TemplateCellResult& first, const TemplateCellResult& second,
+                                 const std::string& firstName, const std::string& secondName, const std::string& where,
+                                 const std::string& head, const TemplateStyles& ts) {
+    const VariationConfig looks[3] = {PocRelabel(ts.difference, firstName + ": Data - template"),
+                                      PocMethodStyle(PocRelabel(ts.tmpl, secondName + ": Data - template"), 21),
+                                      PocRelabel(ts.ringShare, firstName + " - " + secondName)};
+    for (int r : {kTplPeak, kTplSideband}) {
+        const TemplateComparison& a = first.onData[r];
+        const TemplateComparison& b = second.onData[r];
+        if (!a.valid || !b.valid) continue;
+        const std::vector<PocAsymPoint> difference = TemplatePointDifference(a.paired[0][2].evenPoints, b.paired[0][2].evenPoints);
+        double xHi = 0.;
+        for (const PocAsymPoint& pt : difference) xHi = std::max(xHi, pt.x + 0.5 * pt.width);
+        if (difference.empty()) continue;
+        DrawPocAsymSeries({{looks[0], a.paired[0][2].evenPoints}, {looks[1], b.paired[0][2].evenPoints}, {looks[2], difference}}, 0., xHi,
+                          "Canvas_EvenPartVsAbsEta_" + ts.region[r].legendLabel, head + ", " + ts.region[r].legendLabel +
+                          ": the species against each other after the template", fileRoot,
+                          TEMPLATE_DIR + "/Closures/SpeciesNullTest/" + where, "|" + first.etaTitle + "|",
+                          "#frac{1}{2}[p_{0}(+#eta) + p_{0}(-#eta)]", true,
+                          {a.paired[0][2].even, b.paired[0][2].even, TemplateFitPoints(difference)});
+    }
+}
+
+/**
+ * @brief NearFar/ of one (system, species, proxy) (T22; see the block comment above): the Lambda side's leak per cell
+ *        k' = (eta_Lambda, pT_Lambda, u_Lambda) and Delta R_own/R bin, and its cell-by-cell difference to the far bin.
+ */
+void DrawTemplateNearFar(TDirectory* fileRoot, const TemplateSide& lambda, const TemplateSide& pair, const std::string& where,
+                         const std::string& head, const TemplateStyles& ts) {
+    const std::vector<double>& deltaREdges = lambda.cellEdges[kTplDeltaR];
+    const int nDeltaR = lambda.nCellBins[kTplDeltaR];
+    if (deltaREdges.empty() || nDeltaR < 2) return;
+    const std::string dir = TEMPLATE_DIR + "/NearFar/" + where;
+    const int far = nDeltaR - 1;
+    const int nEta = lambda.nCellBins[kTplEtaLambda], nPt = lambda.nCellBins[kTplPtLambda], nPhi = lambda.nCellBins[kTplPhiLambda];
+    const int nZ = lambda.nCellBins[kTplZVtx];
+    const int nCellsNoDeltaR = nEta * nPt * nPhi * nZ;
+    const std::string deltaRSymbol = TemplateAxisSymbol(lambda.cellTitles[kTplDeltaR]);
+    // The near bins as labelled columns: "[lo, hi)" of Delta R_own/R, each against the far bin
+    std::vector<double> nearEdges;
+    for (int d = 0; d <= far; ++d) nearEdges.push_back(d);
+    auto nearHistogram = [&](const std::vector<ValErr>& values, const std::string& stem) {
+        TH1D* h = TemplateHistogram(stem, nearEdges, values, deltaRSymbol, true);
+        for (int d = 0; d < far; ++d) h->GetXaxis()->SetBinLabel(d + 1, Form("[%g, %g) - far", deltaREdges[d], deltaREdges[d + 1]));
+        return h;
+    };
+
+    // The leak per (Delta R bin, cell without Delta R), per region, every error from the region's variances: a cell's own
+    // few candidates would weigh its bins at random and bias |p1| by count (TemplatePooledVariance)
+    std::vector<std::vector<TemplateLeak>> leaks[kTplNRegions]; // [region][Delta R bin][cell]
+    for (int r = 0; r < kTplNRegions; ++r) {
+        const TemplatePooledVariance pooled = TemplatePooledVarianceOf(ProjectAllTemplateCells(lambda, r), lambda.ownEdges);
+        for (int d = 0; d < nDeltaR; ++d) {
+            const std::vector<TemplateProjection> cells = ProjectTemplateCells(lambda, r, nCellsNoDeltaR,
+                [d, nPt, nPhi, nZ](const std::array<int, kTplNCellAxes>& cellBins) {
+                    return (cellBins[kTplDeltaR] == d) ? ((cellBins[kTplEtaLambda] * nPt + cellBins[kTplPtLambda]) * nPhi +
+                                                          cellBins[kTplPhiLambda]) * nZ + cellBins[kTplZVtx]
+                                                       : -1;
+                });
+            leaks[r].emplace_back();
+            for (const TemplateProjection& p : cells) leaks[r].back().push_back(TemplateLeakOf(p, lambda.ownEdges, &pooled));
+        }
+    }
+
+    // The cell-by-cell differences to the far bin of one parameter, one Delta R bin and one region, optionally only the cells
+    // with one bin of a cell axis
+    auto differences = [&](int r, int d, ValErr TemplateLeak::*value, int axis, int axisBin) {
+        std::vector<ValErr> out;
+        for (int k = 0; k < nCellsNoDeltaR; ++k) {
+            if (axis >= 0) {
+                const int bins[3] = {k / (nPt * nPhi * nZ), (k / (nPhi * nZ)) % nPt, (k / nZ) % nPhi}; // eta_Lambda, pT_Lambda, u_Lambda
+                if (bins[axis] != axisBin) continue;
+            }
+            const ValErr& near = leaks[r][d][k].*value;
+            const ValErr& farValue = leaks[r][far][k].*value;
+            if (near.second <= 0. || farValue.second <= 0.) continue;
+            out.push_back({near.first - farValue.first, std::sqrt(near.second * near.second + farValue.second * farValue.second)});
+        }
+        return out;
+    };
+
+    // Canvas_NearMinusFar_<Parameter>: one column per near bin, one series per region
+    for (const TemplateLeakParameter& par : TEMPLATE_LEAK_PARAMETERS) {
+        std::vector<ProfileBundle> series;
+        for (int r : {kTplPeak, kTplSideband}) {
+            std::vector<ValErr> condensed(nDeltaR, kPocMissing);
+            for (int d = 0; d < far; ++d) {
+                const PocConstantFit fit = PocFitConstant(differences(r, d, par.value, -1, 0));
+                if (!fit.valid) continue;
+                condensed[d] = {fit.value, fit.ScaledError()};
+                if (&par == &TEMPLATE_LEAK_PARAMETERS.front())
+                    std::cout << "    " << head << ", " << ts.region[r].legendLabel << ": near/far, " << par.word << " of "
+                              << deltaRSymbol << Form(" [%g, %g)", deltaREdges[d], deltaREdges[d + 1]) << " - far = " << fit.value
+                              << " +- " << fit.ScaledError() << ", chi2/ndf = " << fit.chi2 << "/" << fit.ndf << "\n";
+            }
+            series.push_back({nearHistogram(condensed, "hNearMinusFar"), ts.region[r]});
+        }
+        DrawTemplateCurves(series, "Canvas_NearMinusFar_" + par.word, head + ": " + par.yTitle + ", near - far, cell by cell, condensed" +
+                           " (expected sensitivity in OO: about 4 #times 10^{-4} on p_{0})", fileRoot, dir, deltaRSymbol,
+                           "#Delta " + par.yTitle, true);
+    }
+
+    // Marginals/ and Pulls/ for the azimuthal channel's p0, the cell constant of note 29, sec. 10.6
+    const TemplateLeakParameter& p0 = TEMPLATE_LEAK_PARAMETERS.front();
+    for (int r : {kTplPeak, kTplSideband}) {
+        const std::string tail = "_" + ts.region[r].legendLabel;
+        const int marginalAxes[2] = {kTplPtLambda, kTplEtaLambda};
+        for (int axis : marginalAxes) {
+            const std::vector<double>& edges = lambda.cellEdges[axis];
+            if (edges.empty()) continue;
+            const bool categorical = TemplateAxisIsCategorical(edges); // A catch-all pT bin would crush the others
+            std::vector<ProfileBundle> series;
+            for (int d = 0; d < far; ++d) {
+                std::vector<ValErr> perBin;
+                for (int bin = 0; bin < lambda.nCellBins[axis]; ++bin) {
+                    const PocConstantFit fit = PocFitConstant(differences(r, d, p0.value, axis, bin));
+                    perBin.push_back(fit.valid ? ValErr{fit.value, fit.ScaledError()} : kPocMissing);
+                }
+                const VariationConfig look = {"", deltaRSymbol + Form(" [%g, %g) - far", deltaREdges[d], deltaREdges[d + 1]),
+                                              TemplateCurveColor(kTplDeltaR, 0., 1., d), 1, 20, false};
+                series.push_back({TemplateHistogram("hNearMinusFarMarginal", edges, perBin, lambda.cellTitles[axis], categorical), look});
+            }
+            DrawTemplateCurves(series, "Canvas_NearMinusFarAzimuthalP0Vs" + TemplateAxisWord(TEMPLATE_CELL_AXES[axis]) + tail,
+                               head + ", " + ts.region[r].legendLabel + ": " + p0.yTitle + ", near - far, condensed per " +
+                               TemplateAxisSymbol(lambda.cellTitles[axis]), fileRoot, dir + "/Marginals", lambda.cellTitles[axis],
+                               "#Delta " + p0.yTitle, categorical);
+        }
+        std::vector<std::unique_ptr<TH1D>> owned;
+        std::vector<std::pair<TH1*, VariationConfig>> pulls;
+        std::vector<std::string> note;
+        for (int d = 0; d < far; ++d) {
+            const std::vector<ValErr> diffs = differences(r, d, p0.value, -1, 0);
+            const PocConstantFit fit = PocFitConstant(diffs);
+            if (!fit.valid) continue;
+            auto h = std::make_unique<TH1D>(TemplateName("hNearFarPulls").c_str(), "", 60, -6., 6.);
+            h->SetDirectory(nullptr);
+            for (const ValErr& v : diffs) h->Fill((v.first - fit.value) / v.second);
+            const VariationConfig look = {"", deltaRSymbol + Form(" [%g, %g) - far", deltaREdges[d], deltaREdges[d + 1]),
+                                          TemplateCurveColor(kTplDeltaR, 0., 1., d), 1, 20, false};
+            std::string line = look.legendLabel;
+            line += Form(": #chi^{2}/ndf = %.1f/%d, RMS %.2f", fit.chi2, fit.ndf, h->GetRMS());
+            note.push_back(line);
+            pulls.push_back({h.get(), look});
+            owned.push_back(std::move(h));
+        }
+        DrawTemplateDistributions(pulls, "Canvas_PullsAzimuthalP0" + tail, head + ", " + ts.region[r].legendLabel +
+                                  ": the cells' pulls about the condensed near - far", fileRoot, dir + "/Pulls",
+                                  "(#Delta - <#Delta>)/#sigma", "Cells", note, false);
+    }
+
+    // Canvas_AnglesByDeltaR: the own pairs' angles per Delta R bin, over every cell and eta_Proxy bin
+    std::vector<ProfileBundle> angles;
+    for (int r : {kTplPeak, kTplSideband}) {
+        const std::vector<TemplateProjection> perDeltaR = ProjectTemplateAxis(pair, r, kTplDeltaR);
+        for (int moment : {1, 2}) {
+            std::vector<ValErr> values;
+            for (const TemplateProjection& p : perDeltaR) values.push_back(TemplateTotalMeanOf(p, moment));
+            VariationConfig look = PocRelabel(ts.region[r], ts.region[r].legendLabel + (moment == 1 ? ", <cos#chi>" : ", <sin#chi>"));
+            if (moment == 2) look = PocMethodStyle(look, 24);
+            angles.push_back({TemplateHistogram("hAnglesByDeltaR", deltaREdges, values, pair.cellTitles[kTplDeltaR], true), look});
+        }
+    }
+    DrawTemplateCurves(angles, "Canvas_AnglesByDeltaR", head + ": the own pairs' angles per distance to the own jet (a ring adds A <cos#chi> to <#it{C}>)",
+                       fileRoot, dir, pair.cellTitles[kTplDeltaR], "mean over the pairs", true);
+}
+
+/**
+ * @brief A side with its cell axes merged in memory (the maps LoadTemplateSide takes), for coarser cells from an already
+ *        read side: sums and Sumw2 add over the merged cells. A cell bin a map leaves out (-1) goes to the flows.
+ */
+TemplateSide MergeTemplateSide(const TemplateSide& side, const TemplateMerge& merge) {
+    TemplateSide out = side;
+    std::array<std::vector<int>, kTplNCellAxes> toCellBin;
+    for (int a = 0; a < kTplNCellAxes; ++a) {
+        if (merge[a].toCellBin.empty()) {
+            for (int i = 0; i < side.nCellBins[a]; ++i) toCellBin[a].push_back(i);
+            continue;
+        }
+        toCellBin[a] = merge[a].toCellBin;
+        out.nCellBins[a] = merge[a].nCellBins;
+        out.cellEdges[a] = TemplateMergedEdges(side.cellEdges[a], toCellBin[a], out.nCellBins[a]);
+    }
+    out.nCells = 1;
+    for (int a = 0; a < kTplNCellAxes; ++a) out.nCells *= out.nCellBins[a];
+    const size_t nValues = static_cast<size_t>(kTplNRegions) * out.nCells * out.nOwn;
+    for (int m = 0; m < kTplNMoments; ++m) {
+        out.sum[m].assign(nValues, 0.);
+        out.sumW2[m].assign(nValues, 0.);
+    }
+    for (int k = 0; k < side.nCells; ++k) {
+        const std::array<int, kTplNCellAxes> bins = side.BinsOf(k);
+        std::array<int, kTplNCellAxes> merged{};
+        bool kept = true;
+        for (int a = 0; a < kTplNCellAxes && kept; ++a) {
+            merged[a] = toCellBin[a][bins[a]];
+            kept = merged[a] >= 0;
+        }
+        for (int r = 0; r < kTplNRegions; ++r)
+            for (int o = 0; o < side.nOwn; ++o) {
+                const size_t from = side.Index(r, k, o);
+                if (!kept) {
+                    out.flowCounts += side.sum[0][from];
+                    continue;
+                }
+                const size_t to = out.Index(r, out.CellOf(merged), o);
+                for (int m = 0; m < kTplNMoments; ++m) {
+                    out.sum[m][to] += side.sum[m][from];
+                    out.sumW2[m][to] += side.sumW2[m][from];
+                }
+            }
+    }
+    return out;
+}
+
+/// @brief The template's paired even part of p0 on one target, from given sides, with the target's errors as weights; and
+///        whether there is one.
+bool TemplateEvenPart(const TemplateSide& lambda, const TemplateSide& pair, int region, const TemplateTarget& target,
+                      const std::vector<TemplateSliceValues>& targetValues, const std::vector<PocSlice>& slices,
+                      const std::vector<int>& mirror, double& even) {
+    const TemplateMap tmpl = EvaluateTemplate(lambda, pair, TemplatePairSource::kOwnMoments, region);
+    if (!tmpl.valid) return false;
+    std::vector<TemplateSliceValues> values;
+    std::vector<std::vector<double>> binValues;
+    ReadTemplatePrediction(tmpl, TemplatePart::kTotal, target, values, binValues);
+    const TemplatePaired paired = TemplatePair(slices, mirror, TemplateParameter(values, &TemplateSliceValues::p0, &targetValues));
+    even = paired.even.value;
+    return paired.even.valid;
+}
+
+/// @brief One coarsening of the cells, or a refinement: its label and its merge of the nominal cells.
+struct TemplateVariant { std::string label; TemplateMerge merge; };
+
+/**
+ * @brief The shifts of the template's paired even part between cell binnings of the same sides (variants[0] the reference),
+ *        per region, with joint replicas: each replica of the reference sides is merged into every variant, so the shifts
+ *        carry only what the binning changes. shifts[variant][region]; the reference's own is 0.
+ */
+void TemplateVariantShifts(const TemplateSide& lambda, const TemplateSide& pair, const std::vector<TemplateVariant>& variants,
+                           const TemplateCellTargets& tg, std::vector<std::array<ValErr, kTplNRegions>>& shifts) {
+    shifts.assign(variants.size(), {kPocMissing, kPocMissing});
+    std::vector<TemplateSliceValues> targetValues[kTplNRegions];
+    for (int r = 0; r < kTplNRegions; ++r)
+        for (const TemplateTargetSlice& slice : tg.targets[kTgtData][r].slices)
+            targetValues[r].push_back(slice.valid ? TemplateValuesOf(slice.bins) : TemplateSliceValues{});
+    auto evens = [&](const TemplateSide& l, const TemplateSide& p, std::vector<std::array<double, kTplNRegions>>& out,
+                     std::vector<std::array<bool, kTplNRegions>>& ok) {
+        out.assign(variants.size(), {0., 0.});
+        ok.assign(variants.size(), {false, false});
+        for (size_t v = 0; v < variants.size(); ++v) {
+            const TemplateSide lv = MergeTemplateSide(l, variants[v].merge), pv = MergeTemplateSide(p, variants[v].merge);
+            for (int r = 0; r < kTplNRegions; ++r)
+                ok[v][r] = TemplateEvenPart(lv, pv, r, tg.targets[kTgtData][r], targetValues[r], tg.slices, tg.mirror, out[v][r]);
+        }
+    };
+    std::vector<std::array<double, kTplNRegions>> nominal;
+    std::vector<std::array<bool, kTplNRegions>> nominalOk;
+    evens(lambda, pair, nominal, nominalOk);
+    std::vector<std::array<TemplateSpread, kTplNRegions>> spreads(variants.size());
+    TRandom3 rng(kTemplateReplicaSeed);
+    TemplateSide lambdaReplica = lambda, pairReplica = pair;
+    for (int rep = 0; rep < kTemplateRefinementReplicas; ++rep) {
+        FluctuateTemplateSide(lambda, lambdaReplica, rng);
+        FluctuateTemplateSide(pair, pairReplica, rng);
+        std::vector<std::array<double, kTplNRegions>> replica;
+        std::vector<std::array<bool, kTplNRegions>> replicaOk;
+        evens(lambdaReplica, pairReplica, replica, replicaOk);
+        for (size_t v = 1; v < variants.size(); ++v)
+            for (int r = 0; r < kTplNRegions; ++r)
+                if (replicaOk[v][r] && replicaOk[0][r]) spreads[v][r].Add(replica[v][r] - replica[0][r]);
+    }
+    for (size_t v = 0; v < variants.size(); ++v)
+        for (int r = 0; r < kTplNRegions; ++r)
+            if (nominalOk[v][r] && nominalOk[0][r]) shifts[v][r] = {nominal[v][r] - nominal[0][r], spreads[v][r].Std()};
+}
+
+/**
+ * @brief CellRefinement/ of one (system, species, proxy): the template's paired even part with coarser cells, minus the
+ *        nominal one (Canvas_ShiftOfTemplateEvenPart), and the self-term of each binning (Canvas_SelfTerms). If merging a
+ *        variable moves nothing, the nominal cells resolve the leak in it.
+ */
+void DrawTemplateCellRefinement(TDirectory* fileRoot, const TemplateSide& lambda, const TemplateSide& pair, const TemplateCellTargets& tg,
+                                const std::string& where, const std::string& head, const TemplateStyles& ts) {
+    struct Coarsening { int axis, groups; }; // groups: the cell bins after merging (1: the variable dropped)
+    const int nPhi = lambda.nCellBins[kTplPhiLambda];
+    const Coarsening coarsenings[] = {{kTplPhiLambda, std::max(1, nPhi / 2)}, {kTplPhiLambda, 1}, {kTplDeltaR, 1},
+                                      {kTplPtLambda, std::max(1, lambda.nCellBins[kTplPtLambda] / 2)},
+                                      {kTplEtaLambda, std::max(1, lambda.nCellBins[kTplEtaLambda] / 2)},
+                                      {kTplZVtx, 1}}; // z_vtx only where it has bins: its refinement wagon (T68)
+    std::vector<TemplateVariant> variants = {{"nominal", {}}};
+    for (const Coarsening& c : coarsenings) {
+        const int n = lambda.nCellBins[c.axis];
+        if (c.groups >= n) continue; // Nothing to merge
+        TemplateVariant v;
+        v.label = TemplateAxisSymbol(lambda.cellTitles[c.axis]) + Form(" %d#rightarrow%d", n, c.groups);
+        v.merge[c.axis] = TemplateMergeInGroups(n, (n + c.groups - 1) / c.groups);
+        variants.push_back(v);
+    }
+    // Delta R's first two bins merged: what its innermost edge resolves, the jet's core against its edge
+    const int nDeltaR = lambda.nCellBins[kTplDeltaR];
+    const std::vector<double>& deltaREdges = lambda.cellEdges[kTplDeltaR];
+    if (nDeltaR >= 3 && deltaREdges.size() == static_cast<size_t>(nDeltaR) + 1) {
+        TemplateVariant v;
+        v.label = TemplateAxisSymbol(lambda.cellTitles[kTplDeltaR]) + Form(" [%g, %g) merged", deltaREdges[0], deltaREdges[2]);
+        for (int d = 0; d < nDeltaR; ++d) v.merge[kTplDeltaR].toCellBin.push_back(std::max(0, d - 1));
+        v.merge[kTplDeltaR].nCellBins = nDeltaR - 1;
+        variants.push_back(v);
+    }
+    if (variants.size() < 2) return; // No variable with bins to merge
+    std::vector<std::array<ValErr, kTplNRegions>> shifts;
+    TemplateVariantShifts(lambda, pair, variants, tg, shifts);
+    const std::string dir = TEMPLATE_DIR + "/CellRefinement/" + where;
+    std::vector<double> edges; // One column per coarsening: variants.size() - 1 bins
+    for (size_t v = 0; v < variants.size(); ++v) edges.push_back(v);
+    std::vector<ProfileBundle> series;
+    for (int r : {kTplPeak, kTplSideband}) {
+        std::vector<ValErr> values;
+        for (size_t v = 1; v < variants.size(); ++v) values.push_back(shifts[v][r]);
+        TH1D* h = TemplateHistogram("hRefinementShift", edges, values, "", true);
+        for (size_t v = 1; v < variants.size(); ++v) h->GetXaxis()->SetBinLabel(static_cast<int>(v), variants[v].label.c_str());
+        series.push_back({h, ts.region[r]});
+    }
+    DrawTemplateCurves(series, "Canvas_ShiftOfTemplateEvenPart", head + ": the template's paired even part, coarser cells - nominal",
+                       fileRoot, dir, "cells", "#Delta (even part of the template's p_{0})", true);
+
+    // The ring share of each binning (T55): what the template carries of a ring A n_own (TemplateRingLambdaSide), condensed
+    // with the data's weights like the measurement, which then reads A (1 - share). A shift above is the leak the coarser
+    // cells miss minus A times the share they no longer carry, so the shares, with A from the measurement, split the two
+    std::vector<double> shareEdges; // One column per binning, the nominal one first
+    for (size_t v = 0; v <= variants.size(); ++v) shareEdges.push_back(v);
+    std::vector<ProfileBundle> shareSeries;
+    const TemplateSide ringLambda = TemplateRingLambdaSide(lambda, pair); // Nominal cells, then merged: its sums add exactly
+    for (int r : {kTplPeak, kTplSideband}) {
+        std::vector<TemplateSliceValues> targetValues;
+        for (const TemplateTargetSlice& slice : tg.targets[kTgtData][r].slices)
+            targetValues.push_back(slice.valid ? TemplateValuesOf(slice.bins) : TemplateSliceValues{});
+        std::vector<ValErr> shares;
+        std::string logLine = "    " + head + ", " + ts.region[r].legendLabel + ": ring share by cells,";
+        for (const TemplateVariant& v : variants) {
+            double share = 0.;
+            const bool ok = TemplateEvenPart(MergeTemplateSide(ringLambda, v.merge), MergeTemplateSide(pair, v.merge), r,
+                                             tg.targets[kTgtData][r], targetValues, tg.slices, tg.mirror, share);
+            shares.push_back(ok ? ValErr{share, 1e-6} : kPocMissing); // A fraction, with no statistics of its own (1e-6 keeps it drawn)
+            logLine += " " + v.label + (ok ? Form(" %.4f", share) : std::string(" --")) + ";";
+        }
+        std::cout << logLine << "\n";
+        TH1D* h = TemplateHistogram("hRingShareByCells", shareEdges, shares, "", true);
+        for (size_t v = 0; v < variants.size(); ++v) h->GetXaxis()->SetBinLabel(static_cast<int>(v) + 1, variants[v].label.c_str());
+        shareSeries.push_back({h, ts.region[r]});
+    }
+    DrawTemplateCurves(shareSeries, "Canvas_RingShareByCells", head + ": the fraction of a ring A #hat{n}_{own} the template carries, per binning",
+                       fileRoot, dir, "cells", "even part of p_{0} per unit A", true);
+
+    std::vector<std::string> lines;
+    for (const TemplateVariant& v : variants) {
+        const TemplateSide merged = MergeTemplateSide(lambda, v.merge);
+        std::string line = v.label;
+        for (int r : {kTplPeak, kTplSideband}) {
+            const TemplateSelfTerm st = SelfTermOf(merged, r);
+            line += ", " + ts.region[r].legendLabel;
+            line += Form(": K/N = %.2g (%.0f cells, smallest %.0f)", st.KOverN(), st.populated, st.smallestCell);
+        }
+        lines.push_back(line);
+    }
+    DrawTemplateTextCanvas(lines, "Canvas_SelfTerms", head + ": the self-term of each binning", fileRoot, dir);
+}
+
+/**
+ * @brief CellRefinement/OO/<Species>/<Proxy>/AbsolutePhi<N>/ (T43): the refinement wagon, whose u_Lambda is the absolute
+ *        azimuth in N bins (kTemplateRefinementFolds), against the bare nominal file of the same species (the same
+ *        candidates, u_Lambda the sector phase in kTemplateNominalFolds folds). Both are brought to their common phase
+ *        bins: the absolute bins folded by sector, the nominal ones merged. Then
+ *          sector equivalence:       T_abs - T_abs folded   (what the fold assumes: every sector alike)
+ *          intra-sector resolution:  T_nom - T_nom merged   (what the finer phase bins resolve within a sector)
+ *          total:                    their difference, T_abs - T_nom, as the two folded templates must coincide,
+ *        each the shift of the template's paired even part on the nominal file's data. The identity is checked on the cells'
+ *        candidates; float rounding at the bin edges may move a few.
+ */
+void DrawTemplateAbsolutePhiTest(FileCache& cache, TDirectory* fileRoot, const std::string& consumerDir, const FamilyConfig& fam,
+                                 const std::string& proxy, const TemplateStyles& ts) {
+    const std::string stem = consumerDir + "/ConsumerResults_" + fam.dataSuffix;
+    const std::string nominalFile = stem + ".root", refinementFile = stem + TEMPLATE_REFINEMENT_TAG + ".root";
+    if (gSystem->AccessPathName(refinementFile.c_str()) || gSystem->AccessPathName(nominalFile.c_str())) {
+        CountSkip("TemplateCorrection, CellRefinement", "refinement wagon or bare nominal file not run", fam.familyName + "/" + proxy);
+        return;
+    }
+    TemplateSide nomLambda, nomPair, absLambda, absPair;
+    if (!LoadTemplateSide(cache, nominalFile, proxy, true, nomLambda) || !LoadTemplateSide(cache, nominalFile, proxy, false, nomPair) ||
+        !LoadTemplateSide(cache, refinementFile, proxy, true, absLambda) || !LoadTemplateSide(cache, refinementFile, proxy, false, absPair))
+        return; // Counted by the loader
+    const int phiAxis = kTplPhiLambda;
+    const int nNominal = nomLambda.nCellBins[phiAxis], nAbsolute = absLambda.nCellBins[phiAxis];
+    // Absolute bins per sector, and the common phase bins of both files
+    const int perSector = (nAbsolute * kTemplateRefinementFolds) % kTemplateNominalFolds == 0
+                              ? nAbsolute * kTemplateRefinementFolds / kTemplateNominalFolds : 0;
+    const int common = perSector ? std::gcd(perSector, nNominal) : 0;
+    if (!common || !TemplateSameCells(nomLambda, nomPair) || !TemplateSameCells(absLambda, absPair) ||
+        nomLambda.ownEdges != absLambda.ownEdges || nomPair.ownEdges != absPair.ownEdges) {
+        WarnSkip("TemplateCorrection, CellRefinement", "the refinement wagon's phase bins do not fold onto the nominal ones", refinementFile);
+        return;
+    }
+    TemplateMerge fold, merge;
+    for (int j = 0; j < nAbsolute; ++j) fold[phiAxis].toCellBin.push_back((j % perSector) / (perSector / common));
+    fold[phiAxis].nCellBins = common;
+    merge[phiAxis] = TemplateMergeInGroups(nNominal, nNominal / common);
+    const TemplateSide absFolded = MergeTemplateSide(absLambda, fold), nomMerged = MergeTemplateSide(nomLambda, merge);
+    // Identity: the candidates in different cells of the two folded files (each moved candidate counts once)
+    double moved = 0., total = 0.;
+    const bool comparable = absFolded.nCellBins == nomMerged.nCellBins && absFolded.sum[0].size() == nomMerged.sum[0].size();
+    if (comparable)
+        for (size_t i = 0; i < absFolded.sum[0].size(); ++i) {
+            moved += 0.5 * std::abs(absFolded.sum[0][i] - nomMerged.sum[0][i]);
+            total += nomMerged.sum[0][i];
+        }
+
+    // The targets: the bare nominal file's data only
+    const std::string where = "OO/" + fam.familyName + "/" + proxy + "/AbsolutePhi" + std::to_string(nAbsolute);
+    const std::string head = fam.familyName + ", " + proxy + ", OO (no centrality selection)";
+    TemplateCellTargets tg;
+    if (!BuildTemplateTargets(cache, {nominalFile, "", "", "", ""}, proxy, nomLambda, nomPair, where, head, ts, tg)) return;
+    std::vector<std::array<ValErr, kTplNRegions>> absShifts, nomShifts;
+    TemplateVariantShifts(absLambda, absPair, {{"absolute", {}}, {"folded", fold}}, tg, absShifts);
+    TemplateVariantShifts(nomLambda, nomPair, {{"nominal", {}}, {"merged", merge}}, tg, nomShifts);
+    // shifts[1] = T_folded - T_abs and T_merged - T_nom, so sector equivalence = -absShifts[1], resolution = -nomShifts[1]
+    std::vector<ProfileBundle> series;
+    for (int r : {kTplPeak, kTplSideband}) {
+        const ValErr sector = absShifts[1][r], resolution = nomShifts[1][r];
+        std::vector<ValErr> values(3, kPocMissing);
+        if (sector.second >= 0.) values[0] = {-sector.first, sector.second};
+        if (resolution.second >= 0.) values[1] = {-resolution.first, resolution.second};
+        if (sector.second >= 0. && resolution.second >= 0.)
+            values[2] = {resolution.first - sector.first, std::sqrt(sector.second * sector.second + resolution.second * resolution.second)};
+        TH1D* h = TemplateHistogram("hAbsolutePhiShift", {0., 1., 2., 3.}, values, "", true);
+        h->GetXaxis()->SetBinLabel(1, "sector equivalence: T_{abs} - T_{abs, folded}");
+        h->GetXaxis()->SetBinLabel(2, "intra-sector resolution: T_{nom} - T_{nom, merged}");
+        h->GetXaxis()->SetBinLabel(3, "total: T_{abs} - T_{nom}");
+        series.push_back({h, ts.region[r]});
+    }
+    DrawTemplateCurves(series, "Canvas_Shifts", head + ": the template's paired even part between phase binnings", fileRoot,
+                       TEMPLATE_DIR + "/CellRefinement/" + where, "", "#Delta (even part of the template's p_{0})", true);
+    std::vector<std::string> lines = {
+        Form("Phase bins: %d absolute (%d per sector) and %d nominal, compared on %d common bins per sector", nAbsolute, perSector,
+             nNominal, common)};
+    std::string identity = comparable ? std::string(Form("Candidates in different cells of the two folded files: %.0f of %.0f (%.2g)",
+                                                         moved, total, total > 0. ? moved / total : 0.))
+                                      : std::string("The two folded files' cells differ: no identity check");
+    lines.push_back(identity);
+    for (int r : {kTplPeak, kTplSideband}) {
+        const TemplateSelfTerm absTerm = SelfTermOf(absLambda, r), nomTerm = SelfTermOf(nomLambda, r);
+        std::string line = ts.region[r].legendLabel;
+        line += Form(": K/N = %.2g (absolute), ", absTerm.KOverN());
+        line += Form("%.2g (nominal)", nomTerm.KOverN());
+        lines.push_back(line);
+    }
+    DrawTemplateTextCanvas(lines, "Canvas_Identity", head + ": the refinement wagon against the nominal file", fileRoot,
+                           TEMPLATE_DIR + "/CellRefinement/" + where);
+    std::cout << "    " << head << ": " << identity << "\n";
+    if (comparable && total > 0. && moved / total > 1e-4)
+        WarnSkip("TemplateCorrection, CellRefinement", "the refinement wagon's candidates differ from the nominal file's beyond rounding",
+                 refinementFile);
+}
+
+/**
+ * @brief CellRefinement/OO/<Species>/<Proxy>/ZVtx<N>/ (T68): the PVz refinement wagon, whose cells add N bins of PVz to the
+ *        nominal ones, on its own data. Its CellRefinement/ canvases hold the "PVz N-->1" column, the shift of the
+ *        template's paired even part when PVz is dropped: what the nominal cells miss of the leak's PVz dependence. Its
+ *        LambdaSide/LeakVsCellAxes/ shows that dependence itself. A PVz-driven fake is odd in eta_Proxy at full size (the
+ *        A and C sides swap under z --> -z), so the column should stay within the odd part's closure.
+ */
+void DrawTemplateZVtxTest(FileCache& cache, TDirectory* fileRoot, const std::string& consumerDir, const FamilyConfig& fam,
+                          const std::string& proxy, const TemplateStyles& ts) {
+    const std::string refinementFile = consumerDir + "/ConsumerResults_" + fam.dataSuffix + TEMPLATE_ZVTX_REFINEMENT_TAG + ".root";
+    if (gSystem->AccessPathName(refinementFile.c_str())) {
+        CountSkip("TemplateCorrection, CellRefinement", "PVz refinement wagon not run", fam.familyName + "/" + proxy);
+        return;
+    }
+    TemplateSide lambda, pair;
+    if (!LoadTemplateSide(cache, refinementFile, proxy, true, lambda) || !LoadTemplateSide(cache, refinementFile, proxy, false, pair))
+        return; // Counted by the loader
+    const int nZ = lambda.nCellBins[kTplZVtx];
+    if (nZ < 2 || !TemplateSameCells(lambda, pair)) {
+        WarnSkip("TemplateCorrection, CellRefinement", "the PVz refinement wagon has one PVz bin, or its two sides' cells differ",
+                 refinementFile);
+        return;
+    }
+    const std::string where = "OO/" + fam.familyName + "/" + proxy + "/ZVtx" + std::to_string(nZ);
+    const std::string head = fam.familyName + ", " + proxy + ", OO (no centrality selection), " + std::to_string(nZ) + " PVz bins";
+    TemplateCellTargets tg;
+    if (!BuildTemplateTargets(cache, {refinementFile, "", "", "", ""}, proxy, lambda, pair, where, head, ts, tg)) return;
+    DrawTemplateCellRefinement(fileRoot, lambda, pair, tg, where, head, ts);
+    DrawTemplateLambdaSide(fileRoot, TEMPLATE_DIR + "/CellRefinement/" + where + "/LambdaSide", head, lambda, ts);
+}
+
+/**
+ * @brief Breakdown/ of one (system, species, proxy) (T21, second half): the three shares of the even part, measured from
+ *        the references and predicted by their templates; the odd and even parts of the data and every wagon; and q1/p1.
+ */
+void DrawTemplateBreakdown(TDirectory* fileRoot, const TemplateCellResult& result, const std::string& where, const std::string& head,
+                           const TemplateStyles& ts) {
+    const std::vector<PocSlice>& slices = result.slices;
+    const std::string dir = TEMPLATE_DIR + "/Breakdown/" + where;
+    const std::string& etaTitle = result.etaTitle;
+    const double xLo = slices.front().lo, xHi = slices.back().hi;
+    for (int r : {kTplPeak, kTplSideband}) {
+        const std::string tail = "_" + ts.region[r].legendLabel, headR = head + ", " + ts.region[r].legendLabel;
+        const TemplateComparison& onData = result.onData[r];
+        const TemplateComparison& mixed = result.closures[kRefMixed][r];
+        const TemplateComparison& rotated = result.closures[kRefRotated][r];
+        if (!onData.valid) continue;
+
+        // Shares/: eq. Esplit, each share's even part from per-slice differences, measured and predicted
+        auto p0Of = [](const std::vector<TemplateSliceValues>& v) { return TemplateParameter(v, &TemplateSliceValues::p0); };
+        std::vector<ValErr> measured(4, kPocMissing), predicted(4, kPocMissing);
+        auto evenOf = [&](const std::vector<ValErr>& perSlice) {
+            const PocConstantFit fit = TemplatePair(slices, result.mirror, perSlice).even;
+            return fit.valid ? ValErr{fit.value, fit.ScaledError()} : kPocMissing;
+        };
+        if (mixed.valid) {
+            measured[0] = evenOf(p0Of(mixed.target));
+            predicted[0] = evenOf(p0Of(mixed.prediction));
+        }
+        if (mixed.valid && rotated.valid) {
+            measured[1] = evenOf(TemplateDifference(p0Of(rotated.target), p0Of(mixed.target)));
+            predicted[1] = evenOf(TemplateDifference(p0Of(rotated.prediction), p0Of(mixed.prediction)));
+        }
+        if (rotated.valid) {
+            measured[2] = evenOf(TemplateDifference(p0Of(onData.target), p0Of(rotated.target)));
+            predicted[2] = evenOf(TemplateDifference(p0Of(onData.prediction), p0Of(rotated.prediction)));
+        }
+        measured[3] = evenOf(p0Of(onData.target));
+        predicted[3] = evenOf(p0Of(onData.prediction));
+        std::vector<ProfileBundle> shares;
+        const char* shareLabels[4] = {"E_{class}: Mix.", "E_{#eta}: rotated - Mix.", "E_{azim}: Data - rotated", "E: Data"};
+        for (int which = 0; which < 2; ++which) {
+            TH1D* h = TemplateHistogram("hShares", {0., 1., 2., 3., 4.}, which ? predicted : measured, "", true);
+            for (int i = 0; i < 4; ++i) h->GetXaxis()->SetBinLabel(i + 1, shareLabels[i]);
+            shares.push_back({h, which ? PocRelabel(ts.tmpl, "predicted by the templates") : PocRelabel(ts.data, "measured")});
+        }
+        DrawTemplateCurves(shares, "Canvas_Shares" + tail, headR + ": the shares of the even part (note 29, eq. Esplit)", fileRoot,
+                           dir + "/Shares", "share", "even part of p_{0}", true);
+
+        // OddEven/: the data and every wagon
+        struct Sample { VariationConfig look; const std::vector<TemplateSliceValues>* values; };
+        const Sample samples[5] = {{ts.data, &onData.target}, {ts.mixed, &result.wagons[0][r]}, {ts.mixedResampled, &result.wagons[1][r]},
+                                   {ts.random, &result.wagons[2][r]}, {ts.rotated, &result.wagons[3][r]}};
+        std::vector<PocAsymSeries> evenSeries, oddSeries;
+        std::vector<PocConstantFit> evenFits, oddFits;
+        for (const Sample& smp : samples) {
+            if (smp.values->empty()) continue;
+            const TemplatePaired paired = TemplatePair(slices, result.mirror, p0Of(*smp.values));
+            if (paired.evenPoints.empty()) continue;
+            evenSeries.push_back({smp.look, paired.evenPoints});
+            oddSeries.push_back({smp.look, paired.oddPoints});
+            evenFits.push_back(paired.even);
+            oddFits.push_back(paired.odd);
+        }
+        DrawPocAsymSeries(evenSeries, 0., xHi, "Canvas_EvenPartVsAbsEta" + tail, headR + ": even part of p_{0}, the data and every wagon",
+                          fileRoot, dir + "/OddEven", "|" + etaTitle + "|", "#frac{1}{2}[p_{0}(+#eta) + p_{0}(-#eta)]", true, evenFits);
+        DrawPocAsymSeries(oddSeries, 0., xHi, "Canvas_OddPartVsAbsEta" + tail, headR + ": odd part of p_{0}, the data and every wagon",
+                          fileRoot, dir + "/OddEven", "|" + etaTitle + "|", "#frac{1}{2}[p_{0}(+#eta) - p_{0}(-#eta)]", true, oddFits);
+
+        // Note27/: q1/p1 per slice, where |p1| >= 2 sigma (QA only: a cut on significance never enters an estimator)
+        std::vector<PocAsymSeries> ratios;
+        for (const Sample& smp : samples) {
+            std::vector<ValErr> ratio;
+            for (const TemplateSliceValues& v : *smp.values) {
+                const bool ok = v.valid && v.q1.second >= 0. && v.p1.second > 0. && std::abs(v.p1.first) >= 2. * v.p1.second;
+                if (!ok) {
+                    ratio.push_back(kPocMissing);
+                    continue;
+                }
+                const double value = v.q1.first / v.p1.first;
+                const double relQ = v.q1.second / v.p1.first, relP = value * v.p1.second / v.p1.first;
+                ratio.push_back({value, std::sqrt(relQ * relQ + relP * relP)});
+            }
+            ratios.push_back(TemplateSliceSeries(smp.look, slices, ratio));
+        }
+        DrawPocAsymSeries(ratios, xLo, xHi, "Canvas_Q1OverP1VsEta" + tail, headR + ": q_{1}/p_{1} where |p_{1}| #geq 2#sigma (QA)",
+                          fileRoot, dir + "/Note27", etaTitle, "q_{1}/p_{1}", true);
+    }
+}
+
+// ---- The ring's response (T70): what each constant keeps of a ring A n_own, for Redux/'s ring amplitude ----
+
+/// @brief A condensed constant as a value with its PDG-scaled error, or missing.
+ValErr TemplateScaled(const PocConstantFit& fit) {
+    return fit.valid ? ValErr{fit.value, fit.ScaledError()} : kPocMissing;
+}
+
+/// @brief The responses to a ring A n_own per slice (aligned with the target's slices), first order and for a perfect
+///        detector, each the p0 a ring of unit amplitude adds: r0 to the data's, lambda to the template's, and rho = r0 -
+///        lambda to Data - template's, all fitted with the data's bins and weights; rhoUniform is rho with uniform weights,
+///        in closed form. No errors: the kinematics of every pair, far better known than anything they multiply (1e-6
+///        keeps them drawn).
+struct TemplateRingResponse { std::vector<ValErr> r0, lambda, rho, rhoUniform; };
+
+/**
+ * @brief TemplateRingResponse of one mass region (T70), from the pair side and the data's target. For isotropic decays
+ *        and a ring A n_own, a candidate's profile at Delta = phi_AEE moves at first order by
+ *          A [2 cos^2 chi sin^2 Delta - 4 cos chi sin chi t sin Delta cos Delta + sin^2 chi (2 t^2 cos^2 Delta + 1 - t^2)]
+ *        (t = tanh eta_Lambda, the bin means' shift), and its bin's count by the factor 1 + alpha A (pi/4) (-cos chi
+ *        sin Delta + sin chi t cos Delta), which reweights the kinematic sine (3 pi/(4 alpha)) (-cos chi sin Delta + sin chi
+ *        t cos Delta). The data's profile takes both with its candidates' own angles; the template takes the Lambda side's,
+ *        where cell k carries cos chi and sin chi as c_k and e_k (its mean angles over all its pairs), read with the
+ *        slice's gamma_k(s) and sigma_k(s), and t at the cell's centre. Both are fitted on the data's bins with its weights
+ *        (TemplateValuesOf), as the measurement is. With uniform weights the constants are closed (rhoUniform):
+ *          r0     = 1 - (3 pi^2/32) (<cos chi>_s^2 + <sin chi t>_s^2)
+ *          lambda = <gamma c + sigma e>_s - (3 pi^2/32) (<gamma>_s <c>_s + <sigma t>_s <e t>_s),
+ *        n_k(s) weighting every <>_s; one candidate per cell gives lambda = r0, the whole ring carried. The data's weights
+ *        follow Var(R) and the counts, both modulated in Delta, so they move the constants through the cos 2 Delta parts.
+ *        The pair side holds no sum of cos chi sin chi, which only enters through sin 2 Delta: it is taken as each cell's
+ *        n gamma sigma.
+ */
+TemplateRingResponse TemplateRingResponseOf(const TemplateSide& pair, int region, const TemplateTarget& target) {
+    TemplateRingResponse out;
+    const size_t nSlices = target.slices.size();
+    for (std::vector<ValErr>* v : {&out.r0, &out.lambda, &out.rho, &out.rhoUniform}) v->assign(nSlices, kPocMissing);
+    const std::vector<double>& etaLambdaEdges = pair.cellEdges[kTplEtaLambda];
+    if (!pair.valid || !target.valid || etaLambdaEdges.empty()) return out; // t_k needs the cells' eta_Lambda edges
+    const double kHalf = 3. * TMath::Pi() * TMath::Pi() / 32., kFull = 2. * kHalf; // 3 pi^2/32 and 3 pi^2/16
+    // Each cell's mean cos chi and sin chi over all its pairs, and tanh(eta_Lambda) at its centre
+    std::vector<double> c(pair.nCells, 0.), e(pair.nCells, 0.), t(pair.nCells, 0.);
+    for (int k = 0; k < pair.nCells; ++k) {
+        double n = 0., sumCos = 0., sumSin = 0.;
+        for (int s = 0; s < pair.nOwn; ++s) {
+            const size_t idx = pair.Index(region, k, s);
+            n += pair.sum[0][idx];
+            sumCos += pair.sum[1][idx];
+            sumSin += pair.sum[2][idx];
+        }
+        if (!(n > 0.)) continue;
+        const int iL = pair.BinsOf(k)[kTplEtaLambda];
+        c[k] = sumCos / n;
+        e[k] = sumSin / n;
+        t[k] = std::tanh(0.5 * (etaLambdaEdges[iL] + etaLambdaEdges[iL + 1]));
+    }
+    for (size_t j = 0; j < nSlices; ++j) {
+        const TemplateTargetSlice& slice = target.slices[j];
+        if (!slice.valid || !slice.profile) continue;
+        // The slice's sums over its pairs. Data: n, the angles, cos^2, sin^2, sin^2 t^2 and cos sin t. Template: n gamma
+        // and n sigma times the cell's c, e and t, and n times c and e t (the Lambda side's count modulation)
+        double n = 0., sumCos = 0., sumSinT = 0., sumCos2 = 0., sumSin2 = 0., sumSin2T2 = 0., sumCosSinT = 0.;
+        double gammaC = 0., gammaET = 0., sigmaCT = 0., sigmaE = 0., sigmaET2 = 0., nC = 0., nET = 0.;
+        for (int k = 0; k < pair.nCells; ++k)
+            for (int s = std::max(0, slice.firstS); s <= std::min(pair.nOwn - 1, slice.lastS); ++s) {
+                const size_t idx = pair.Index(region, k, s);
+                const double nKS = pair.sum[0][idx], cosKS = pair.sum[1][idx], sinKS = pair.sum[2][idx];
+                if (!(nKS > 0.)) continue;
+                n += nKS;
+                sumCos += cosKS;
+                sumSinT += sinKS * t[k];
+                sumCos2 += pair.sumW2[1][idx];
+                sumSin2 += pair.sumW2[2][idx];
+                sumSin2T2 += pair.sumW2[2][idx] * t[k] * t[k];
+                sumCosSinT += cosKS * sinKS / nKS * t[k];
+                gammaC += cosKS * c[k];
+                gammaET += cosKS * e[k] * t[k];
+                sigmaCT += sinKS * c[k] * t[k];
+                sigmaE += sinKS * e[k];
+                sigmaET2 += sinKS * e[k] * t[k] * t[k];
+                nC += nKS * c[k];
+                nET += nKS * e[k] * t[k];
+            }
+        if (!(n > 0.)) continue;
+        const double meanCos = sumCos / n, meanNRho = sumSinT / n;
+        const double r0Uniform = 1. - kHalf * (meanCos * meanCos + meanNRho * meanNRho);
+        const double lambdaUniform = (gammaC + sigmaE) / n - kHalf * (meanCos * nC / n + meanNRho * nET / n);
+        out.rhoUniform[j] = {r0Uniform - lambdaUniform, 1e-6};
+        // The first-order shift of each fitted bin, from the bin means of sin, cos, sin^2, cos^2 and sin cos over the bin
+        std::vector<ProfileFitBin> dataBins = slice.bins, tmplBins = slice.bins, diffBins = slice.bins;
+        const TAxis* axis = slice.profile->GetXaxis();
+        for (size_t i = 0; i < slice.bins.size(); ++i) {
+            const double lo = axis->GetBinLowEdge(slice.ownBin[i] + 1), hi = axis->GetBinUpEdge(slice.ownBin[i] + 1), w = hi - lo;
+            const double sinB = (std::cos(lo) - std::cos(hi)) / w, cosB = (std::sin(hi) - std::sin(lo)) / w;
+            const double sin2B = 0.5 - (std::sin(2. * hi) - std::sin(2. * lo)) / (4. * w);
+            const double cos2B = 1. - sin2B, sinCosB = (std::cos(2. * lo) - std::cos(2. * hi)) / (4. * w);
+            const double dataShift = (2. * sumCos2 * sin2B - 4. * sumCosSinT * sinCosB + 2. * sumSin2T2 * cos2B + sumSin2 - sumSin2T2) / n -
+                                     kFull * std::pow(-meanCos * sinB + meanNRho * cosB, 2);
+            const double tmplShift = (2. * gammaC * sin2B - 2. * (gammaET + sigmaCT) * sinCosB + 2. * sigmaET2 * cos2B + sigmaE - sigmaET2) / n -
+                                     kFull * (-meanCos * sinB + meanNRho * cosB) * (-nC / n * sinB + nET / n * cosB);
+            dataBins[i].y = dataShift;
+            tmplBins[i].y = tmplShift;
+            diffBins[i].y = dataShift - tmplShift;
+        }
+        const ProfileFitResult dataFit = FitFixedScale(dataBins, kSineModel), tmplFit = FitFixedScale(tmplBins, kSineModel),
+                               diffFit = FitFixedScale(diffBins, kSineModel);
+        if (!dataFit.valid || !tmplFit.valid || !diffFit.valid) continue;
+        out.r0[j] = {dataFit.p0, 1e-6};
+        out.lambda[j] = {tmplFit.p0, 1e-6};
+        out.rho[j] = {diffFit.p0, 1e-6};
+    }
+    return out;
+}
+
+/// @brief Template/<where>/RingShare/Canvas_ResponseVsEta_<Region> (T70): r0, lambda_tmpl and r0 - lambda_tmpl per slice,
+///        with the data's weights, and r0 - lambda_tmpl with uniform ones.
+void DrawTemplateRingResponse(TDirectory* fileRoot, const TemplateCellResult& result, const TemplateSide& pair,
+                              const TemplateCellTargets& tg, const std::string& where, const std::string& head, const TemplateStyles& ts) {
+    const std::vector<PocSlice>& slices = result.slices;
+    if (!result.valid || slices.empty()) return;
+    for (int r : {kTplPeak, kTplSideband}) {
+        const TemplateRingResponse response = TemplateRingResponseOf(pair, r, tg.targets[kTgtData][r]);
+        DrawPocAsymSeries({TemplateSliceSeries(PocRelabel(ts.tmpl, "#lambda_{tmpl}: the ring the template carries"), slices, response.lambda),
+                           TemplateSliceSeries(PocRelabel(ts.data, "r_{0}: the data's response"), slices, response.r0),
+                           TemplateSliceSeries(PocRelabel(ts.difference, "r_{0} - #lambda_{tmpl}: Data - template's response"), slices,
+                                               response.rho),
+                           TemplateSliceSeries(TemplateAnalyticLook(PocRelabel(ts.difference, "r_{0} - #lambda_{tmpl}, uniform weights")),
+                                               slices, response.rhoUniform)},
+                          slices.front().lo, slices.back().hi, "Canvas_ResponseVsEta_" + ts.region[r].legendLabel,
+                          head + ", " + ts.region[r].legendLabel + ": the constant's response to a ring A #hat{n}_{own}, perfect detector",
+                          fileRoot, TEMPLATE_DIR + "/Template/" + where + "/RingShare", result.etaTitle, "fraction of A", true);
+    }
+}
+
+/// @brief A per-slice response condensed like Data - template's even part: its pair averages over the same points, with
+///        the same weights (the points' errors, as PocFitConstant takes them). 0 unless every point has its response.
+double TemplateCondensedResponse(const TemplatePaired& difference, const std::vector<ValErr>& perSlice, const std::vector<PocSlice>& slices,
+                                 const std::vector<int>& mirror) {
+    std::vector<PocAsymPoint> even, odd;
+    std::vector<ValErr> values;
+    PocSymmetrize(slices, mirror, perSlice, even, odd, values);
+    double sumW = 0., sumWY = 0.;
+    for (const PocAsymPoint& pt : difference.evenPoints) {
+        const auto it = std::find_if(even.begin(), even.end(), [&](const PocAsymPoint& q) { return std::abs(q.x - pt.x) < 1e-9; });
+        if (it == even.end() || !(pt.eLow > 0.)) return 0.;
+        sumW += 1. / (pt.eLow * pt.eLow);
+        sumWY += it->y / (pt.eLow * pt.eLow);
+    }
+    return (sumW > 0.) ? sumWY / sumW : 0.;
+}
+
+/// @brief The ring amplitude of Data - template's condensed even part (T70): A = (D - T)_even / rho_bar, rho_bar the
+///        condensed rho (TemplateCondensedResponse), so A is the amplitude of the ring that would leave that constant.
+ValErr TemplateRingAmplitude(const TemplatePaired& difference, double rhoBar) {
+    const ValErr condensed = TemplateScaled(difference.even);
+    if (condensed.second < 0. || !(rhoBar > 0.)) return kPocMissing;
+    return {condensed.first / rhoBar, condensed.second / rhoBar};
+}
+
+/// @brief <R_z> and <R_z>/(3<uv>) per mass region of one R_z file (LONGITUDINAL_RINGS[0]), no reference subtracted: the
+///        raw mean, and CorrectRing with k = 0 and no fake. Missing where the file is absent or unusable (counted or
+///        warned by the loader).
+void TemplateRingZOf(FileCache& cache, const std::string& file, const std::string& proxy, ValErr (&raw)[kTplNRegions],
+                     ValErr (&perResponse)[kTplNRegions]) {
+    std::fill_n(raw, kTplNRegions, kPocMissing);
+    std::fill_n(perResponse, kTplNRegions, kPocMissing);
+    RegionSample sample;
+    if (!LoadRegionSample(cache, file, proxy, sample)) return;
+    for (int r = 0; r < kTplNRegions; ++r) { // RegionSample's index is the region index (0 sideband, 1 peak)
+        CorrectionInputs in;
+        if (!InputsOfSample(RegionAsSample(sample, r), in)) continue;
+        raw[r] = in.ring;
+        const std::pair<double, double> value = CorrectRing(in.ring, {0., 0.}, in.uvx3, 0.);
+        if (value.second >= 0.) perResponse[r] = value;
+    }
+}
+
+// ---- Gradation/: the corrections step by step, OO and pp side by side, in EQD/'s look ----
+//   Gradation/<Species>/<Proxy>/  (both systems on each canvas, so no <System> level)
+//     Canvas_1_Gradation_OO, Canvas_2_Gradation_OOAndPp  InPeak; plot 1 keeps pp's slots empty within pp's frame (a
+//                                      build-up, as EQD/'s plots 3 and 4); each has a _<N>Resamples twin, whose Mix. Jet
+//                                      column borrows N jets
+//     Canvas_3_GradationOutOfPeak_OOAndPp  the same in the sideband, where Data - template is the closure on the
+//                                      background (T33)
+//     Canvas_4_Channels_OOAndPp        InPeak, one panel per channel, compared within a channel only (T27): the azimuthal
+//                                      part (Data, Data - template) and the polar part (Data, the estimator free of the
+//                                      azimuthal fake; the template's, its closure; Data - template)
+//   Gradation/Combined/<Proxy>/    the same canvases from the first two species (PocCombineSpecies); a fake that flips
+//                                  with alpha partly cancels there, so the steps read best on each species. Also
+//                                  Canvas_<A>Minus<B>_OOAndPp: every column's species difference (note 29, sec. 8.4)
+// Each canvas is a summary panel of DrawPocPanels in EQD/'s look (PocSlideLook): one column per correction, OO filled and
+// pp open, dashed lines between the columns. Every value is the paired, condensed even part of the sine fit's p0 (note
+// 29, step 2), with its PDG-scaled error. Each column removes one more share of the even fake (note 29, tab. keeps):
+//   Data                       E_azim + E_eta + E_class, and the signal's response
+//   Data - Rand. Jet           nothing: the random direction's analytic template is exactly odd, so this equals Data
+//   Data - Mix. Jet            E_class
+//   Data - Rotated Jet         E_class and E_eta (the wagon)
+//   Data - Rotated Jet (an.)   the same, analytic (gamma = CBar with the data's counts, read on the data's bins)
+//   Data - template            all three: what is left is the signal's response, and whatever breaks the template's
+//                              hypotheses. Zero in pp if the vacuum polarizes nothing; OO need not be
+// Data - wagon is formed slice by slice, the errors in quadrature (separate runs), then paired and condensed: the Data -
+// Mix. Jet column is the story's pair-symmetrised Data - control (SymmetrizationQA/). The analytic and template columns
+// add the replicas' spread (TemplateWithExtraError).
+//
+// ---- Redux/: the template method alone, in Gradation/'s look (T67) ----
+//   Redux/<Species>/<Proxy>/ and Redux/Combined/<Proxy>/, every value the paired, condensed even part of p0 as above:
+//     Canvas_1A_Redux_OO, Canvas_1B_Redux_pp  one system: Data, the template and Data - template, InPeak filled and
+//                                      OutOfPeak open (OutOfPeak's Data - template is the closure on the background, T33)
+//     Canvas_2_Redux_OOAndPp           InPeak: the same three, OO filled and pp open; _OutOfPeak its sideband twin
+//     Canvas_3_RingAmplitude_OOAndPp   InPeak, OO filled and pp open: the Differential Ring Method's amplitude, A =
+//                                      (Data - template) / rho_bar (TemplateRingAmplitude), beside the longitudinal
+//                                      ring's <R_z>/(3<uv>), with no reference subtracted
+//     Canvas_4_RawRing_OO, Canvas_5_RawRing_OOAndPp  InPeak, plot 3's two numbers raw, a panel each on its own range:
+//                                      <R_z>, and Data - template ("STAR-like"), over one shared value/sigma range.
+//                                      Plot 4 keeps pp's slots empty within pp's frame, a build-up as Gradation/'s
+//                                      plots 1 and 2
+// Plots 1, 2, 4 and 5 correct nothing for the ring the template carries; plot 3 does, to first order and for a perfect
+// detector. Every InPeak value is diluted by the background under the peak.
+
+/// @brief The gradation's columns, in order: each removes one more share of the even fake (see the block comment above).
+enum TemplateGradationColumn { kGradData, kGradRandom, kGradMixed, kGradRotated, kGradRotatedAnalytic, kGradTemplate, kGradN };
+/// @brief Canvas_4's values: the azimuthal part's Data and Data - template, then the polar part's Data, template and
+///        Data - template.
+enum TemplateChannelValue { kChanAzData, kChanAzDifference, kChanPolData, kChanPolTemplate, kChanPolDifference, kChanN };
+
+/// @brief Every value of the gradation of one (system, species, proxy), per region index; missing where not computed.
+struct TemplateGradation {
+    ValErr column[kGradN][kTplNRegions];
+    ValErr mixedResampled[kTplNRegions]; // Data - Mix. Jet with the resampled wagon (the _<N>Resamples twins)
+    ValErr channel[kChanN][kTplNRegions];
+    // Redux/'s own: the template's even part, the ring amplitude of Data - template (TemplateRingAmplitude, with its
+    // rho_bar, and rho_bar with uniform weights for the log), and <R_z>/(3<uv>) and <R_z> of the data (TemplateRingZOf,
+    // the caller's)
+    ValErr tmpl[kTplNRegions], ring[kTplNRegions], ringZ[kTplNRegions], ringZRaw[kTplNRegions];
+    double rhoBar[kTplNRegions] = {0., 0.}, rhoBarUniform[kTplNRegions] = {0., 0.};
+    TemplateGradation() {
+        std::fill_n(&column[0][0], kGradN * kTplNRegions, kPocMissing);
+        std::fill_n(mixedResampled, kTplNRegions, kPocMissing);
+        std::fill_n(&channel[0][0], kChanN * kTplNRegions, kPocMissing);
+        std::fill_n(tmpl, kTplNRegions, kPocMissing);
+        std::fill_n(ring, kTplNRegions, kPocMissing);
+        std::fill_n(ringZ, kTplNRegions, kPocMissing);
+        std::fill_n(ringZRaw, kTplNRegions, kPocMissing);
+    }
+};
+
+/// @brief The gradations of OO and pp, [system]; nullptr where that system was not computed.
+using TemplateSystems = std::array<const TemplateGradation*, 2>;
+
+/// @brief The gradation of one cell, from ComputeTemplateCell's result, the data's pair side and its targets (see the block
+///        comment above); ringZ is the caller's.
+TemplateGradation TemplateGradationOf(const TemplateCellResult& result, const TemplateSide& pair, const TemplateCellTargets& tg) {
+    TemplateGradation grad;
+    if (!result.valid) return grad;
+    for (int r = 0; r < kTplNRegions; ++r) {
+        const TemplateComparison& onData = result.onData[r];
+        if (!onData.valid) continue;
+        const std::vector<ValErr> dataP0 = TemplateParameter(onData.target, &TemplateSliceValues::p0);
+        // Data - wagon (wagons: Mix., Mix. resampled, Rand., rotated): per slice in quadrature, then paired and condensed
+        auto minusWagon = [&](int wagon) {
+            if (result.wagons[wagon][r].empty()) return kPocMissing;
+            const std::vector<ValErr> wagonP0 = TemplateParameter(result.wagons[wagon][r], &TemplateSliceValues::p0);
+            return TemplateScaled(TemplatePair(result.slices, result.mirror, TemplateDifference(dataP0, wagonP0)).even);
+        };
+        // paired[0][part]: p0's target (0), prediction (1) and target - prediction (2)
+        grad.column[kGradData][r] = TemplateScaled(onData.paired[0][0].even);
+        grad.column[kGradRandom][r] = minusWagon(2);
+        grad.column[kGradMixed][r] = minusWagon(0);
+        grad.column[kGradRotated][r] = minusWagon(3);
+        if (result.rotatedOnData[r].valid) grad.column[kGradRotatedAnalytic][r] = TemplateScaled(result.rotatedOnData[r].paired[0][2].even);
+        grad.column[kGradTemplate][r] = TemplateScaled(onData.paired[0][2].even);
+        grad.mixedResampled[r] = minusWagon(1);
+        grad.tmpl[r] = TemplateScaled(onData.paired[0][1].even);
+        const TemplateRingResponse response = TemplateRingResponseOf(pair, r, tg.targets[kTgtData][r]);
+        grad.rhoBar[r] = TemplateCondensedResponse(onData.paired[0][2], response.rho, result.slices, result.mirror);
+        grad.rhoBarUniform[r] = TemplateCondensedResponse(onData.paired[0][2], response.rhoUniform, result.slices, result.mirror);
+        grad.ring[r] = TemplateRingAmplitude(onData.paired[0][2], grad.rhoBar[r]);
+        const TemplateComparison& az = result.azimuthal[r];
+        const TemplateComparison& pol = result.polar[r];
+        if (az.valid) {
+            grad.channel[kChanAzData][r] = TemplateScaled(az.paired[0][0].even);
+            grad.channel[kChanAzDifference][r] = TemplateScaled(az.paired[0][2].even);
+        }
+        if (pol.valid) {
+            grad.channel[kChanPolData][r] = TemplateScaled(pol.paired[0][0].even);
+            grad.channel[kChanPolTemplate][r] = TemplateScaled(pol.paired[0][1].even);
+            grad.channel[kChanPolDifference][r] = TemplateScaled(pol.paired[0][2].even);
+        }
+    }
+    return grad;
+}
+
+/// @brief Two species' gradations combined value by value (PocCombineSpecies), or, with difference, subtracted (PocDiff).
+TemplateGradation TemplateGradationCombined(const TemplateGradation& a, const TemplateGradation& b, bool difference) {
+    TemplateGradation out;
+    auto combine = [difference](const ValErr& x, const ValErr& y) { return difference ? PocDiff(x, y) : PocCombineSpecies(x, y); };
+    for (int r = 0; r < kTplNRegions; ++r) {
+        for (int c = 0; c < kGradN; ++c) out.column[c][r] = combine(a.column[c][r], b.column[c][r]);
+        out.mixedResampled[r] = combine(a.mixedResampled[r], b.mixedResampled[r]);
+        for (int c = 0; c < kChanN; ++c) out.channel[c][r] = combine(a.channel[c][r], b.channel[c][r]);
+        out.tmpl[r] = combine(a.tmpl[r], b.tmpl[r]);
+        out.ring[r] = combine(a.ring[r], b.ring[r]);
+        out.ringZ[r] = combine(a.ringZ[r], b.ringZ[r]);
+        out.ringZRaw[r] = combine(a.ringZRaw[r], b.ringZRaw[r]);
+    }
+    return out;
+}
+
+/// @brief The note of every gradation panel: what its errors are.
+const std::string TEMPLATE_GRADATION_ERRORS = "PDG-scaled errors (#times #sqrt{#chi^{2}/ndf}, if #chi^{2}/ndf > 1); the analytic\n"
+                                              "and template columns add the replicas' spread";
+
+/**
+ * @brief One gradation panel in one mass region: a column per correction, OO on the left of each and pp on the right.
+ *        Without pp (withPp false), pp's slots stay empty and its values only shape the frame, as in EQD/'s build-up. The
+ *        key tells the systems apart by a plain circle, filled for OO and open for pp, whatever each column's own shape.
+ * @param resampled The Mix. Jet column from the resampled wagon.
+ */
+PocPanel TemplateGradationPanel(const TemplateSystems& from, int region, bool resampled, bool withPp, const std::string& title,
+                                const TemplateStyles& ts) {
+    const std::string mixedLabel = resampled ? "#splitline{Data - " + ts.mixed.legendLabel + "}{(" +
+                                                   ResampleCountOf(MIXED_RESAMPLES_TAG) + " resamp.)}"
+                                             : "#splitline{Data -}{" + ts.mixed.legendLabel + "}";
+    const std::string labels[kGradN] = {ts.data.legendLabel, "#splitline{Data -}{" + ts.random.legendLabel + "}", mixedLabel,
+                                        "#splitline{Data -}{" + ts.rotated.legendLabel + "}",
+                                        "#splitline{Data - " + ts.rotated.legendLabel + "}{(analytic)}", "#splitline{Data -}{template}"};
+    // Each column in its sample's colour, and in a shape of its own: filled for OO, open for pp
+    const int colours[kGradN] = {ts.data.color, ts.random.color, resampled ? ts.mixedResampled.color : ts.mixed.color,
+                                 ts.rotated.color, ts.rotated.color, ts.difference.color};
+    const int markers[kGradN][2] = {{20, 24}, {21, 25}, {22, 26}, {23, 32}, {34, 28}, {33, 27}};
+    PocPanel pn;
+    pn.title = title;
+    pn.yTitle = "even part of p_{0}";
+    pn.zeroLine = true;
+    pn.columnSeparators = true;
+    for (int c = 0; c < kGradN; ++c) {
+        pn.labels.push_back(labels[c]);
+        for (int g = 0; g < 2; ++g) {
+            ValErr v = kPocMissing;
+            if (from[g]) v = (c == kGradMixed && resampled) ? from[g]->mixedResampled[region] : from[g]->column[c][region];
+            pn.columnOf.push_back(c);
+            pn.cfgs.push_back({"", labels[c], colours[c], 1, markers[c][g], false});
+            pn.vals.push_back((g == 0 || withPp) ? v : kPocMissing);
+            if (g == 1 && !withPp) pn.frameVals.push_back(v);
+        }
+    }
+    pn.note = TEMPLATE_GRADATION_ERRORS;
+    pn.markerLegend = {{StorySystemText(0), 20}};
+    if (withPp) pn.markerLegend.push_back({StorySystemText(1), 24});
+    pn.fitKeyToText = true;
+    pn.look = PocSlideLook();
+    pn.look.labelSize = 0.08; // Six columns of two lines: EQD/'s size would overlap them
+    return pn;
+}
+
+/// @brief Plots 1 to 4 of Gradation/ for one species, or for the species combined (see the block comment above).
+void DrawTemplateGradation(const TemplateSystems& systems, const std::string& titleHead, const std::string& dirPath,
+                           TDirectory* fileRoot, const TemplateStyles& ts) {
+    const std::string bothSystems = StorySystemText(0) + " and " + StorySystemText(1);
+    const std::string peak = ts.region[kTplPeak].legendLabel, sideband = ts.region[kTplSideband].legendLabel;
+    const std::string stepByStep = titleHead + ": the corrections step by step, ";
+    // Plots 1 and 2, and their twins with the resampled Mix. Jet
+    for (bool resampled : {false, true}) {
+        const std::string twin = resampled ? StoryTwinSuffix() : "";
+        DrawPocPanels({TemplateGradationPanel(systems, kTplPeak, resampled, false, titleHead + ", " + StorySystemText(0) + ", " + peak, ts)},
+                      "Canvas_1_Gradation_OO" + twin, stepByStep + STORY_SYSTEM[0], fileRoot, dirPath, false, true);
+        DrawPocPanels({TemplateGradationPanel(systems, kTplPeak, resampled, true, titleHead + ", " + bothSystems + ", " + peak, ts)},
+                      "Canvas_2_Gradation_OOAndPp" + twin, stepByStep + STORY_SYSTEM[0] + " and " + STORY_SYSTEM[1], fileRoot,
+                      dirPath, false, true);
+    }
+    // Plot 3: the sideband, where Data - template is the closure on the background
+    DrawPocPanels({TemplateGradationPanel(systems, kTplSideband, false, true, titleHead + ", " + bothSystems + ", " + sideband, ts)},
+                  "Canvas_3_GradationOutOfPeak_OOAndPp", stepByStep + sideband, fileRoot, dirPath, false, true);
+
+    // Plot 4: one panel per channel, as the channels weigh a polarization differently (T27)
+    struct ChannelColumn { int value; std::string label; int colour; int marker[2]; };
+    auto channelPanel = [&](const std::vector<ChannelColumn>& columns, const std::string& title) {
+        PocPanel pn;
+        pn.title = title;
+        pn.yTitle = "even part of p_{0}";
+        pn.zeroLine = true;
+        pn.columnSeparators = true;
+        for (size_t c = 0; c < columns.size(); ++c) {
+            pn.labels.push_back(columns[c].label);
+            for (int g = 0; g < 2; ++g) {
+                pn.columnOf.push_back(static_cast<int>(c));
+                pn.cfgs.push_back({"", columns[c].label, columns[c].colour, 1, columns[c].marker[g], false});
+                pn.vals.push_back(systems[g] ? systems[g]->channel[columns[c].value][kTplPeak] : kPocMissing);
+            }
+        }
+        pn.markerLegend = {{StorySystemText(0), 20}, {StorySystemText(1), 24}};
+        pn.fitKeyToText = true;
+        pn.look = PocSlideLook();
+        pn.look.labelSize = 0.08;
+        return pn;
+    };
+    PocPanel azimuthal = channelPanel({{kChanAzData, "#splitline{Data,}{azimuthal part}", ts.data.color, {20, 24}},
+                                       {kChanAzDifference, "#splitline{Data - template,}{azimuthal part}", ts.differenceAzimuthal.color, {22, 26}}},
+                                      titleHead + ", " + peak + ": azimuthal part");
+    PocPanel polar = channelPanel({{kChanPolData, "#splitline{Data,}{polar part}", ts.dataPolar.color, {23, 32}},
+                                   {kChanPolTemplate, "#splitline{Template,}{polar part}", ts.tmplPolar.color, {21, 25}},
+                                   {kChanPolDifference, "#splitline{Data - template,}{polar part}", ts.difference.color, {33, 27}}},
+                                  titleHead + ", " + peak + ": polar part");
+    polar.note = TEMPLATE_GRADATION_ERRORS + "\nCompare within a channel only (T27)";
+    DrawPocPanels({azimuthal, polar}, "Canvas_4_Channels_OOAndPp", titleHead + ": the even part by channel", fileRoot, dirPath,
+                  false, true);
+}
+
+/// @brief One column of a Redux/ panel: its label, colour, and the markers of its two slots (filled, then open).
+struct TemplateReduxColumn { std::string label; int colour; int marker[2]; };
+
+/**
+ * @brief One Redux/ panel: values[column][slot] in the columns, slot 0 filled and slot 1 open, keyed by slotKeys.
+ * @param withSecondSlot False: the second slots stay empty and their values only shape the frame, and the key lists slot 0
+ *                       alone in the room of both (PocSlideLook's keyRows), so the next step of a build-up adds slot 1
+ *                       without moving anything (as EQD/'s plots 3 and 4).
+ */
+PocPanel TemplateReduxPanel(const std::vector<TemplateReduxColumn>& columns, const std::vector<std::array<ValErr, 2>>& values,
+                            const std::array<std::string, 2>& slotKeys, const std::string& title, const std::string& yTitle,
+                            const std::string& note, bool withSecondSlot = true) {
+    PocPanel pn;
+    pn.title = title;
+    pn.yTitle = yTitle;
+    pn.zeroLine = true;
+    pn.columnSeparators = true;
+    for (size_t c = 0; c < columns.size(); ++c) {
+        pn.labels.push_back(columns[c].label);
+        for (int slot = 0; slot < 2; ++slot) {
+            pn.columnOf.push_back(static_cast<int>(c));
+            pn.cfgs.push_back({"", columns[c].label, columns[c].colour, 1, columns[c].marker[slot], false});
+            pn.vals.push_back((slot == 0 || withSecondSlot) ? values[c][slot] : kPocMissing);
+        }
+        if (!withSecondSlot) pn.frameVals.push_back(values[c][1]);
+    }
+    pn.note = note;
+    pn.markerLegend = {{slotKeys[0], 20}};
+    if (withSecondSlot) pn.markerLegend.push_back({slotKeys[1], 24});
+    pn.fitKeyToText = true;
+    pn.look = PocSlideLook();
+    return pn;
+}
+
+/// @brief Plots 1 to 5 of Redux/ for one species, or for the species combined (see the block comment above Gradation/).
+void DrawTemplateRedux(const TemplateSystems& systems, const std::string& titleHead, const std::string& dirPath, TDirectory* fileRoot,
+                       const TemplateStyles& ts) {
+    const std::vector<TemplateReduxColumn> columns = {{ts.data.legendLabel, ts.data.color, {20, 24}},
+                                                      {ts.tmpl.legendLabel, ts.tmpl.color, {21, 25}},
+                                                      {"#splitline{Data -}{template}", ts.difference.color, {33, 27}}};
+    auto columnValues = [](const TemplateGradation* grad, int region) {
+        std::array<ValErr, 3> v = {kPocMissing, kPocMissing, kPocMissing};
+        if (grad) v = {grad->column[kGradData][region], grad->tmpl[region], grad->column[kGradTemplate][region]};
+        return v;
+    };
+    const std::array<std::string, 2> systemKeys = {StorySystemText(0), StorySystemText(1)};
+    const std::string yTitle = "even part of p_{0}", note = TEMPLATE_GRADATION_ERRORS + "\nNo correction for the ring the template carries";
+    // Plots 1A and 1B: one system, both regions
+    const std::string plot1[2] = {"Canvas_1A_Redux_", "Canvas_1B_Redux_"};
+    for (int g = 0; g < 2; ++g) {
+        if (!systems[g]) continue;
+        const std::array<ValErr, 3> peak = columnValues(systems[g], kTplPeak), sideband = columnValues(systems[g], kTplSideband);
+        std::vector<std::array<ValErr, 2>> values;
+        for (size_t c = 0; c < columns.size(); ++c) values.push_back({peak[c], sideband[c]});
+        DrawPocPanels({TemplateReduxPanel(columns, values, {ts.region[kTplPeak].legendLabel, ts.region[kTplSideband].legendLabel},
+                                          titleHead + ", " + systemKeys[g], yTitle, note)},
+                      plot1[g] + STORY_SYSTEM[g], titleHead + ": data, template and Data - template, " + STORY_SYSTEM[g], fileRoot,
+                      dirPath, false, true);
+    }
+    // Plot 2 and its OutOfPeak twin: one region, both systems
+    for (int r : {kTplPeak, kTplSideband}) {
+        const std::array<ValErr, 3> oo = columnValues(systems[0], r), pp = columnValues(systems[1], r);
+        std::vector<std::array<ValErr, 2>> values;
+        for (size_t c = 0; c < columns.size(); ++c) values.push_back({oo[c], pp[c]});
+        const std::string region = ts.region[r].legendLabel;
+        DrawPocPanels({TemplateReduxPanel(columns, values, systemKeys, titleHead + ", " + region, yTitle, note)},
+                      "Canvas_2_Redux_OOAndPp" + (r == kTplPeak ? std::string() : "_" + region),
+                      titleHead + ": data, template and Data - template, " + region, fileRoot, dirPath, false, true);
+    }
+    // Plot 3: the ring amplitude, InPeak
+    const std::string ringZ = "R" + LONGITUDINAL_RINGS[0].symbolSuffix;
+    const std::vector<TemplateReduxColumn> ringColumns = {
+        {"#splitline{Differential}{Ring Method}", ts.difference.color, {33, 27}},
+        {"#splitline{" + ringZ + " method}{<" + ringZ + ">/(3<uv>)}", LONG_RING_COLOR[0], {21, 25}}};
+    std::vector<std::array<ValErr, 2>> ringValues(2, {kPocMissing, kPocMissing});
+    for (int g = 0; g < 2; ++g)
+        if (systems[g]) {
+            ringValues[0][g] = systems[g]->ring[kTplPeak];
+            ringValues[1][g] = systems[g]->ringZ[kTplPeak];
+        }
+    const std::string ringNote = "A = (Data - template) / #bar{#rho}, #rho = r_{0} - #lambda_{tmpl}: first order, perfect detector\n" +
+                                 ringZ + ": no reference subtracted; both diluted by the background under the peak";
+    DrawPocPanels({TemplateReduxPanel(ringColumns, ringValues, systemKeys, titleHead + ", " + ts.region[kTplPeak].legendLabel,
+                                      "ring amplitude", ringNote)},
+                  "Canvas_3_RingAmplitude_OOAndPp", titleHead + ": the ring amplitude, Differential Ring Method and " + ringZ, fileRoot,
+                  dirPath, false, true);
+
+    // Plots 4 and 5: plot 3's numbers raw, InPeak, <R_z> beside Data - template (plot 1A's third column), each in a panel
+    // of its own range: the two respond to a ring differently (3<uv> against rho_bar), so one scale would invite the
+    // comparison that only plot 3 makes. The value/sigma strips share theirs, a pull having one unit for both. Plot 4 is
+    // OO alone within pp's frame, plot 5 adds pp: a build-up, as Gradation/'s plots 1 and 2. No note, and only the
+    // systems' key, on the left: the slide just names the two
+    const std::vector<TemplateReduxColumn> rawRingZColumn = {{ringZ, kBlack, {21, 25}}};
+    const std::vector<TemplateReduxColumn> starLikeColumn = {{"STAR-like", kRed + 1, {33, 27}}};
+    std::vector<std::array<ValErr, 2>> rawRingZValues(1, {kPocMissing, kPocMissing}), starLikeValues(1, {kPocMissing, kPocMissing});
+    for (int g = 0; g < 2; ++g)
+        if (systems[g]) {
+            rawRingZValues[0][g] = systems[g]->ringZRaw[kTplPeak];
+            starLikeValues[0][g] = systems[g]->column[kGradTemplate][kTplPeak];
+        }
+    const std::string rawRingName[2] = {"Canvas_4_RawRing_OO", "Canvas_5_RawRing_OOAndPp"};
+    for (int step = 0; step < 2; ++step) {
+        const bool withPp = (step == 1);
+        const std::string padSystems = withPp ? systemKeys[0] + " and " + systemKeys[1] : systemKeys[0];
+        const std::string canvasSystems = withPp ? STORY_SYSTEM[0] + " and " + STORY_SYSTEM[1] : STORY_SYSTEM[0];
+        // The title runs across the two pads: the cell on the left, the systems and the region on the right
+        PocPanel rawRingZPanel = TemplateReduxPanel(rawRingZColumn, rawRingZValues, systemKeys, titleHead, "<" + ringZ + ">", "", withPp);
+        PocPanel starLikePanel = TemplateReduxPanel(starLikeColumn, starLikeValues, systemKeys,
+                                                    padSystems + ", " + ts.region[kTplPeak].legendLabel, "R_{0}^{Corrected}", "", withPp);
+        starLikePanel.markerLegend.clear(); // Its room (keyRows) stays, so both frames keep the same headroom
+        // Both value axes in scientific notation (ROOT factors out only multiples of 3: 0.02 reads 20 x 10^-3)
+        rawRingZPanel.look.yMaxDigits = 3;
+        starLikePanel.look.yMaxDigits = 3;
+        DrawPocPanels({rawRingZPanel, starLikePanel}, rawRingName[step],
+                      titleHead + ": raw <" + ringZ + "> and Data - template, " + canvasSystems, fileRoot, dirPath, false, true, true);
+    }
+}
+
+/**
+ * @brief Gradation/ and Redux/ (see the block comment above), from the gradations keyed (system, species, proxy): per
+ *        species and proxy, then Combined/ from the first two species, where both were computed in a system.
+ */
+void DrawTemplateGradations(TDirectory* fileRoot, const std::map<std::tuple<int, std::string, std::string>, TemplateGradation>& gradations,
+                            const std::vector<std::string>& species, const TemplateStyles& ts) {
+    for (const auto& proxy : PROXIES) {
+        auto find = [&](int g, const std::string& sp) -> const TemplateGradation* {
+            const auto it = gradations.find(std::make_tuple(g, sp, proxy));
+            return (it != gradations.end()) ? &it->second : nullptr;
+        };
+        for (const auto& sp : species) {
+            const TemplateSystems systems = {find(0, sp), find(1, sp)};
+            if (!systems[0] && !systems[1]) continue;
+            DrawTemplateGradation(systems, sp + ", " + proxy, TEMPLATE_DIR + "/Gradation/" + sp + "/" + proxy, fileRoot, ts);
+            DrawTemplateRedux(systems, sp + ", " + proxy, TEMPLATE_DIR + "/Redux/" + sp + "/" + proxy, fileRoot, ts);
+        }
+        if (species.size() < 2) continue;
+        TemplateGradation combined[2], difference[2];
+        TemplateSystems combinedSystems = {nullptr, nullptr}, differenceSystems = {nullptr, nullptr};
+        for (int g = 0; g < 2; ++g) {
+            const TemplateGradation* a = find(g, species[0]);
+            const TemplateGradation* b = find(g, species[1]);
+            if (!a || !b) continue;
+            combined[g] = TemplateGradationCombined(*a, *b, false);
+            difference[g] = TemplateGradationCombined(*a, *b, true);
+            combinedSystems[g] = &combined[g];
+            differenceSystems[g] = &difference[g];
+        }
+        if (!combinedSystems[0] && !combinedSystems[1]) continue;
+        const std::string dirPath = TEMPLATE_DIR + "/Gradation/Combined/" + proxy;
+        const std::string pairText = species[0] + " - " + species[1];
+        const std::string combinedHead = proxy + ", combined from the " + species[0] + " and " + species[1] + " fits";
+        DrawTemplateGradation(combinedSystems, combinedHead, dirPath, fileRoot, ts);
+        DrawTemplateRedux(combinedSystems, combinedHead, TEMPLATE_DIR + "/Redux/Combined/" + proxy, fileRoot, ts);
+        // The species against each other at every level: a polarization of the jet's vorticity is the same for both, so
+        // what survives in a column is a fake that flips with alpha and is not yet removed (note 29, sec. 8.4)
+        const std::string bothSystems = StorySystemText(0) + " and " + StorySystemText(1);
+        PocPanel pn = TemplateGradationPanel(differenceSystems, kTplPeak, false, true,
+                                             proxy + ", " + bothSystems + ", " + ts.region[kTplPeak].legendLabel + ": " + pairText, ts);
+        pn.yTitle = "difference of the even parts of p_{0}";
+        pn.note = TEMPLATE_GRADATION_ERRORS + "; the species' in quadrature";
+        DrawPocPanels({pn}, "Canvas_" + CanvasSafe(species[0] + "Minus" + species[1]) + "_OOAndPp",
+                      proxy + ": " + pairText + " at every level of the correction", fileRoot, dirPath, false, true);
+    }
+}
+
+/**
+ * @brief Writes TemplateCorrection/ (see the block comment): for both systems, every single species and every proxy whose
+ *        data file exists; Gradation/ last, from both systems' results, though its folder comes first in the file.
+ */
+void DrawTemplateCorrection(FileCache& cache, TDirectory* fileRoot, const std::string& consumerDir, const std::string& ppRefDir,
+                            const std::vector<FamilyConfig>& families, const TemplateStyles& ts) {
+    EnsureDir(fileRoot, TEMPLATE_DIR + "/Gradation"); // The headlines first, when browsing the file
+    EnsureDir(fileRoot, TEMPLATE_DIR + "/Redux");
+    std::map<std::tuple<int, std::string, std::string>, TemplateGradation> gradations; // Keyed (system, species, proxy)
+    const std::vector<std::string> species = SingleSpeciesOf(families);
+    for (int g = 0; g < 2; ++g) {
+        if (g == 1 && ppRefDir.empty()) continue; // No pp reference requested
+        std::map<std::string, std::vector<std::pair<std::string, TemplateCellResult>>> results; // Per proxy, each species' result
+        for (const auto& fam : families) {
+            if (fam.dataSuffix == BOTH_SPECIES_SUFFIX) continue; // Per species only (note 29, T16)
+            const TemplateFiles files = TemplateFilesOf(consumerDir, ppRefDir, fam, g);
+            if (gSystem->AccessPathName(files.data.c_str())) {
+                CountSkip("TemplateCorrection", "data file not run", STORY_SYSTEM[g] + "/" + fam.familyName);
+                continue;
+            }
+            for (const auto& proxy : PROXIES) {
+                const std::string where = STORY_SYSTEM[g] + "/" + fam.familyName + "/" + proxy;
+                const std::string head = fam.familyName + ", " + proxy + ", " + StorySystemText(g);
+                TemplateSide lambda, pair;
+                if (!LoadTemplateSide(cache, files.data, proxy, true, lambda) || !LoadTemplateSide(cache, files.data, proxy, false, pair))
+                    continue; // Counted by the loader
+                if (!TemplateSameCells(lambda, pair)) {
+                    WarnSkip("TemplateCorrection", "the Lambda side's cells differ from the pair side's", files.data);
+                    continue;
+                }
+                DrawTemplateInputs(cache, fileRoot, files, proxy, lambda, pair, TEMPLATE_DIR + "/Inputs/" + where, head, ts);
+                TemplateCellTargets tg;
+                if (BuildTemplateTargets(cache, files, proxy, lambda, pair, where, head, ts, tg)) {
+                    TemplateCellResult result = ComputeTemplateCell(cache, files, proxy, lambda, pair, tg);
+                    // PerSlice/ follows gPocPerBinNominalOnly, as the story's and the AEE mosaics do
+                    DrawTemplateStep(fileRoot, result, tg, lambda, where, head, ts, !gPocPerBinNominalOnly || proxy == POC_NOMINAL_PROXY);
+                    DrawTemplateRingResponse(fileRoot, result, pair, tg, where, head, ts);
+                    DrawTemplateBaselines(fileRoot, result, pair, where, head, ts);
+                    DrawTemplateClosureStep(fileRoot, result, where, head, ts);
+                    DrawTemplateCellRefinement(fileRoot, lambda, pair, tg, where, head, ts);
+                    DrawTemplateBreakdown(fileRoot, result, where, head, ts);
+                    TemplateGradation grad = TemplateGradationOf(result, pair, tg);
+                    // Redux/'s R_z columns: the R_z wagon of the same selection (LONGITUDINAL_RINGS[0]), as ProofOfConcept/ reads it
+                    const PocCell ringZCell = PocMakeCell(consumerDir, ppRefDir, POC_SELECTIONS.front(), fam, &LONGITUDINAL_RINGS[0]);
+                    TemplateRingZOf(cache, g == 0 ? ringZCell.dataFile : ringZCell.ppFile, proxy, grad.ringZRaw, grad.ringZ);
+                    for (int r : {kTplPeak, kTplSideband})
+                        std::cout << "    " << head << ", " << ts.region[r].legendLabel << ": ring amplitude A = "
+                                  << Form("%+.3e +- %.1e (rho_bar = %.4f; %.4f with uniform weights)", grad.ring[r].first,
+                                          grad.ring[r].second, grad.rhoBar[r], grad.rhoBarUniform[r])
+                                  << ", <R_z>/(3<uv>) = " << Form("%+.3e +- %.1e", grad.ringZ[r].first, grad.ringZ[r].second)
+                                  << ", <R_z> = " << Form("%+.3e +- %.1e", grad.ringZRaw[r].first, grad.ringZRaw[r].second)
+                                  << " (a negative error: missing)\n";
+                    gradations[std::make_tuple(g, fam.familyName, proxy)] = grad;
+                    results[proxy].push_back({fam.familyName, std::move(result)});
+                }
+                DrawTemplateNearFar(fileRoot, lambda, pair, where, head, ts);
+            }
+        }
+        // Closures/SpeciesNullTest/: the first two species against each other, per proxy
+        for (const auto& kv : results)
+            if (kv.second.size() >= 2)
+                DrawTemplateSpeciesNullTest(fileRoot, kv.second[0].second, kv.second[1].second, kv.second[0].first,
+                                            kv.second[1].first, STORY_SYSTEM[g] + "/" + kv.first,
+                                            kv.first + ", " + StorySystemText(g), ts);
+    }
+    // CellRefinement/OO/<Species>/<Proxy>/{AbsolutePhi<N>,ZVtx<N>}/: the refinement wagons, wherever they were run (OO's bare files)
+    for (const auto& fam : families) {
+        if (fam.dataSuffix == BOTH_SPECIES_SUFFIX) continue;
+        for (const auto& proxy : PROXIES) {
+            DrawTemplateAbsolutePhiTest(cache, fileRoot, consumerDir, fam, proxy, ts);
+            DrawTemplateZVtxTest(cache, fileRoot, consumerDir, fam, proxy, ts);
+        }
+    }
+    DrawTemplateGradations(fileRoot, gradations, species, ts);
+}
+
 // ---------------------------------------------------------
 // Main Macro
 // ---------------------------------------------------------
@@ -10533,7 +14519,7 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
     std::vector<FamilyConfig> families = {
         {"Lambda",       "JustLambda",     AlphaSqLambda},
         {"AntiLambda",   "JustAntiLambda", AlphaSqAntiLambda},
-        {"BothHyperons", "BothHyperons",   AlphaSqBoth} // BothHyperons_2GeVLeadP was already the standard LeadP pT, so I modified this to follow the usual
+        {"BothHyperons", BOTH_SPECIES_SUFFIX, AlphaSqBoth} // BothHyperons_2GeVLeadP was already the standard LeadP pT, so I modified this to follow the usual
                                                         // naming scheme that was in place for other variations of BothHyperons configurables of the consumer
     };
 
@@ -13693,6 +17679,10 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
         }
         DrawStreamlinedStory(cache, fOut, consumerDir, ppRefDir, fullFamilies, stylesByControl);
     }
+
+    // TemplateCorrection: note 29's template correction, from the consumer's TemplateInputs/ (see its block comment)
+    std::cout << " -> TemplateCorrection (note 29's template, per species, and its gradation for OO and pp)...\n";
+    DrawTemplateCorrection(cache, fOut, consumerDir, ppRefDir, fullFamilies, TemplateStylesOf(dataConfig, sysVariations));
 
     cache.CloseAll(); // Release every input file before closing the output
 
