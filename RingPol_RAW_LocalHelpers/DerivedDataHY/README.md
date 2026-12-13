@@ -234,9 +234,9 @@ cp dpl-config-DerivedConsumer-JustLambda.json \
     ~/RingPol/LHC25ae_pass2/ITSandTPC_min3ITS/dpl-config-DerivedConsumer-JustLambda.json
 ```
 
-The script processes the AODs in batches of `FILES_PER_BATCH` files (30 by
-default) to avoid DPL scheduler stalls, then merges all batch outputs with
-`hadd`. Output lands in:
+The script processes the AODs in batches of at most `FILES_PER_BATCH` files (30
+by default), split evenly, to avoid DPL scheduler stalls, then merges all batch
+outputs with `hadd`. Output lands in:
 ```
 ~/RingPol/LHC25ae_pass2/ITSandTPC_min3ITS/results_consumer/
   ConsumerResults_JustLambda.root          <- final merged file
@@ -258,7 +258,7 @@ in a single unattended run, use:
 ```
 - REGISTRY (optional): Path to a `train_registry.conf` file. If omitted, the default registry inside the framework is used.
 - CONSUMER_CONFIGS_DIR (optional): Directory containing `dpl-config-DerivedConsumer-*.json` files. If omitted, the default configs directory is used. It is the second positional argument, so giving it requires giving the registry first.
-- `--slots N` (`-j N`) sets how many (wagon, config) jobs run at once (`NUM_SLOTS`, 4 by default). On machines with 2 or more NUMA nodes, the slots alternate between nodes and each binds its O2 workflow to its node.
+- `--slots N` (`-j N`) sets how many (wagon, config) jobs run at once (`NUM_SLOTS`, 8 by default). On machines with 2 or more NUMA nodes, the slots alternate between nodes and each binds its O2 workflow to its node.
 - `--skip-forensics` (`-f`) skips Step 7. Useful when the AO2Ds have already
   been checked, or when they are no longer on disk.
 
@@ -359,14 +359,18 @@ Failures are skipped without stopping the run and printed as a table at the end:
 
 ```
 ========================================================
-  FAILURES (2 total)
+  FAILURES (3 total)
 
   WAGON                                          CONFIG                                    FAILED STEP
   ---------------------------------------------  ----------------------------------------  --------------------
   LHC25ae_pass2_small/UsingTOF                  JustAntiLambda                            consumer
+  LHC25ae_pass2_small/UsingTOF                  JustLambda                                consumer (partial: 57/58 batches)
   LHC25ae_pass2/ITSandTPC_min3ITS               BothHyperons_forceSign                    extractDeltaErrors
 ========================================================
 ```
+
+A `consumer (partial: ...)` entry means some of the consumer's batches failed: its output
+exists, merged from the other batches, and Steps 2 to 5 still ran on it.
 
 To use a non-default config directory (the second positional argument, so the
 registry comes first):
@@ -548,16 +552,42 @@ Key tuning knobs at the top of the script:
 
 | Variable | Default | Description |
 |---|---|---|
-| `FILES_PER_BATCH` | 30 | AO2D files per batch; reduce if stalls persist |
+| `FILES_PER_BATCH` | 30 | Largest number of AO2D files per batch (the split is even, see below); reduce if stalls persist |
 | `SHM_SIZE` | 64 GB | DPL shared memory segment. A sparse reservation, not an allocation: actual `/dev/shm` use stays in the single-GB range per workflow, so several concurrent workflows fit comfortably |
 | `MEM_RATE_LIMIT` | 12 GB/s | AOD reader rate cap |
-| `THREADS` | 24 | Consumer pipeline devices (`--pipeline`). DPL forks one process per device, so a workflow occupies about `THREADS` + 1 cores (the reader is light). Keep `THREADS` x (slots per node) within the 84 physical cores of one node |
-| `READERS` | -- | Parallel AOD reader threads. Currently commented out: the reader is not the bottleneck |
+| `THREADS` | 16 | Consumer pipeline devices (`--pipeline`). DPL forks one process per device, so a workflow occupies about `THREADS` + 1 cores (the devices plus the reader). Keep `THREADS` x (slots per node) within the 84 physical cores of one node. Not 24: there each device sat idle about two thirds of the time, paced by the single AOD reader, so the extra devices only held cores that other slots could use |
+| `READERS` | -- | Parallel AOD readers (`--readers`). Commented out, so each workflow has the single default reader |
 
 Each batch produces a `ConsumerResults_<SUFFIX>_<BATCH_ID>.root` file.
 After all batches finish, `hadd` merges them into the final output and
 the intermediate files are deleted. Failed batches are skipped and
-reported at the end; the merged file covers successful batches only.
+reported at the end; the merged file covers successful batches only, and the
+launcher's `Batches : <merged>/<total>` line says how many made it in.
+
+**Batch split, and the lower limit on a batch.** Every batch must hold at least as many
+dataframes (DFs, the `DF_*` directories of an AO2D) as there are pipeline devices. The
+AOD reader makes one timeslice per DF, and DF $k$ goes to device $k \bmod$ `THREADS`; a
+device that never receives one segfaults at end of stream, in
+`O2DataModelHelpers::updateMissingSporadic`, when it sends its histograms. This is an
+O2 Framework bug, not one of the task's: `DataSender::mPresent` is sized only before a
+device's first computation, so a device that never computed checks its outputs against
+an empty vector. A pp AO2D holds about 10 DFs and an OO one 4 or 8, so the limit is on
+DFs, not files, and no fixed file count is safe for every dataset.
+
+Two things keep every batch above it:
+
+- The files are split **evenly and contiguously** over `ceil(N / FILES_PER_BATCH)`
+  batches, in index order, rather than in fixed chunks that leave the remainder, as
+  little as one file, to the last batch. Every batch then holds `floor` or `ceil` of
+  `N / batches` files: with `N >= FILES_PER_BATCH`, at least half of `FILES_PER_BATCH`.
+  1712 files make 30 batches of 30 and 28 of 29, where fixed chunks made 57 of 30 and
+  one of 2 (20 DFs, so devices 20 to 23 crashed).
+- A batch with **fewer files than `THREADS`** has its DFs counted, with one ROOT call
+  over its files, and runs with a pipeline width of `min(THREADS, DFs)` (a `[Cap]`
+  line says so). A batch of at least `THREADS` files needs no count, since every AO2D
+  holds at least one DF. After the even split, only a run with fewer than `THREADS`
+  files in all reaches this, that is a small `STAT_FRACTION`. A batch whose DFs cannot
+  be counted, or that holds none, is skipped and reported as failed.
 
 | Path | Contents |
 |---|---|
@@ -580,10 +610,15 @@ clears it at startup.
 ends with a summary, which `run_all_wagons.sh` copies onto its `[1/7]` progress line:
 
 ```
-  [Time] Batch 03: wall 2.7 min, busy cores 22.9
+  [Time] Batch 03: wall 2.7 min, busy cores 14.9
   ...
-  Timing  : wall 41.3 min, busy cores 22.8/24 over 15 batch(es)
+  Timing  : wall 41.3 min, busy cores 14.8/16 over 15 batch(es)
+  Batches : 15/15
 ```
+
+When `Batches` falls short, `run_all_wagons.sh` prints `PARTIAL` on that line instead of
+`OK`, and records the config in its failure table: the launcher still exits with 0 and
+the merged output exists, so nothing else would tell.
 
 Busy cores is CPU time divided by wall time: how many of the `THREADS` pipeline devices
 were working on average. It counts every device, not only the DPL driver, because the
@@ -617,6 +652,7 @@ splits, merge lists and per-batch results.
 | `-frac F`, `--fraction F` | Process only the fraction `F` of each wagon's AO2D files (the first ones, in index order) |
 | `-d`, `--debug` | Build every macro for debugging (`-O0 -g`, `assert()` and std container bounds checks on) and run Step 6 under `gdb`, which writes the full backtrace of a crash to its log |
 | `--cleanup` | Remove the compiled macro executables and exit immediately |
+| `--compile` | Compile the macro executables and exit, without running anything (with `--debug` for the debug build) |
 
 The master script for full local chain execution. Reads `train_registry.conf` to enumerate all
 wagons, then for every `dpl-config-DerivedConsumer-*.json` found in
@@ -659,7 +695,7 @@ runs, so nothing is silently dropped. The startup banner prints the configs per 
 and the total number of jobs, which is the quickest way to confirm a new config landed
 where you expected.
 
-`NUM_SLOTS` **slots** (4 by default; `--slots N` for a single run) work through the
+`NUM_SLOTS` **slots** (8 by default; `--slots N` for a single run) work through the
 queue. A slot takes the next job nobody holds yet, runs Steps 1 to 5 on it, and takes
 the next one; the slots therefore move on to the next wagon while the current one is
 still finishing. Taking a job is a `mkdir` of a per-job directory in the run's temporary
@@ -688,7 +724,7 @@ starved of input shows up as fewer busy cores on its `[1/7]` line.
 
 Slots alternate between NUMA nodes (`S1` on node 0, `S2` on node 1, ...), and a slot
 never straddles sockets: the launcher binds its whole O2 workflow to the slot's node.
-With the defaults (4 slots, `THREADS=24`), each node runs two workflows, about 50 of its
+With the defaults (8 slots, `THREADS=16`), each node runs four workflows, about 68 of its
 84 physical cores.
 
 **Steps 6 and 7 run in the coordinator**, the main shell, which walks the wagons in
@@ -705,7 +741,7 @@ Because the slots and the coordinator share one terminal, progress is printed as
 complete line per step, each with a timestamp, the slot (or `main`) and the wagon:
 
 ```
-12-03 14:02:11  [S2] LHC25ae_pass2/ITSandTPC_min3ITS [1/7] consumer        : JustLambda  -> OK  (wall 41.3 min, busy cores 22.8/24 over 15 batch(es))
+12-03 14:02:11  [S2] LHC25ae_pass2/ITSandTPC_min3ITS [1/7] consumer        : JustLambda  -> OK  (wall 41.3 min, busy cores 14.8/16 over 15 batch(es))
 12-03 14:02:12  [S2] LHC25ae_pass2/ITSandTPC_min3ITS [2/7] extractDeltaErr : JustLambda  -> OK
 12-03 14:31:40  [main] LHC25ae_pass2/ITSandTPC_min3ITS [6/7] auxiliarySummaryPlots  : running (all 36 jobs through Steps 1-5)
 ```
@@ -713,7 +749,8 @@ complete line per step, each with a timestamp, the slot (or `main`) and the wago
 Lines from different slots interleave freely; a single line never does. The `[1/7]`
 line carries the consumer launcher's own timing summary (see its section above): compare
 the busy cores and the wall time of the same config between runs with different slot
-counts.
+counts. It reads `PARTIAL` instead of `OK` when some of the consumer's batches failed
+(see the launcher's Timing paragraph).
 
 Each slot closes with a line reporting how many jobs it actually ran:
 
@@ -743,8 +780,8 @@ The interrupt report lists the consumers that were stopped as `consumer (interru
 > steps here.
 
 > **Note on adding slots:** the ceiling is the cores of one node, shared by the slots
-> on it. At `THREADS=24` a node fits three slots (72 of 84 cores, so `--slots 6` on two
-> nodes) with a few cores left for the macros and Steps 6 and 7. Going up, check that
+> on it. At `THREADS=16` a node fits four slots (68 of 84 cores, so `--slots 8` on two
+> nodes) with cores left for the macros and Steps 6 and 7. Going up, check that
 > the busy cores on the `[1/7]` lines and the per-batch wall times hold up: if they
 > drop, the slots compete for something other than cores (memory bandwidth, disk), and
 > `ps -o pcpu` will not show it (that column is a lifetime average, so use `pidstat` or
@@ -811,7 +848,8 @@ executables are **no longer deleted on exit**. They used to be, which meant two
 concurrent runs of this script would delete each other's binaries mid-flight. `g++`
 rebuilds unconditionally on every invocation -- it has no notion of an up-to-date
 target -- so a stale binary can never be picked up, and keeping them costs a few tens
-of MB. Use `--cleanup` when you want them gone. Add `*.exe` to `.gitignore` if it is
+of MB. Use `--cleanup` when you want them gone, and `--compile` to build them alone,
+e.g. to check a macro edit compiles before launching a run. Add `*.exe` to `.gitignore` if it is
 not there already.
 
 The ROOT macro paths it uses:

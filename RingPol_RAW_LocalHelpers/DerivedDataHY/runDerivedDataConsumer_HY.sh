@@ -17,9 +17,17 @@
 #   all intermediate per-batch files) is deleted on exit. The one exception is a
 #   failed hadd: the staging area is then kept, so the batch results survive.
 #
+#   The files are split evenly and contiguously over ceil(N / FILES_PER_BATCH)
+#   batches, so there is never a short tail batch. Every batch must hold at least
+#   as many dataframes (DFs) as pipeline devices: a device that never receives a
+#   DF segfaults at end of stream (an O2 Framework bug, DataSender::mPresent left
+#   empty). A batch with fewer files than THREADS has its DFs counted, and its
+#   pipeline narrowed to that count.
+#
 #   Every batch reports its wall time and its busy cores (CPU time / wall time,
 #   i.e. how many of the THREADS devices were working on average), and the
-#   whole run reports both once more on its "Timing" line.
+#   whole run reports both once more on its "Timing" line, and how many batches
+#   made it into the merge on its "Batches" line.
 #
 #   Input  : <WORK_DIR>/AO2Ds/AO2D_*.root
 #   Output : <WORK_DIR>/results_consumer/ConsumerResults_<CONS_SUFFIX>.root
@@ -56,11 +64,14 @@
 # ==============================================================================
 # TUNING KNOBS
 # ==============================================================================
-FILES_PER_BATCH=30           # Number of AO2D files per batch. Reduce if DPL
-                             # still reports scheduling stalls on this machine.
+FILES_PER_BATCH=30           # Largest number of AO2D files per batch (the split is even,
+                             # so batches hold between about half of it and all of it).
+                             # Reduce if DPL still reports scheduling stalls on this machine.
 SHM_SIZE="64000000000"       # Shared memory: 64 GB
 MEM_RATE_LIMIT="12000000000" # AOD memory rate limit: 12 GB/s
-THREADS=24                   # Pipeline threads for the consumer task
+THREADS=16                   # Pipeline threads for the consumer task. 24 left each device idle about two
+                             # thirds of the time, paced by the single AOD reader: 16 should cost no wall
+                             # time, and let four workflows share one NUMA node (4 x 17 of its 84 cores)
 # READERS=5                   # Parallel AOD reader threads
 
 # ==============================================================================
@@ -212,19 +223,25 @@ if [ "$STAT_FRACTION" != "1.0" ] && [ "$STAT_FRACTION" != "1" ]; then
   TOTAL_FILES=$(wc -l < "$FULL_LIST")
 fi
 
-# Split into batch files: batch_00, batch_01, ...
-# Each batch file contains at most FILES_PER_BATCH paths (no "file:" prefix
-# yet; that is added per-batch when building the O2 input list below).
-split -d -l "$FILES_PER_BATCH" "$FULL_LIST" "${CONSUMER_TEMP}/batch_"
-
-NUM_BATCHES=$(find "$CONSUMER_TEMP" -maxdepth 1 -name "batch_*" | wc -l)
+# Split into batch files: batch_00, batch_01, ... (no "file:" prefix yet; that is added per-batch when building
+# the O2 input list below).
+# Even and contiguous rather than "split -l": fixed-size chunks leave whatever remains for the last batch, as little
+# as one file, and too few DFs for the pipeline (see the header). File i (from 0) goes to batch floor(i * B / N), so
+# every batch holds floor(N / B) or ceil(N / B) files, in index order: with N >= FILES_PER_BATCH, at least half of
+# FILES_PER_BATCH. The IDs are zero-padded to the width of the largest one, so that "sort" keeps them in order.
+NUM_BATCHES=$(( (TOTAL_FILES + FILES_PER_BATCH - 1) / FILES_PER_BATCH ))
+BATCH_ID_WIDTH=$(( ${#NUM_BATCHES} > 2 ? ${#NUM_BATCHES} : 2 ))
+# Each batch file is closed once the next one starts, which keeps a single file open however many batches there are
+awk -v n="$TOTAL_FILES" -v b="$NUM_BATCHES" -v fmt="${CONSUMER_TEMP}/batch_%0${BATCH_ID_WIDTH}d" '
+  { out = sprintf(fmt, int((NR - 1) * b / n)); if (out != prev) { if (prev != "") close(prev); prev = out }; print > out }
+' "$FULL_LIST"
 
 echo "========================================================"
 echo "  HY Derived Data Consumer (batched)"
 echo "  WORK_DIR         : ${WORK_DIR}"
 echo "  Consumer suffix  : ${CONS_SUFFIX}"
 echo "  Total AOD files  : ${TOTAL_FILES} (Fraction used: ${STAT_FRACTION})"
-echo "  Files per batch  : ${FILES_PER_BATCH}"
+echo "  Files per batch  : up to ${FILES_PER_BATCH} (split evenly)"
 echo "  NUMA binding     : ${NUMA_NODE:-none (unbound)}"
 echo "  Number of batches: ${NUM_BATCHES}"
 echo "  Final output     : ${CONSUMER_RESULTS}/ConsumerResults_${CONS_SUFFIX}.root"
@@ -253,6 +270,27 @@ for BATCH_FILE in $(find "$CONSUMER_TEMP" -maxdepth 1 -name "batch_*" | sort); d
   echo "--------------------------------------------------------"
   echo "  Batch ${BATCH_ID} / $(( NUM_BATCHES - 1 ))  (${BATCH_SIZE} files)"
   echo "--------------------------------------------------------"
+
+  # Pipeline width: THREADS, unless the batch holds fewer DFs (see the header). Every AO2D holds at least one DF, so
+  # a batch of at least THREADS files is safe without opening anything; only a smaller one, which the even split
+  # leaves only when the whole run has fewer than THREADS files (a small STAT_FRACTION), has its DFs counted.
+  PIPELINE_WIDTH=$THREADS
+  if [ "$BATCH_SIZE" -lt "$THREADS" ]; then
+    # One ROOT call over the whole batch, its paths spliced in as a braced list. An unreadable file makes the count
+    # negative, since O2 would fail on it anyway
+    BATCH_PATHS_CXX=$(awk '{ printf "%s\"%s\"", (NR > 1 ? ", " : ""), $0 }' "$BATCH_FILE")
+    BATCH_DFS=$(root -l -b -q -e "int n = 0; for (auto path : {${BATCH_PATHS_CXX}}) { TFile f(path); if (f.IsZombie()) { n = -1; break; } for (auto key : *f.GetListOfKeys()) if (TString(key->GetName()).BeginsWith(\"DF_\")) ++n; } printf(\"NDF=%d\\n\", n);" 2>/dev/null \
+                | sed -n 's/^NDF=//p')
+    if ! [[ "$BATCH_DFS" =~ ^[0-9]+$ ]] || [ "$BATCH_DFS" -eq 0 ]; then
+      echo "  [FAIL] Batch ${BATCH_ID}: could not count its DFs, or it holds none (got '${BATCH_DFS}'). Skipping."
+      FAILED_BATCHES+=("$BATCH_ID")
+      continue
+    fi
+    if [ "$BATCH_DFS" -lt "$THREADS" ]; then
+      PIPELINE_WIDTH=$BATCH_DFS
+      echo "  [Cap] Batch ${BATCH_ID}: ${BATCH_DFS} DFs, fewer than THREADS = ${THREADS} --> pipeline width ${PIPELINE_WIDTH}"
+    fi
+  fi
 
   # Per-batch working directory: O2 scratch files stay contained here
   BATCH_WORK_DIR="${CONSUMER_TEMP}/work_${BATCH_ID}"
@@ -289,7 +327,7 @@ for BATCH_FILE in $(find "$CONSUMER_TEMP" -maxdepth 1 -name "batch_*" | sort); d
   o2-analysis-lf-lambdajetpolarizationionsderived \
       -b \
       --configuration "json://${JSON_CONSUMER_CONFIG}" \
-      --pipeline "lambdajetpolarizationionsderived:${THREADS}" \
+      --pipeline "lambdajetpolarizationionsderived:${PIPELINE_WIDTH}" \
       --aod-file "@${BATCH_INPUT_LIST}" \
       --aod-memory-rate-limit "$MEM_RATE_LIMIT" \
       --shm-segment-size "$SHM_SIZE" \
@@ -400,6 +438,9 @@ TIMING_SUMMARY=$(awk -v threads="$THREADS" '{ wall += $1; cpu += $2 + $3; n++ }
 echo ""
 echo "SUCCESS."
 echo "  Timing  : ${TIMING_SUMMARY}"
+# Merged / total. run_all_wagons.sh reads this line too: a shortfall turns its [1/7] line into PARTIAL, since the
+# exit code is 0 and the output file exists either way
+echo "  Batches : ${SUCCESSFUL}/${NUM_BATCHES}"
 echo "  Output  : ${FINAL_OUTPUT}"
 echo "  Logs    : ${CONSUMER_LOGS}/"
 echo "  Config  : ${CONSUMER_CONFIGS}/consumer-config_${CONS_SUFFIX}.json"

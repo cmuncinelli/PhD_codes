@@ -53,6 +53,8 @@
 #                              rebuilds from source on every run, so a stale binary
 #                              can never be picked up, and keeping them costs a few
 #                              tens of MB.
+#       --compile              Compile the macro executables and exit, without running
+#                              anything. Combine with --debug for the debug build.
 #
 # Concurrency:
 #   Every (wagon, config) pair is one job in a single queue, ordered wagon by wagon
@@ -200,7 +202,7 @@ FORENSICS_TMP_DIR=""
 # its O2 workflow bound to one NUMA node, slots alternating between nodes. A busy slot occupies about THREADS + 1
 # cores (THREADS is set in the consumer launcher), so keep the slots of one node within its physical cores; going
 # further, check that the busy cores on the [1/7] lines and the per-batch wall times hold up (see the README).
-NUM_SLOTS=6
+NUM_SLOTS=8
 
 # How often, in seconds, the coordinator checks whether a wagon's jobs are all done. It only delays Step 6.
 POLL_INTERVAL=10
@@ -221,6 +223,7 @@ SKIP_SIG_EXTRACT=0
 SKIP_FORENSICS=0
 DEBUG_BUILD=0
 CLEANUP_ONLY=0
+COMPILE_ONLY=0
 STAT_FRACTION=1.0
 
 print_help() {
@@ -256,6 +259,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --cleanup)
             CLEANUP_ONLY=1
+            shift
+            ;;
+        --compile)
+            COMPILE_ONLY=1
             shift
             ;;
         --fraction|-frac)
@@ -407,6 +414,56 @@ remove_executables() {
   rm -f "$EXTRACT_DELTA_EXE" "$SIGNAL_EXTRACT_EXE" "$CUMUL_DCA_EXE" "$AUX_PERCONFIG_EXE" "$AUXILIARY_PLOTS_EXE" "$FORENSICS_EXE"
 }
 
+# Compiles every macro AoT into a native executable. Stops the script if any compilation fails.
+# A function because it runs in two places: before the slots start, and alone under --compile.
+compile_macros() {
+  echo "Compiling ROOT macros into native executables..."
+
+  COMPILE_WARN_FLAGS="-Wall -Wextra -Wpedantic -Wshadow" # For bug catching (TODO: check some unused variables that were revealed! May be buggy code!)
+  # COMPILE_WARN_FLAGS="" # For quick compiling without warnings (do NOT use me without care!)
+  if [ $DEBUG_BUILD -eq 1 ]; then
+    # No optimisation, so every local survives for gdb; NDEBUG left undefined, so assert() is active;
+    # _GLIBCXX_ASSERTIONS bounds-checks std::vector::operator[] and friends
+    ROOT_AWARE_FLAGS="-D_GLIBCXX_ASSERTIONS $(root-config --cflags)"
+    OPTIMIZATION_FLAGS="-O0 -g -fno-omit-frame-pointer"
+  else
+    ROOT_AWARE_FLAGS="-DNDEBUG $(root-config --cflags)" # Strips out all assert() checks. ROOT headers respect this flag!
+    OPTIMIZATION_FLAGS="-O3 -march=native -fno-math-errno -flto=auto -fno-trapping-math" # Using the fno-math-errno to disable the errno verification of passing negative numbers to sqrts and the such.
+                                                                                         # My code should be safe, so this will never be used!
+                                                                                         # Also introduced -fno-trapping-math as there is no explicit usage of NaNs
+                                                                                         # nor any expected unsafe divisions by zero appearing anywhere in the code!
+  fi
+  ROOT_LIBS="$(root-config --glibs)"
+
+  # Compile Step (Stops script if compilation fails)
+  echo -n "Compiling $(basename "$EXTRACT_DELTA_MACRO")..."
+  g++ $COMPILE_WARN_FLAGS $OPTIMIZATION_FLAGS $ROOT_AWARE_FLAGS -o "$EXTRACT_DELTA_EXE" "$EXTRACT_DELTA_MACRO" $ROOT_LIBS || exit 1
+  echo " done!"
+
+  echo -n "Compiling $(basename "$SIGNAL_EXTRACT_MACRO")..."
+  g++ $COMPILE_WARN_FLAGS $OPTIMIZATION_FLAGS $ROOT_AWARE_FLAGS -o "$SIGNAL_EXTRACT_EXE" "$SIGNAL_EXTRACT_MACRO" $ROOT_LIBS || exit 1
+  echo " done!"
+
+  echo -n "Compiling $(basename "$CUMUL_DCA_MACRO")..."
+  g++ $COMPILE_WARN_FLAGS $OPTIMIZATION_FLAGS $ROOT_AWARE_FLAGS -o "$CUMUL_DCA_EXE" "$CUMUL_DCA_MACRO" $ROOT_LIBS || exit 1
+  echo " done!"
+
+  echo -n "Compiling $(basename "$AUX_PERCONFIG_MACRO")..."
+  g++ $COMPILE_WARN_FLAGS $OPTIMIZATION_FLAGS $ROOT_AWARE_FLAGS -o "$AUX_PERCONFIG_EXE" "$AUX_PERCONFIG_MACRO" $ROOT_LIBS || exit 1
+  echo " done!"
+
+  echo -n "Compiling $(basename "$AUXILIARY_PLOTS_MACRO")..."
+  g++ $COMPILE_WARN_FLAGS $OPTIMIZATION_FLAGS $ROOT_AWARE_FLAGS -o "$AUXILIARY_PLOTS_EXE" "$AUXILIARY_PLOTS_MACRO" $ROOT_LIBS || exit 1
+  echo " done!"
+
+  echo -n "Compiling $(basename "$FORENSICS_MACRO")..."
+  g++ $COMPILE_WARN_FLAGS $OPTIMIZATION_FLAGS $ROOT_AWARE_FLAGS -o "$FORENSICS_EXE" "$FORENSICS_MACRO" $ROOT_LIBS || exit 1
+  echo " done!"
+
+  echo "Compilation successful!"
+  echo ""
+}
+
 trap cleanup EXIT
 trap handle_interrupt INT TERM
 
@@ -414,6 +471,12 @@ if [ $CLEANUP_ONLY -eq 1 ]; then
   echo "Removing compiled macro executables..."
   remove_executables
   echo "Done."
+  exit 0
+fi
+
+# Like --cleanup, handled before the coordinator log and the pre-flight checks: building needs neither a registry nor configs
+if [ $COMPILE_ONLY -eq 1 ]; then
+  compile_macros
   exit 0
 fi
 
@@ -610,51 +673,7 @@ done
 # ==============================================================================
 # Compile Analysis Executables AoT
 # ==============================================================================
-echo "Compiling ROOT macros into native executables..."
-
-COMPILE_WARN_FLAGS="-Wall -Wextra -Wpedantic -Wshadow" # For bug catching (TODO: check some unused variables that were revealed! May be buggy code!)
-# COMPILE_WARN_FLAGS="" # For quick compiling without warnings (do NOT use me without care!)
-if [ $DEBUG_BUILD -eq 1 ]; then
-  # No optimisation, so every local survives for gdb; NDEBUG left undefined, so assert() is active;
-  # _GLIBCXX_ASSERTIONS bounds-checks std::vector::operator[] and friends
-  ROOT_AWARE_FLAGS="-D_GLIBCXX_ASSERTIONS $(root-config --cflags)"
-  OPTIMIZATION_FLAGS="-O0 -g -fno-omit-frame-pointer"
-else
-  ROOT_AWARE_FLAGS="-DNDEBUG $(root-config --cflags)" # Strips out all assert() checks. ROOT headers respect this flag!
-  OPTIMIZATION_FLAGS="-O3 -march=native -fno-math-errno -flto=auto -fno-trapping-math" # Using the fno-math-errno to disable the errno verification of passing negative numbers to sqrts and the such.
-                                                                                       # My code should be safe, so this will never be used!
-                                                                                       # Also introduced -fno-trapping-math as there is no explicit usage of NaNs
-                                                                                       # nor any expected unsafe divisions by zero appearing anywhere in the code!
-fi
-ROOT_LIBS="$(root-config --glibs)"
-
-# Compile Step (Stops script if compilation fails)
-echo -n "Compiling $(basename "$EXTRACT_DELTA_MACRO")..."
-g++ $COMPILE_WARN_FLAGS $OPTIMIZATION_FLAGS $ROOT_AWARE_FLAGS -o "$EXTRACT_DELTA_EXE" "$EXTRACT_DELTA_MACRO" $ROOT_LIBS || exit 1
-echo " done!"
-
-echo -n "Compiling $(basename "$SIGNAL_EXTRACT_MACRO")..."
-g++ $COMPILE_WARN_FLAGS $OPTIMIZATION_FLAGS $ROOT_AWARE_FLAGS -o "$SIGNAL_EXTRACT_EXE" "$SIGNAL_EXTRACT_MACRO" $ROOT_LIBS || exit 1
-echo " done!"
-
-echo -n "Compiling $(basename "$CUMUL_DCA_MACRO")..."
-g++ $COMPILE_WARN_FLAGS $OPTIMIZATION_FLAGS $ROOT_AWARE_FLAGS -o "$CUMUL_DCA_EXE" "$CUMUL_DCA_MACRO" $ROOT_LIBS || exit 1
-echo " done!"
-
-echo -n "Compiling $(basename "$AUX_PERCONFIG_MACRO")..."
-g++ $COMPILE_WARN_FLAGS $OPTIMIZATION_FLAGS $ROOT_AWARE_FLAGS -o "$AUX_PERCONFIG_EXE" "$AUX_PERCONFIG_MACRO" $ROOT_LIBS || exit 1
-echo " done!"
-
-echo -n "Compiling $(basename "$AUXILIARY_PLOTS_MACRO")..."
-g++ $COMPILE_WARN_FLAGS $OPTIMIZATION_FLAGS $ROOT_AWARE_FLAGS -o "$AUXILIARY_PLOTS_EXE" "$AUXILIARY_PLOTS_MACRO" $ROOT_LIBS || exit 1
-echo " done!"
-
-echo -n "Compiling $(basename "$FORENSICS_MACRO")..."
-g++ $COMPILE_WARN_FLAGS $OPTIMIZATION_FLAGS $ROOT_AWARE_FLAGS -o "$FORENSICS_EXE" "$FORENSICS_MACRO" $ROOT_LIBS || exit 1
-echo " done!"
-
-echo "Compilation successful!"
-echo ""
+compile_macros
 
 # ==============================================================================
 # SUMMARY HEADER
@@ -755,7 +774,7 @@ run_config_steps() {
   # ------------------------------------------------------------------
   # Step 1: consumer
   # ------------------------------------------------------------------
-  local CONSUMER_EXIT CONSUMER_STAGE CONSUMER_TIMING
+  local CONSUMER_EXIT CONSUMER_STAGE CONSUMER_TIMING CONSUMER_BATCHES BATCHES_MERGED BATCHES_TOTAL
   if [ $POST_PROCESS_ONLY -eq 0 ]; then
     # NUMA binding is the launcher's job now: it has to wrap the O2 command itself so
     # that the reader and all THREADS pipeline devices land on the same socket.
@@ -772,7 +791,18 @@ run_config_steps() {
     fi
     # The launcher's own summary of the run (O2 wall time and busy cores), copied as is
     CONSUMER_TIMING=$(sed -n 's/^  Timing  : //p' "$WRAPPER_LOG" | tail -n 1)
-    say "${PREFIX} [1/7] consumer        : ${CONS_SUFFIX}  -> OK${CONSUMER_TIMING:+  (${CONSUMER_TIMING})}"
+    # A failed batch leaves the launcher's exit code at 0 and its output in place, merged from the other batches, so
+    # only its "Batches : merged/total" line tells. A partial result is a failure in the table, but Steps 2-5 still
+    # run on it: the files that made it in are fine, and the batch logs say what is missing.
+    CONSUMER_BATCHES=$(sed -n 's/^  Batches : //p' "$WRAPPER_LOG" | tail -n 1)
+    BATCHES_MERGED="${CONSUMER_BATCHES%%/*}"
+    BATCHES_TOTAL="${CONSUMER_BATCHES##*/}"
+    if [ -n "$CONSUMER_BATCHES" ] && [ "$BATCHES_MERGED" != "$BATCHES_TOTAL" ]; then
+      say "${PREFIX} [1/7] consumer        : ${CONS_SUFFIX}  -> PARTIAL ($(( BATCHES_TOTAL - BATCHES_MERGED ))/${BATCHES_TOTAL} batches failed, log: ${WRAPPER_LOG})${CONSUMER_TIMING:+  (${CONSUMER_TIMING})}"
+      record_failure "${DATASET_NAME}/${WAGON_SHORTNAME} | ${CONS_SUFFIX} | consumer (partial: ${BATCHES_MERGED}/${BATCHES_TOTAL} batches)"
+    else
+      say "${PREFIX} [1/7] consumer        : ${CONS_SUFFIX}  -> OK${CONSUMER_TIMING:+  (${CONSUMER_TIMING})}"
+    fi
   else
     # Post-process only mode: verify file exists beforehand:
       # A config the consumer was never run for is not a failure -- we interpret that as just asking
