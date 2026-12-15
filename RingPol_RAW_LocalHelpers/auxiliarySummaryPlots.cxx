@@ -10729,9 +10729,9 @@ void DrawK0sRejection(FileCache& cache, TDirectory* fileRoot, const std::string&
 // Layout: TemplateCorrection/<Step>/<System>/<Species>/<Proxy>/, with <System> the story's (STORY_SYSTEM: OO, the
 // centrality-selected files of consumerDir, and pp, those of ppRefDir) and <Species> the single-species families: the
 // template is never built for both at once, as their sines cancel in one fit (note 29, T16). Every canvas here compares
-// several consumer outputs or computes something from them; no consumer object is redrawn as it is. Gradation/ and
-// Redux/ alone put both systems on each canvas: <Step>/<Species>/<Proxy>/, and <Step>/Combined/<Proxy>/ for the species
-// combined.
+// several consumer outputs or computes something from them; no consumer object is redrawn as it is. Gradation/,
+// Redux/ and NoSubtraction/ alone put both systems on each canvas: <Step>/<Species>/<Proxy>/, and
+// <Step>/Combined/<Proxy>/ for the species combined.
 //
 // The engine. LoadTemplateSide reads TemplateInputs/<Proxy>/hnLambdaSide or hnPairSide into dense arrays (TemplateSide),
 // per mass region and cell k = (eta_Lambda, pT_Lambda, u_Lambda, Delta R_own/R, z_vtx), the cell axes optionally merged.
@@ -10799,11 +10799,12 @@ constexpr int kTemplateMaxCurves = 6;
 constexpr double kTemplateSmallCell = 1e3;
 
 /// @brief The looks of TemplateCorrection/, from the macro's own configs (TemplateStylesOf): the mass regions' (as in the
-///        story's mass-region canvases), each sample's sysVariations colour, the template's, and the uniform relative
-///        azimuth's.
+///        story's mass-region canvases), each sample's sysVariations colour, pp's, the template's, and the uniform
+///        relative azimuth's.
 struct TemplateStyles {
     VariationConfig region[kTplNRegions]; // [region index]: OutOfPeak (sideband), InPeak (peak)
     VariationConfig data, mixed, mixedResampled, random, rotated, uniform;
+    VariationConfig pp;                   // pp's data, for the canvases that tell the systems apart by colour (NoSubtraction/)
     VariationConfig tmpl, difference;     // The template, and Data - template
     VariationConfig dataAzimuthal, dataPolar, tmplPolar, differenceAzimuthal; // The AEE profile's two parts (Channels/)
     VariationConfig ringShare;
@@ -12170,11 +12171,13 @@ void DrawTemplateInputs(FileCache& cache, TDirectory* fileRoot, const TemplateFi
 
 /// @brief The looks of TemplateCorrection/ (TemplateStyles), from the main function's configs: the mass regions' as in the
 ///        story (kStyleInPeak, kStyleOutOfPeak), and each reference's sysVariations entry (grey where absent).
-TemplateStyles TemplateStylesOf(const VariationConfig& dataConfig, const std::vector<VariationConfig>& sysVariations) {
+TemplateStyles TemplateStylesOf(const VariationConfig& dataConfig, const VariationConfig& ppConfig,
+                                const std::vector<VariationConfig>& sysVariations) {
     TemplateStyles ts;
     ts.region[kTplPeak]     = {"", "InPeak", kStyleInPeak.color, 1, kStyleInPeak.marker, false};
     ts.region[kTplSideband] = {"", "OutOfPeak", kStyleOutOfPeak.color, 1, kStyleOutOfPeak.marker, false};
     ts.data = PocRelabel(dataConfig, dataConfig.legendLabel);
+    ts.pp = PocRelabel(ppConfig, ppConfig.legendLabel);
     auto lookOf = [&](const std::string& tag, const std::string& label) {
         const auto it = std::find_if(sysVariations.begin(), sysVariations.end(), [&](const VariationConfig& v) { return v.suffix == tag; });
         return (it != sysVariations.end()) ? PocRelabel(*it, label) : VariationConfig{"", label, kGray + 1, 1, 25, false};
@@ -13969,6 +13972,19 @@ void TemplateRingZOf(FileCache& cache, const std::string& file, const std::strin
 //                                      plots 1 and 2
 // Plots 1, 2, 4 and 5 correct nothing for the ring the template carries; plot 3 does, to first order and for a perfect
 // detector. Every InPeak value is diluted by the background under the peak.
+//
+// ---- NoSubtraction/: the data beside its baselines, nothing subtracted ----
+//   NoSubtraction/<Species>/<Proxy>/ and NoSubtraction/Combined/<Proxy>/, every value the paired, condensed even part of
+//   p0 as above, of each sample on its own: if a baseline's even part is consistent with zero, the data's needs no
+//   subtraction. One set per baseline, <Base> MixedJet (the single-borrow wagon's own even part, with its own fits'
+//   errors, as Breakdown/OddEven/) or Template (Redux/'s, with the replicas' spread):
+//     Canvas_<n>_<Base>_OOAndPp         OO Data | pp Data | <Base> OO | <Base> pp, InPeak filled and OutOfPeak open
+//     Canvas_<n+1>_<Base>_InPeak_OOAndPp  InPeak alone, one column per system in its colour: Data filled, the baseline
+//                                       open with dashed error bars
+//     Canvas_<n+2>_<Base>_OO, Canvas_<n+3>_<Base>_pp  one system: Data | <Base>, InPeak and OutOfPeak (EQD/'s plots 1
+//                                       and 2 for the even part of p0)
+//   with n = 1 for MixedJet and 5 for Template. Mix. Jet removes the event class's share alone (note 29, tab. keeps), so
+//   its set bounds that share; the template's set bounds all three.
 
 /// @brief The gradation's columns, in order: each removes one more share of the even fake (see the block comment above).
 enum TemplateGradationColumn { kGradData, kGradRandom, kGradMixed, kGradRotated, kGradRotatedAnalytic, kGradTemplate, kGradN };
@@ -13986,6 +14002,7 @@ struct TemplateGradation {
     // the caller's)
     ValErr tmpl[kTplNRegions], ring[kTplNRegions], ringZ[kTplNRegions], ringZRaw[kTplNRegions];
     double rhoBar[kTplNRegions] = {0., 0.}, rhoBarUniform[kTplNRegions] = {0., 0.};
+    ValErr mixed[kTplNRegions]; // NoSubtraction/'s own: Mix. Jet's even part, single borrow, nothing subtracted
     TemplateGradation() {
         std::fill_n(&column[0][0], kGradN * kTplNRegions, kPocMissing);
         std::fill_n(mixedResampled, kTplNRegions, kPocMissing);
@@ -13994,6 +14011,7 @@ struct TemplateGradation {
         std::fill_n(ring, kTplNRegions, kPocMissing);
         std::fill_n(ringZ, kTplNRegions, kPocMissing);
         std::fill_n(ringZRaw, kTplNRegions, kPocMissing);
+        std::fill_n(mixed, kTplNRegions, kPocMissing);
     }
 };
 
@@ -14023,6 +14041,9 @@ TemplateGradation TemplateGradationOf(const TemplateCellResult& result, const Te
         if (result.rotatedOnData[r].valid) grad.column[kGradRotatedAnalytic][r] = TemplateScaled(result.rotatedOnData[r].paired[0][2].even);
         grad.column[kGradTemplate][r] = TemplateScaled(onData.paired[0][2].even);
         grad.mixedResampled[r] = minusWagon(1);
+        if (!result.wagons[0][r].empty()) // Its own fits' errors, as Breakdown/OddEven/
+            grad.mixed[r] = TemplateScaled(TemplatePair(result.slices, result.mirror,
+                                                        TemplateParameter(result.wagons[0][r], &TemplateSliceValues::p0)).even);
         grad.tmpl[r] = TemplateScaled(onData.paired[0][1].even);
         const TemplateRingResponse response = TemplateRingResponseOf(pair, r, tg.targets[kTgtData][r]);
         grad.rhoBar[r] = TemplateCondensedResponse(onData.paired[0][2], response.rho, result.slices, result.mirror);
@@ -14055,6 +14076,7 @@ TemplateGradation TemplateGradationCombined(const TemplateGradation& a, const Te
         out.ring[r] = combine(a.ring[r], b.ring[r]);
         out.ringZ[r] = combine(a.ringZ[r], b.ringZ[r]);
         out.ringZRaw[r] = combine(a.ringZRaw[r], b.ringZRaw[r]);
+        out.mixed[r] = combine(a.mixed[r], b.mixed[r]);
     }
     return out;
 }
@@ -14159,8 +14181,9 @@ void DrawTemplateGradation(const TemplateSystems& systems, const std::string& ti
                   false, true);
 }
 
-/// @brief One column of a Redux/ panel: its label, colour, and the markers of its two slots (filled, then open).
-struct TemplateReduxColumn { std::string label; int colour; int marker[2]; };
+/// @brief One column of a Redux/ panel: its label, colour, the markers of its two slots (filled, then open), and their
+///        line styles (NoSubtraction/'s baselines are dashed where they share a column, and a colour, with the data).
+struct TemplateReduxColumn { std::string label; int colour; int marker[2]; int lineStyle[2] = {1, 1}; };
 
 /**
  * @brief One Redux/ panel: values[column][slot] in the columns, slot 0 filled and slot 1 open, keyed by slotKeys.
@@ -14180,7 +14203,7 @@ PocPanel TemplateReduxPanel(const std::vector<TemplateReduxColumn>& columns, con
         pn.labels.push_back(columns[c].label);
         for (int slot = 0; slot < 2; ++slot) {
             pn.columnOf.push_back(static_cast<int>(c));
-            pn.cfgs.push_back({"", columns[c].label, columns[c].colour, 1, columns[c].marker[slot], false});
+            pn.cfgs.push_back({"", columns[c].label, columns[c].colour, columns[c].lineStyle[slot], columns[c].marker[slot], false});
             pn.vals.push_back((slot == 0 || withSecondSlot) ? values[c][slot] : kPocMissing);
         }
         if (!withSecondSlot) pn.frameVals.push_back(values[c][1]);
@@ -14277,9 +14300,74 @@ void DrawTemplateRedux(const TemplateSystems& systems, const std::string& titleH
     }
 }
 
+/// @brief Plots 1 to 8 of NoSubtraction/ for one species, or for the species combined (see the block comment above
+///        Gradation/): per baseline (Mix. Jet, then the template), the data's even part of p0 beside the baseline's own.
+void DrawTemplateNoSubtraction(const TemplateSystems& systems, const std::string& titleHead, const std::string& dirPath,
+                               TDirectory* fileRoot, const TemplateStyles& ts) {
+    const std::array<std::string, 2> regionKeys = {ts.region[kTplPeak].legendLabel, ts.region[kTplSideband].legendLabel};
+    const int systemColour[2] = {ts.data.color, ts.pp.color};
+    const std::string yTitle = "even part of p_{0}";
+    const std::string pdgErrors = "PDG-scaled errors (#times #sqrt{#chi^{2}/ndf}, if #chi^{2}/ndf > 1)";
+    // Each baseline: its name in the canvases, its label and colour, its marker shape (filled, open; as in Gradation/ and
+    // Redux/), its even part per region, the note on its errors, and the number of its first plot
+    struct Baseline {
+        std::string name, label;
+        int colour, marker[2];
+        ValErr (TemplateGradation::*values)[kTplNRegions];
+        std::string note;
+        int firstPlot;
+    };
+    const Baseline baselines[2] = {
+        {"MixedJet", ts.mixed.legendLabel, ts.mixed.color, {22, 26}, &TemplateGradation::mixed, pdgErrors, 1},
+        {"Template", ts.tmpl.legendLabel, ts.tmpl.color, {21, 25}, &TemplateGradation::tmpl,
+         pdgErrors + "\nThe template's error is the replicas' spread.", 5}};
+    const int dataMarker[2] = {20, 24};
+    auto dataOf = [&](int g, int r) { return systems[g] ? systems[g]->column[kGradData][r] : kPocMissing; };
+    auto baselineOf = [&](const Baseline& b, int g, int r) { return systems[g] ? (systems[g]->*b.values)[r] : kPocMissing; };
+    for (const Baseline& b : baselines) {
+        const std::string pairText = "data and " + b.label;
+        // Plot n: the four samples, InPeak and OutOfPeak side by side in each
+        std::vector<TemplateReduxColumn> columns;
+        std::vector<std::array<ValErr, 2>> values;
+        for (int g = 0; g < 2; ++g) {
+            columns.push_back({STORY_SYSTEM[g] + " " + ts.data.legendLabel, systemColour[g], {dataMarker[0], dataMarker[1]}});
+            values.push_back({dataOf(g, kTplPeak), dataOf(g, kTplSideband)});
+        }
+        for (int g = 0; g < 2; ++g) {
+            columns.push_back({b.label + " " + STORY_SYSTEM[g], b.colour, {b.marker[0], b.marker[1]}});
+            values.push_back({baselineOf(b, g, kTplPeak), baselineOf(b, g, kTplSideband)});
+        }
+        const std::string bothSystems = StorySystemText(0) + " and " + StorySystemText(1);
+        DrawPocPanels({TemplateReduxPanel(columns, values, regionKeys, titleHead + ", " + bothSystems, yTitle, b.note)},
+                      Form("Canvas_%d_%s_OOAndPp", b.firstPlot, b.name.c_str()),
+                      titleHead + ": " + pairText + ", " + STORY_SYSTEM[0] + " and " + STORY_SYSTEM[1], fileRoot, dirPath, false, true);
+        // Plot n+1: InPeak alone, one column per system in its colour, the baseline open and dashed beside the data (circles
+        // both, so the key's filled and open circles name them exactly)
+        columns.clear();
+        values.clear();
+        for (int g = 0; g < 2; ++g) {
+            columns.push_back({STORY_SYSTEM[g], systemColour[g], {dataMarker[0], dataMarker[1]}, {1, 2}});
+            values.push_back({dataOf(g, kTplPeak), baselineOf(b, g, kTplPeak)});
+        }
+        DrawPocPanels({TemplateReduxPanel(columns, values, {ts.data.legendLabel, b.label}, titleHead + ", " + regionKeys[0], yTitle, b.note)},
+                      Form("Canvas_%d_%s_InPeak_OOAndPp", b.firstPlot + 1, b.name.c_str()),
+                      titleHead + ": " + pairText + ", " + regionKeys[0], fileRoot, dirPath, false, true);
+        // Plots n+2 and n+3: one system each, the data and its baseline, InPeak and OutOfPeak side by side
+        for (int g = 0; g < 2; ++g) {
+            if (!systems[g]) continue;
+            columns = {{STORY_SYSTEM[g] + " " + ts.data.legendLabel, systemColour[g], {dataMarker[0], dataMarker[1]}},
+                       {b.label + " " + STORY_SYSTEM[g], b.colour, {b.marker[0], b.marker[1]}}};
+            values = {{dataOf(g, kTplPeak), dataOf(g, kTplSideband)}, {baselineOf(b, g, kTplPeak), baselineOf(b, g, kTplSideband)}};
+            DrawPocPanels({TemplateReduxPanel(columns, values, regionKeys, titleHead + ", " + StorySystemText(g), yTitle, b.note)},
+                          Form("Canvas_%d_%s_%s", b.firstPlot + 2 + g, b.name.c_str(), STORY_SYSTEM[g].c_str()),
+                          titleHead + ": " + pairText + ", " + STORY_SYSTEM[g], fileRoot, dirPath, false, true);
+        }
+    }
+}
+
 /**
- * @brief Gradation/ and Redux/ (see the block comment above), from the gradations keyed (system, species, proxy): per
- *        species and proxy, then Combined/ from the first two species, where both were computed in a system.
+ * @brief Gradation/, Redux/ and NoSubtraction/ (see the block comment above), from the gradations keyed (system, species,
+ *        proxy): per species and proxy, then Combined/ from the first two species, where both were computed in a system.
  */
 void DrawTemplateGradations(TDirectory* fileRoot, const std::map<std::tuple<int, std::string, std::string>, TemplateGradation>& gradations,
                             const std::vector<std::string>& species, const TemplateStyles& ts) {
@@ -14293,6 +14381,7 @@ void DrawTemplateGradations(TDirectory* fileRoot, const std::map<std::tuple<int,
             if (!systems[0] && !systems[1]) continue;
             DrawTemplateGradation(systems, sp + ", " + proxy, TEMPLATE_DIR + "/Gradation/" + sp + "/" + proxy, fileRoot, ts);
             DrawTemplateRedux(systems, sp + ", " + proxy, TEMPLATE_DIR + "/Redux/" + sp + "/" + proxy, fileRoot, ts);
+            DrawTemplateNoSubtraction(systems, sp + ", " + proxy, TEMPLATE_DIR + "/NoSubtraction/" + sp + "/" + proxy, fileRoot, ts);
         }
         if (species.size() < 2) continue;
         TemplateGradation combined[2], difference[2];
@@ -14312,6 +14401,7 @@ void DrawTemplateGradations(TDirectory* fileRoot, const std::map<std::tuple<int,
         const std::string combinedHead = proxy + ", combined from the " + species[0] + " and " + species[1] + " fits";
         DrawTemplateGradation(combinedSystems, combinedHead, dirPath, fileRoot, ts);
         DrawTemplateRedux(combinedSystems, combinedHead, TEMPLATE_DIR + "/Redux/Combined/" + proxy, fileRoot, ts);
+        DrawTemplateNoSubtraction(combinedSystems, combinedHead, TEMPLATE_DIR + "/NoSubtraction/Combined/" + proxy, fileRoot, ts);
         // The species against each other at every level: a polarization of the jet's vorticity is the same for both, so
         // what survives in a column is a fake that flips with alpha and is not yet removed (note 29, sec. 8.4)
         const std::string bothSystems = StorySystemText(0) + " and " + StorySystemText(1);
@@ -14326,12 +14416,14 @@ void DrawTemplateGradations(TDirectory* fileRoot, const std::map<std::tuple<int,
 
 /**
  * @brief Writes TemplateCorrection/ (see the block comment): for both systems, every single species and every proxy whose
- *        data file exists; Gradation/ last, from both systems' results, though its folder comes first in the file.
+ *        data file exists; Gradation/, Redux/ and NoSubtraction/ last, from both systems' results, though their folders
+ *        come first in the file.
  */
 void DrawTemplateCorrection(FileCache& cache, TDirectory* fileRoot, const std::string& consumerDir, const std::string& ppRefDir,
                             const std::vector<FamilyConfig>& families, const TemplateStyles& ts) {
     EnsureDir(fileRoot, TEMPLATE_DIR + "/Gradation"); // The headlines first, when browsing the file
     EnsureDir(fileRoot, TEMPLATE_DIR + "/Redux");
+    EnsureDir(fileRoot, TEMPLATE_DIR + "/NoSubtraction");
     std::map<std::tuple<int, std::string, std::string>, TemplateGradation> gradations; // Keyed (system, species, proxy)
     const std::vector<std::string> species = SingleSpeciesOf(families);
     for (int g = 0; g < 2; ++g) {
@@ -17682,7 +17774,7 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
 
     // TemplateCorrection: note 29's template correction, from the consumer's TemplateInputs/ (see its block comment)
     std::cout << " -> TemplateCorrection (note 29's template, per species, and its gradation for OO and pp)...\n";
-    DrawTemplateCorrection(cache, fOut, consumerDir, ppRefDir, fullFamilies, TemplateStylesOf(dataConfig, sysVariations));
+    DrawTemplateCorrection(cache, fOut, consumerDir, ppRefDir, fullFamilies, TemplateStylesOf(dataConfig, ppConfig, sysVariations));
 
     cache.CloseAll(); // Release every input file before closing the output
 
