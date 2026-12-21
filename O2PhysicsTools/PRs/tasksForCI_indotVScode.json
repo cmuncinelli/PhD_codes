@@ -5,82 +5,76 @@
             "label": "O2: Lint Current File",
             "type": "shell",
             "command": "python3",
-            "args": [
-                "Scripts/o2_linter.py",
-                "${file}"
-            ],
-            "options": {
-                "cwd": "${env:HOME}/alice/O2Physics"
-            },
+            "args": ["Scripts/o2_linter.py", "${file}"],
+            "options": { "cwd": "${env:HOME}/alice/O2Physics" },
             "problemMatcher": {
                 "owner": "o2-linter",
                 "fileLocation": "absolute",
                 "pattern": {
                     "regexp": "^(.*):(\\d+): (error|warning): (.*)$",
-                    "file": 1,
-                    "line": 2,
-                    "severity": 3,
-                    "message": 4
+                    "file": 1, "line": 2, "severity": 3, "message": 4
                 }
             },
-            "presentation": {
-                "reveal": "never",
-                "panel": "shared"
-            }
+            "presentation": { "reveal": "never", "panel": "shared" }
         },
         {
             "label": "O2: Format Current File",
             "type": "shell",
+            "command": "python3 Scripts/format_includes.py \"${file}\" && alienv setenv Clang/latest -c clang-format -i \"${file}\"",
+            "options": { "cwd": "${env:HOME}/alice/O2Physics" },
+            "presentation": { "reveal": "never", "panel": "shared" }
+        },
+        {
+            "label": "O2: Clang-Tidy Current File",
+            "type": "shell",
             "command": "alienv",
-            "args": [
-                "setenv", 
-                "O2Physics/latest", 
-                "-c", 
-                "clang-format",
-                "-i",
-                "${file}"
-            ],
-            "options": {
-                "cwd": "${env:HOME}/alice/O2Physics"
+            "args": ["setenv", "O2Physics/latest,Clang/latest", "-c", "clang-tidy", "-p", ".", "${file}"],
+            "options": { "cwd": "${env:HOME}/alice/O2Physics" },
+            "problemMatcher": {
+                "owner": "clang-tidy",
+                "fileLocation": "absolute",
+                "pattern": {
+                    "regexp": "^(.*):(\\d+):(\\d+): (error|warning): (.*)$",
+                    "file": 1, "line": 2, "column": 3, "severity": 4, "message": 5
+                }
             },
-            "presentation": {
-                "reveal": "never",
-                "panel": "shared"
-            }
+            "presentation": { "reveal": "silent", "panel": "shared" }
         },
         {
             "label": "O2: Format and Lint",
-            "dependsOn": [
-                "O2: Format Current File",
-                "O2: Lint Current File"
-            ],
+            "dependsOn": ["O2: Format Current File", "O2: Lint Current File"],
             "dependsOrder": "sequence",
             "problemMatcher": [],
-            "group": {
-                "kind": "build",
-                "isDefault": true
-            }
+            "group": { "kind": "build", "isDefault": true }
+        },
+        {
+            "label": "O2: Pre-PR Check",
+            "dependsOn": ["O2: Format Current File", "O2: Lint Current File", "O2: Clang-Tidy Current File"],
+            "dependsOrder": "sequence",
+            "problemMatcher": []
         },
         {
             "label": "O2: Clear Linter Squiggles",
             "type": "shell",
             "command": "echo",
-            "args": [
-                "Cleared!"
-            ],
-            "problemMatcher": {
-                "owner": "o2-linter",
-                "pattern": {
-                    "regexp": "^(.*):(\\d+): (error|warning): (.*)$",
-                    "file": 1,
-                    "line": 2,
-                    "severity": 3,
-                    "message": 4
+            "args": ["Cleared!"],
+            "problemMatcher": [
+                {
+                    "owner": "o2-linter",
+                    "pattern": {
+                        "regexp": "^(.*):(\\d+): (error|warning): (.*)$",
+                        "file": 1, "line": 2, "severity": 3, "message": 4
+                    }
+                },
+                {
+                    "owner": "clang-tidy",
+                    "pattern": {
+                        "regexp": "^(.*):(\\d+):(\\d+): (error|warning): (.*)$",
+                        "file": 1, "line": 2, "column": 3, "severity": 4, "message": 5
+                    }
                 }
-            },
-            "presentation": {
-                "reveal": "never"
-            }
+            ],
+            "presentation": { "reveal": "never" }
         }
     ]
 }

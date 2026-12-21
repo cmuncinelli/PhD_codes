@@ -1,34 +1,39 @@
 Linting and clang-formatting already in tasks.json
+# Run "O2: Pre-PR Check" on each file below (header included), after the include cleaner
+# Commands adapted from the ALICE O2 Tools README:
+# https://github.com/AliceO2Group/analysis-framework/blob/master/docs/tools/README.md
+# (rendered at https://aliceo2group.github.io/analysis-framework/docs/tools/)
 
-- Here the include cleaner:
+# Files of the analysis, used by every block below:
+cd ~/alice/O2Physics
+FILES="PWGLF/DataModel/lambdaJetPolarizationIons.h PWGLF/TableProducer/Strangeness/lambdaJetPolarizationIons.cxx PWGLF/Tasks/Strangeness/lambdaJetPolarizationIonsDerived.cxx"
 
-cd ~/alice/O2Physics/PWGLF/TableProducer/Strangeness
 
-for f in \
-  ../../DataModel/lambdaJetPolarizationIons.h \
-  lambdaJetPolarizationIons.cxx \
-  ../../Tasks/Strangeness/lambdaJetPolarizationIonsDerived.cxx
+- Here the include cleaner (run it first, as it adds and removes includes):
+
+cd ~/alice/O2Physics
+for f in $FILES
 do
-  clang-tidy -fix \
+  alienv setenv O2Physics/latest,Clang/latest -c clang-tidy -p . -fix \
     -checks=-*,misc-include-cleaner,google-global-names-in-headers,misc-unused-using-decls \
     "$f"
   echo "$f $?"
-done > ~/clang_tidy_results.log
+done > ~/clang_tidy_results.log 2>&1
+
+# Files where clang-tidy failed:
+grep " 1$" ~/clang_tidy_results.log
 
 
-- Here the include formatting:
+- Here the include formatting (same as the Format task, but for all files at once):
+
 cd ~/alice/O2Physics
-for f in \
-  PWGLF/DataModel/lambdaJetPolarizationIons.h \
-  PWGLF/TableProducer/Strangeness/lambdaJetPolarizationIons.cxx \
-  PWGLF/Tasks/Strangeness/lambdaJetPolarizationIonsDerived.cxx
-do
-  awk -f Scripts/format_includes.awk "$f" > "$f.tmp" && mv "$f.tmp" "$f"
-done
+python3 Scripts/format_includes.py $FILES
+alienv setenv Clang/latest -c clang-format -i $FILES
 
 
+- Here the cppcheck for extensive checks (the same command MegaLinter runs on GitHub):
 
-- Here the cppcheck for extensive checks:
+cd ~/alice/O2Physics
 cppcheck \
   --language=c++ \
   --std=c++20 \
@@ -37,12 +42,30 @@ cppcheck \
   --suppressions-list=cppcheck_suppressions \
   --inline-suppr \
   --force \
-  PWGLF/DataModel/lambdaJetPolarizationIons.h \
-  PWGLF/TableProducer/Strangeness/lambdaJetPolarizationIons.cxx \
-  PWGLF/Tasks/Strangeness/lambdaJetPolarizationIonsDerived.cxx \
+  $FILES \
   2> ~/cppcheck_results.log
-  
+
+# cppcheck_suppressions lives in the O2Physics root, so always run it from there
+
+
+- Here the cpplint (also run by MegaLinter, it picks up CPPLINT.cfg from the O2Physics root):
+
+cd ~/alice/O2Physics
+cpplint $FILES 2> ~/cpplint_results.log
+
+
 - If doesn't work, install on bare metal:
-sudo apt install cppcheck
+sudo apt install cppcheck cpplint
+
+- Updating cppcheck only (needs >= 2.11 for --check-level, apt only goes up to what the Ubuntu release ships):
+sudo apt update && sudo apt install --only-upgrade cppcheck
 
 - Then run again!
+
+
+# Optional browsable cppcheck report:
+# Add --xml to the cppcheck command above, then
+# cd ~/alice/O2Physics
+# cppcheck-htmlreport --title=O2Physics --report-dir=cppcheck-report --source-dir=. --file=$HOME/cppcheck_results.log
+# and open cppcheck-report/index.html in the browser
+# (a single cppcheck call gives a valid XML, so the header/footer merging from the README is only needed when running with parallel)
