@@ -11,14 +11,19 @@
 #
 #   Each path points to a Hyperloop output folder (e.g. .../hy_XXXXXXX/AOD).
 #   The script uses alien_ls to enumerate the one-level-deep subdirectories
-#   inside each path (e.g. 001, 002, ...) and constructs the full LFN for
-#   the two files expected in each subdirectory:
+#   inside each path (e.g. 001, 002, ...) and adds the new ones to the ledger:
 #
-#     AO2D.root            -> appended to DownloadListFromAlien.txt
-#     AnalysisResults.root -> appended to DownloadListAnalysisResults.txt
+#     <WORK_DIR>/download_ledger.txt
 #
-#   Both output files are written to <WORK_DIR> and overwrite any previous
-#   version.
+#   The ledger has one row per grid subdirectory: its INDEX and its full path.
+#   Row N stands for both files of that subdirectory:
+#
+#     <GRID_DIRECTORY>/AO2D.root            -> AO2Ds/AO2D_N.root
+#     <GRID_DIRECTORY>/AnalysisResults.root -> AnalysisResults/AnalysisResults_N.root
+#
+#   Rows are only ever appended, never rewritten or renumbered. The index of a
+#   file therefore never changes, however alien_paths.txt is edited later and
+#   whichever listings fail along the way.
 #
 # Input format (alien_paths.txt):
 #   Paths may be comma-separated on one line (paste directly from HY),
@@ -34,6 +39,11 @@
 #
 # Arguments:
 #   $1 : WORK_DIR -- absolute path to the per-wagon working directory
+#
+# Exit codes:
+#   0 : every path was listed
+#   1 : error, the ledger was not touched
+#   3 : the ledger was updated, but at least one path could not be listed
 #
 # Example:
 #   ./convert_alien_paths.sh \
@@ -60,12 +70,21 @@ if [ ! -d "$WORK_DIR" ]; then
 fi
 
 ALIEN_PATHS_FILE="${WORK_DIR}/alien_paths.txt"
-AOD_LIST="${WORK_DIR}/DownloadListFromAlien.txt"
-AR_LIST="${WORK_DIR}/DownloadListAnalysisResults.txt"
+LEDGER_FILE="${WORK_DIR}/download_ledger.txt"
 
 if [ ! -f "$ALIEN_PATHS_FILE" ]; then
   echo "Error: alien_paths.txt not found in: ${WORK_DIR}"
   echo "Fill in the file created by init_wagon_structure.sh before running."
+  exit 1
+fi
+
+# Without a ledger, nothing says which grid file each AO2D on disk came from, so
+# a new ledger could give their indices to other files
+if [ ! -f "$LEDGER_FILE" ] && [ -d "${WORK_DIR}/AO2Ds" ] \
+   && [ -n "$(find "${WORK_DIR}/AO2Ds" -maxdepth 1 -name 'AO2D_*.root' -print -quit)" ]; then
+  echo "Error: ${WORK_DIR}/AO2Ds holds files, but there is no download_ledger.txt."
+  echo "This wagon was downloaded before the ledger existed. Use a new wagon folder,"
+  echo "or empty AO2Ds/ to download it again from scratch."
   exit 1
 fi
 
@@ -74,16 +93,15 @@ fi
 #
 # Strategy:
 #   1. Replace all commas with newlines so the paste-as-is format is handled.
-#   2. Trim leading/trailing whitespace from each resulting token.
+#   2. Trim surrounding whitespace and trailing slashes from each token.
 #   3. Drop blank lines.
 #
 # The result is a clean newline-separated list of AliEN directory paths
 # stored in the PATHS variable.
 ###############################################################################
 PATHS=$(tr ',' '\n' < "$ALIEN_PATHS_FILE" \
-  | sed 's/^[[:space:]]*//' \
-  | sed 's/[[:space:]]*$//' \
-  | grep -v '^$')
+  | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/\/*$//' \
+  | grep -v '^$' || true)
 
 if [ -z "$PATHS" ]; then
   echo "Error: No paths found in ${ALIEN_PATHS_FILE}."
@@ -91,12 +109,7 @@ if [ -z "$PATHS" ]; then
 fi
 
 ###############################################################################
-# Clear previous output files
-###############################################################################
-rm -f "$AOD_LIST" "$AR_LIST"
-
-###############################################################################
-# Main loop: alien_ls each provided directory, then construct LFNs
+# Main loop: alien_ls each provided directory
 #
 # Expected structure (one level deep, confirmed by user):
 #   <ALIEN_DIR>/001/AO2D.root
@@ -105,62 +118,64 @@ rm -f "$AOD_LIST" "$AR_LIST"
 #   ...
 ###############################################################################
 TOTAL_PATHS=0
-TOTAL_FILES=0
+UNLISTED_PATHS=0
+GRID_DIRS_FOUND=$(mktemp)
+trap 'rm -f "$GRID_DIRS_FOUND"' EXIT
 
-while IFS= read -r ALIEN_DIR || [ -n "$ALIEN_DIR" ]; do
-
-  # Skip blank lines that may survive the earlier filtering
-  [ -z "$ALIEN_DIR" ] && continue
+while IFS= read -r ALIEN_DIR; do
 
   (( TOTAL_PATHS += 1 ))
 
-  # alien_ls returns one entry name per line (just the basename, not full path).
-  # The "|| true" prevents set -e from aborting the script if alien_ls exits
-  # non-zero, which some O2 environments do even on a successful listing.
-  SUBDIRS=$(alien_ls "${ALIEN_DIR}" 2>&1) || true
+  # The exit code of alien_ls is not used: some O2 environments return non-zero
+  # even on a successful listing. A path counts as listed when it gives at least
+  # one numeric subdirectory. Other entries, such as "aod_collection.xml", are
+  # not output folders.
+  LISTING=$(alien_ls "$ALIEN_DIR" < /dev/null 2>&1) || true
+  SUBDIRS=$(echo "$LISTING" | sed 's/\/$//' | grep -E '^[0-9]+$' || true)
 
   if [ -z "$SUBDIRS" ]; then
-    echo "  Warning: alien_ls returned nothing for ${ALIEN_DIR} -- skipping."
+    echo "  Warning: no subdirectories listed for ${ALIEN_DIR}. alien_ls said:"
+    echo "    ${LISTING:-(nothing)}"
+    (( UNLISTED_PATHS += 1 ))
     continue
   fi
 
-  # If alien_ls returned an error message instead of a directory listing,
-  # print it so the user can see what went wrong.
-  if echo "$SUBDIRS" | grep -qi "error\|fail\|denied\|no such"; then
-    echo "  Warning: alien_ls may have returned an error for ${ALIEN_DIR}:"
-    echo "    ${SUBDIRS}"
-  fi
-
-  while IFS= read -r SUBDIR || [ -n "$SUBDIR" ]; do
-
-    [ -z "$SUBDIR" ] && continue
-
-    # alien_ls sometimes returns non-directory entries such as
-    # "aod_collection.xml". Skip anything that is not a pure numeric
-    # subdirectory name (with or without a trailing slash).
-    CLEAN="${SUBDIR%/}"
-    if ! [[ "$CLEAN" =~ ^[0-9]+$ ]]; then
-      continue
-    fi
-
-    # alien_ls may return entries with a trailing slash (e.g. "001/").
-    # Strip it so the concatenated path does not contain a double slash.
-    SUBDIR="${CLEAN}"
-
-    echo "${ALIEN_DIR}/${SUBDIR}/AO2D.root"            >> "$AOD_LIST"
-    echo "${ALIEN_DIR}/${SUBDIR}/AnalysisResults.root" >> "$AR_LIST"
-    (( TOTAL_FILES += 1 ))
-
-  done <<< "$SUBDIRS"
+  echo "$SUBDIRS" | sed "s|^|${ALIEN_DIR}/|" >> "$GRID_DIRS_FOUND"
 
 done <<< "$PATHS"
+
+###############################################################################
+# Append the new subdirectories to the ledger
+#
+# The header line also keeps the ledger non-empty, which the NR == FNR test
+# below needs to tell the two files apart.
+###############################################################################
+if [ ! -f "$LEDGER_FILE" ]; then
+  echo "# INDEX  GRID_DIRECTORY   (rows are only ever appended: do not edit or reorder)" > "$LEDGER_FILE"
+fi
+
+ROWS_BEFORE=$(grep -vc '^#' "$LEDGER_FILE" || true)
+
+NEW_ROWS=$(awk '
+  NR == FNR { if ($1 != "#") { known[$2] = 1; lastIndex = $1 } next }
+  !($1 in known) { known[$1] = 1; print ++lastIndex "\t" $1 }
+' "$LEDGER_FILE" "$GRID_DIRS_FOUND")
+
+if [ -n "$NEW_ROWS" ]; then
+  echo "$NEW_ROWS" >> "$LEDGER_FILE"
+fi
+
+ROWS_AFTER=$(grep -vc '^#' "$LEDGER_FILE" || true)
 
 ###############################################################################
 # Summary
 ###############################################################################
 echo ""
 echo "Done."
-echo "  Processed    : ${TOTAL_PATHS} AliEN director(ies)"
-echo "  File pairs   : ${TOTAL_FILES} (AO2D + AnalysisResults each)"
-echo "  AOD list     : ${AOD_LIST}"
-echo "  AR list      : ${AR_LIST}"
+echo "  Processed    : ${TOTAL_PATHS} AliEN director(ies), ${UNLISTED_PATHS} could not be listed"
+echo "  Ledger rows  : ${ROWS_AFTER} ($(( ROWS_AFTER - ROWS_BEFORE )) new)"
+echo "  Ledger       : ${LEDGER_FILE}"
+
+if [ "$UNLISTED_PATHS" -gt 0 ]; then
+  exit 3
+fi

@@ -39,7 +39,7 @@ set -e
 # Configure paths and read arguments
 ###############################################################################
 # Absolute path to this script's directory (the DerivedDataHY repo folder)
-FRAMEWORK_DIR="/home/users/cicerodm/PhD_codes/RingPol_RAW_LocalHelpers/DerivedDataHY"
+FRAMEWORK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_REGISTRY="${FRAMEWORK_DIR}/train_registry.conf"
 
 # Use the first argument if provided, otherwise fall back to the legacy default

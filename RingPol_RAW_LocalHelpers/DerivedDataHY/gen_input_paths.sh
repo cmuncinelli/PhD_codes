@@ -21,7 +21,7 @@
 #
 # Arguments:
 #   $1 : WORK_DIR  -- absolute path to the per-wagon working directory
-#   $2 : MAX_INDEX -- number of AO2D files (i.e. lines in DownloadListFromAlien.txt)
+#   $2 : MAX_INDEX -- number of AO2D files (i.e. rows in download_ledger.txt)
 #
 # Example:
 #   ./gen_input_paths.sh /home/users/cicerodm/RingPol/LHC25ae_pass2/ITSandTPC_min3ITS 134
