@@ -14,6 +14,12 @@
 #   By default, nothing is merged unless every file of the ledger is on disk.
 #   The individual files are kept after the merge, unless --purge is given.
 #
+#   Files can be left out on purpose, e.g. those with NaN values, by writing their
+#   indices in <WORK_DIR>/excluded_files.txt, one per line (the rest of the line and
+#   lines starting with '#' are free). They stay on disk.
+#
+#   The output of hadd goes to <WORK_DIR>/hadd.log, overwritten at every merge.
+#
 #   If hadd fails, a previous AnalysisResults_merged.root is left untouched and
 #   the individual files stay in place, so nothing has to be downloaded again.
 #
@@ -73,7 +79,7 @@ LEDGER_FILE="${WORK_DIR}/download_ledger.txt"
 INPUT_DIR="${WORK_DIR}/AnalysisResults"
 OUTPUT_FILE="${WORK_DIR}/${OUTPUT_NAME}"
 
-# Number of ledger rows inside OUTPUT_FILE, written after a complete merge. This is how download_hyperloop.sh knows that
+# Number of ledger rows inside OUTPUT_FILE (and the excluded ones, see below), written after a complete merge. This is how download_hyperloop.sh knows that
 # the individual files are no longer needed, even once they are purged.
 MERGED_ROWS_FILE="${WORK_DIR}/.analysis_results_merged_rows"
 
@@ -84,9 +90,26 @@ fi
 
 LEDGER_ROWS=$(grep -vc '^#' "$LEDGER_FILE" || true)
 
-if [ -f "$OUTPUT_FILE" ] && [ "$(cat "$MERGED_ROWS_FILE" 2>/dev/null)" = "$LEDGER_ROWS" ]; then
+# Indices left out on purpose, as " 12 48 "
+EXCLUDED_FILE="${WORK_DIR}/excluded_files.txt"
+EXCLUDED=" "
+NUM_EXCLUDED=0
+if [ -f "$EXCLUDED_FILE" ]; then
+  EXCLUDED=" $(awk '$1 ~ /^[0-9]+$/ { print $1 }' "$EXCLUDED_FILE" | sort -nu | tr '\n' ' ')"
+  NUM_EXCLUDED=$(wc -w <<< "$EXCLUDED")
+fi
+if [ $PURGE -eq 1 ] && [ "$NUM_EXCLUDED" -gt 0 ]; then
+  echo "Error: --purge needs every file in the merge, and ${EXCLUDED_FILE} leaves ${NUM_EXCLUDED} out."
+  exit 1
+fi
 
-  echo "  ${OUTPUT_NAME} already holds all ${LEDGER_ROWS} files."
+# What a complete merge holds: the number of ledger rows, and the excluded indices if there are any
+MERGE_CONTENT="$LEDGER_ROWS"
+[ "$NUM_EXCLUDED" -eq 0 ] || MERGE_CONTENT="${LEDGER_ROWS} without${EXCLUDED% }"
+
+if [ -f "$OUTPUT_FILE" ] && [ "$(cat "$MERGED_ROWS_FILE" 2>/dev/null)" = "$MERGE_CONTENT" ]; then
+
+  echo "  ${OUTPUT_NAME} is up to date (ledger rows: ${MERGE_CONTENT})."
 
 else
 
@@ -102,6 +125,10 @@ else
   MISSING=0
   while read -r INDEX GRID_DIRECTORY; do
     [ "$INDEX" = "#" ] && continue
+    if [[ "$EXCLUDED" == *" ${INDEX} "* ]]; then
+      echo "  Excluded: AnalysisResults_${INDEX}.root (${GRID_DIRECTORY})"
+      continue
+    fi
     INPUT_FILE="${INPUT_DIR}/AnalysisResults_${INDEX}.root"
     if [ -f "$INPUT_FILE" ]; then
       echo "$INPUT_FILE" >> "$MERGE_LIST"
@@ -123,9 +150,10 @@ else
   fi
 
   echo "============================================================"
-  echo "  Merging $(( LEDGER_ROWS - MISSING )) of ${LEDGER_ROWS} AnalysisResults file(s)"
+  echo "  Merging $(wc -l < "$MERGE_LIST") of ${LEDGER_ROWS} AnalysisResults file(s)"
   echo "  Input  : ${INPUT_DIR}/AnalysisResults_*.root"
   echo "  Output : ${OUTPUT_FILE}"
+  echo "  Log    : ${WORK_DIR}/hadd.log"
   echo "============================================================"
 
   #############################################################################
@@ -145,9 +173,11 @@ else
     mkdir -p "$PARTIAL_DIR"
     HADD_OPTIONS+=(-j "$JOBS" -d "$PARTIAL_DIR")
   fi
-  if ! hadd "${HADD_OPTIONS[@]}" "$MERGE_STAGE" "@${MERGE_LIST}"; then
+  if ! hadd "${HADD_OPTIONS[@]}" "$MERGE_STAGE" "@${MERGE_LIST}" > "${WORK_DIR}/hadd.log" 2>&1; then
     echo ""
     echo "  [FAIL] hadd failed. The individual files are kept in: ${INPUT_DIR}"
+    echo "  Last lines of ${WORK_DIR}/hadd.log:"
+    tail -n 5 "${WORK_DIR}/hadd.log" | sed 's/^/    /'
     exit 1
   fi
 
@@ -156,7 +186,7 @@ else
 
   echo ""
   if [ $MISSING -eq 0 ]; then
-    echo "$LEDGER_ROWS" > "$MERGED_ROWS_FILE"
+    echo "$MERGE_CONTENT" > "$MERGED_ROWS_FILE"
     echo "  [OK] hadd succeeded."
   else
     echo "  [WARNING] hadd succeeded, but ${MISSING} file(s) are NOT in the merged output."

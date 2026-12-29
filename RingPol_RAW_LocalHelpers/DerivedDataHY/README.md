@@ -76,6 +76,7 @@ DerivedDataHY/
 
 common/                                    # Shared with ConsumerResultsHY/
 |-- train_registry.sh                      # Reads the registries (sourced by the other scripts)
+|-- align_registry.sh                      # Lines up the columns of the registries. Call it after editing them
 |-- download_helpers.sh                    # Lock, counts and summary of the downloads (sourced)
 |-- convert_alien_paths.sh                 # Adds the output folders of alien_paths.txt to the ledger, via alien_ls
 |-- download_files.sh                      # Generic parallel AliEN downloader (AO2D and AnalysisResults)
@@ -454,6 +455,9 @@ All scripts read it through [`common/train_registry.sh`](../common/train_registr
   which mean "this machine, enabled"), so a typo cannot silently disable a wagon;
 - two **enabled** trains with the same folder, which would overwrite each other's results.
 
+Type new rows with single spaces if you like: `../common/align_registry.sh` lines up the columns of
+both registries, and changes nothing else.
+
 If `hostname -s` does not give the name used in `HOST`, set `RINGPOL_HOST` to that name.
 
 ---
@@ -626,6 +630,8 @@ file is left untouched, and the script exits non-zero.
   are lost on the grid.
 - The individual files are kept, unless `--purge` is given. `--purge` only deletes
   them once all of them are merged, and cannot be combined with `--allow-missing`.
+- Files whose ledger index is in `<WORK_DIR>/excluded_files.txt` (one per line) are left out on purpose.
+- The output of `hadd` goes to `<WORK_DIR>/hadd.log`, overwritten at every merge.
 - `--jobs N` merges with `N` processes, and `--output NAME` renames the merged file. The orchestrator
   uses neither.
 

@@ -32,6 +32,8 @@ is `COMPLETE` or `INCOMPLETE`. If the files still missing were only too slow, ad
 | [`download_consumer_results.sh`](download_consumer_results.sh) | Call | The whole chain, up to the `ConsumerResults` files |
 | [`split_consumer_results.sh`](split_consumer_results.sh) | Called by the one above | Compiles and runs `splitConsumerResults.cxx`. Call it by hand after editing `hy_wagons.conf` |
 
+| [`find_nonfinite.sh`](find_nonfinite.sh) | Called by `download_consumer_results.sh` | Looks for NaN values, and for the files they come from. Can be called by hand on a merged wagon |
+
 The download scripts themselves are shared with `DerivedDataHY/`, in [`common/`](../common).
 
 ## What is in the files
@@ -78,6 +80,9 @@ There is no wagon subfolder (`WAGON_SHORTNAME` is `-` in the registry), since on
 |-- AnalysisResults/               # the individual files, kept for traceability
 |-- AllSubwagons_merged.root       # all of them, merged by hadd
 |-- AnalysisResults_merged.root    # link to the QA of the train that produced the derived data (830776)
+|-- excluded_files.txt            # <- optional, by hand: files to leave out of the merge
+|-- nonfinite_report.txt          # only if the merged file holds NaN values
+|-- hadd.log                      # of the last merge
 |-- download_summary_*.log
 |-- results_consumer/              # ConsumerResults_*.root, split from AllSubwagons_merged.root
 +-- results_*/                     # the output of each macro, as for any other wagon
@@ -103,6 +108,16 @@ hy_7060571/
 ```
 
 Taking the numbered folders too, as the AO2D workflow does, would count their events twice.
+
+**NaN values.** One candidate filled with a NaN makes its bin NaN, and `hadd` carries it into the merged file. The entries
+then look right, but the mean of the profile is NaN, and a 2D map with one such bin is drawn with no color at all. So the
+merged file is searched for them and, if there are any, so is every individual file. `nonfinite_report.txt` lists each
+object with the position of its first bad bin, over- and underflows included, which helps to tell what was NaN: a NaN used
+as an axis variable falls in the overflow, while one used as the profiled quantity spoils a normal bin.
+
+To merge without the files that hold them, write their ledger indices in `excluded_files.txt`, one per line (anything after
+the index is a comment), and run `download_consumer_results.sh` again. Nothing is excluded automatically, since it discards
+good candidates as well: it makes sense for a few files, and otherwise the train has to run again with a corrected consumer.
 
 **Lost files.** Nothing is merged while a file of the ledger is missing. If one is really lost on the grid, merge the others
 and split by hand:

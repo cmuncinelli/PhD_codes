@@ -14,7 +14,9 @@
 #        <WORK_DIR>/AnalysisResults/ (common/download_files.sh). These individual
 #        files are kept: row N of the ledger says where AnalysisResults_N.root is from.
 #     3. Merges them, if none is missing, into <WORK_DIR>/AllSubwagons_merged.root
-#        (common/merge_analysis_results.sh).
+#        (common/merge_analysis_results.sh), and looks for NaN values in the result
+#        (find_nonfinite.sh). The files listed in <WORK_DIR>/excluded_files.txt are
+#        left out of the merge.
 #     4. Splits that file by species and configuration into
 #        <WORK_DIR>/results_consumer/ConsumerResults_*.root (split_consumer_results.sh).
 #     5. Links the merged QA of the train that produced the derived data, for the V0
@@ -175,6 +177,7 @@ MISSING=$(( LEDGER_ROWS - AR_AFTER ))
 echo ""
 echo "[Step 3] Merging AnalysisResults files..."
 MERGE_STATUS="OK"
+FINITE_STATUS="not checked (not merged)"
 SPLIT_STATUS="SKIPPED (not merged)"
 if [ "$MISSING" -gt 0 ]; then
   MERGE_STATUS="SKIPPED (${MISSING} AnalysisResults file(s) missing)"
@@ -182,6 +185,14 @@ if [ "$MISSING" -gt 0 ]; then
 elif ! "${COMMON_DIR}/merge_analysis_results.sh" "$WORK_DIR" --output AllSubwagons_merged.root --jobs "$MERGE_JOBS"; then
   MERGE_STATUS="FAILED (see Step 3)"
 else
+  echo ""
+  echo "  Looking for NaN values..."
+  FINITE_STATUS="OK"
+  # 3: there are some. Not a reason to stop: everything else in the files is fine
+  "${FRAMEWORK_DIR}/find_nonfinite.sh" "$WORK_DIR" "$MERGE_JOBS" || {
+    [ $? -eq 3 ] && FINITE_STATUS="WARNING: the merged file has some, see Step 3 and nonfinite_report.txt" || FINITE_STATUS="FAILED (see Step 3)"
+  }
+
   echo ""
   echo "[Step 4] Splitting by species and configuration..."
   SPLIT_STATUS="OK"
@@ -234,6 +245,10 @@ fi
   print_metrics "AnalysisResults" "$LEDGER_ROWS" "$AR_BEFORE" "$AR_AFTER"
   echo "  Listing     : ${LISTING_STATUS}"
   echo "  Merge       : ${MERGE_STATUS}"
+  if [ -s "${WORK_DIR}/excluded_files.txt" ]; then
+    echo "  Excluded    : $(awk '$1 ~ /^[0-9]+$/ { print $1 }' "${WORK_DIR}/excluded_files.txt" | sort -nu | tr '\n' ' ')(excluded_files.txt)"
+  fi
+  echo "  NaN values  : ${FINITE_STATUS}"
   echo "  Split       : ${SPLIT_STATUS}"
   echo "  Producer QA : ${QA_STATUS}"
   if [ $ALL_COMPLETE -eq 1 ]; then
