@@ -129,5 +129,5 @@ and split by hand:
 
 **What train 839031 does not have**, compared with a wagon processed locally, and so is skipped in
 `auxiliarySummaryPlots`: `BothHyperons`, mixed events with the analysis-level cuts
-(`_MixedEventProxies_analysisCuts`), the other proxy distortions (random, rotated, perpendicular... jets), the resampled
-mixed events, and the `_maxCent50` files that `ProofOfConcept/` reads for its data side.
+(`_MixedEventProxies_analysisCuts`), the other proxy distortions (random, rotated, perpendicular... jets) and the resampled
+mixed events.

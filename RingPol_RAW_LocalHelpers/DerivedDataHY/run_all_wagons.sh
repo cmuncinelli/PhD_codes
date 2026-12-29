@@ -143,6 +143,10 @@ MC_REF_DIR="/home/users/cicerodm/RingPol/LHC25h3c/ITSandTPC_min3ITS/results_cons
 # resampling or analysis-level cuts. The pp curves that need the others are absent from the summary (and listed in its log).
 PP_REF_DIR="/home/users/cicerodm/RingPol/LF_LHC26_pass1_LambdaJetPol/results_consumer"
 
+# And the latest OO dataset. The summary of a pp wagon (SYSTEM column of the registry) takes it as its reference instead of
+# PP_REF_DIR: in the plots that set OO against pp, the wagon is then the pp column, and this the OO one.
+OO_REF_DIR="/home/users/cicerodm/RingPol/LHC25ae_pass2/ITSandTPC/results_consumer"
+
 # Absolute path to the Toy Model ROOT file for Auxiliary Plots (chose the Toy Model representative whose configurations are 
 # closest to what an actual data selection would do in data processing, as an attempt to keep everything consistent)
 # Leave empty ("") if you do not want to overlay the Toy Model.
@@ -558,6 +562,7 @@ fi
 read_registry "$REGISTRY" || exit 1
 WAGON_LABELS=()
 WAGON_DIRS=()
+WAGON_SYSTEMS=()
 for ROW in "${!REG_IDS[@]}"; do
   [ "${REG_ENABLED[$ROW]}" -eq 1 ] || continue
   # AO2Ds stored on another machine have to be staged on this one first, which is not implemented yet
@@ -568,6 +573,7 @@ for ROW in "${!REG_IDS[@]}"; do
   fi
   WAGON_LABELS+=("${REG_LABELS[$ROW]}")
   WAGON_DIRS+=("${REG_DIRS[$ROW]}")
+  WAGON_SYSTEMS+=("${REG_SYSTEMS[$ROW]}")
 done
 
 if [ ${#WAGON_DIRS[@]} -eq 0 ]; then
@@ -1152,9 +1158,10 @@ for (( WAGON_IDX = 0; WAGON_IDX < ${#WAGON_DIRS[@]}; WAGON_IDX++ )); do
     say "${PREFIX} [6/7] auxiliarySummaryPlots  : running (all ${WAGON_NUM_JOBS[$WAGON_IDX]} jobs through Steps 1-5)"
     # Forwarding the consumer results directory, the MC and pp references, the Toy Model path, the one-vs-one switch,
     # sigExtractDir (spelled out only because SIGMA comes after it: it is the macro's own default,
-    # <workDir>/results_SigExtract) and SIGMA, which names the consumer's mass windows in the summary's keys.
+    # <workDir>/results_SigExtract) and SIGMA, which names the consumer's mass windows in the summary's keys. Then the
+    # wagon's system and the OO reference: the macro uses the pp reference or the OO one, depending on the system.
     AUX_ARGS=("${WORK_DIR}/results_consumer" "${MC_REF_DIR}" "${PP_REF_DIR}" "${TOY_MODEL_PATH}" "${AUX_DO_INDIVIDUAL_COMPARISONS}"
-              "${WORK_DIR}/results_SigExtract" "${SIGMA}")
+              "${WORK_DIR}/results_SigExtract" "${SIGMA}" "${WAGON_SYSTEMS[$WAGON_IDX]}" "${OO_REF_DIR}")
     if [ $DEBUG_BUILD -eq 1 ]; then
       ## Earlier debug tests - Trying to catch a problem with RelabelRingDirectory()//TCollection::GarbageCollect//TList::Clear//TPad::Close (the destructor caller):
       # MALLOC_PERTURB_=204 "$AUXILIARY_PLOTS_EXE" "${WORK_DIR}/results_consumer" "${MC_REF_DIR}" "${PP_REF_DIR}" "${TOY_MODEL_PATH}" "${AUX_DO_INDIVIDUAL_COMPARISONS}" > "$AUX_LOG" 2>&1 < /dev/null

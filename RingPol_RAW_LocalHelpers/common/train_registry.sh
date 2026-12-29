@@ -34,16 +34,17 @@ REG_DATASETS=() # DATASET_NAME
 REG_WAGONS=()   # WAGON_SHORTNAME ("-" when the dataset folder is the wagon folder)
 REG_LABELS=()   # "<DATASET_NAME>/<WAGON_SHORTNAME>", for printing
 REG_HOSTS=()    # HOST
+REG_SYSTEMS=()  # OO, pp or PbPb
 REG_ENABLED=()  # 1 or 0
 REG_DIRS=()     # Wagon folder, as seen from this machine
 
 read_registry() {
   local REGISTRY="$1"
-  local LINE TRAIN_RUN_ID DATASET_NAME WAGON_SHORTNAME STORAGE_BASE HOST ENABLED WORK_DIR
+  local LINE TRAIN_RUN_ID DATASET_NAME WAGON_SHORTNAME STORAGE_BASE HOST SYSTEM ENABLED WORK_DIR
   local LINE_NUMBER=0 ERRORS=0
   local -A FOLDER_OWNER=() # Folder -> enabled train that uses it
 
-  REG_IDS=(); REG_DATASETS=(); REG_WAGONS=(); REG_LABELS=(); REG_HOSTS=(); REG_ENABLED=(); REG_DIRS=()
+  REG_IDS=(); REG_DATASETS=(); REG_WAGONS=(); REG_LABELS=(); REG_HOSTS=(); REG_SYSTEMS=(); REG_ENABLED=(); REG_DIRS=()
 
   if [ ! -f "$REGISTRY" ]; then
     echo "Error: registry not found: ${REGISTRY}"
@@ -55,17 +56,18 @@ read_registry() {
     [[ "$LINE" =~ ^[[:space:]]*(#|$) ]] && continue # Comments and blank lines
 
     # The last "_" takes OBSERVATIONS, which is free text: never parsed
-    read -r TRAIN_RUN_ID DATASET_NAME WAGON_SHORTNAME STORAGE_BASE HOST ENABLED _ <<< "$LINE"
+    read -r TRAIN_RUN_ID DATASET_NAME WAGON_SHORTNAME STORAGE_BASE HOST SYSTEM ENABLED _ <<< "$LINE"
 
-    # Registries of 4 columns (e.g. the one of run_local_consumers.sh): everything is on this machine, and enabled
+    # Registries of 4 columns (e.g. the one of run_local_consumers.sh): everything is on this machine, OO, and enabled
     if [ -z "$HOST" ]; then
       HOST="$THIS_HOST"
+      SYSTEM="OO"
       ENABLED="true"
     fi
 
     # A misaligned or mistyped row must not silently become another folder, or a disabled wagon
-    if [[ "$STORAGE_BASE" != /* ]] || [[ "$ENABLED" != "true" && "$ENABLED" != "false" ]]; then
-      echo "Error: ${REGISTRY}, line ${LINE_NUMBER}: expected an absolute STORAGE_BASE and ENABLED = true or false:"
+    if [[ "$STORAGE_BASE" != /* ]] || ! [[ "$SYSTEM" =~ ^(OO|pp|PbPb)$ ]] || ! [[ "$ENABLED" =~ ^(true|false)$ ]]; then
+      echo "Error: ${REGISTRY}, line ${LINE_NUMBER}: expected an absolute STORAGE_BASE, SYSTEM = OO, pp or PbPb, and ENABLED = true or false:"
       echo "  ${LINE}"
       ERRORS=1
       continue
@@ -90,6 +92,7 @@ read_registry() {
     REG_DATASETS+=("$DATASET_NAME")
     REG_WAGONS+=("$WAGON_SHORTNAME")
     REG_HOSTS+=("$HOST")
+    REG_SYSTEMS+=("$SYSTEM")
     REG_DIRS+=("$WORK_DIR")
     [ "$WAGON_SHORTNAME" != "-" ] && REG_LABELS+=("${DATASET_NAME}/${WAGON_SHORTNAME}") || REG_LABELS+=("$DATASET_NAME")
     [ "$ENABLED" = "true" ] && REG_ENABLED+=(1) || REG_ENABLED+=(0)

@@ -36,7 +36,7 @@ for REGISTRY in "${REGISTRIES[@]}"; do
     function split_row(line,    i) {
       header = (line ~ /^# TRAIN_RUN_ID +DATASET_NAME/)
       if (header) sub(/^# /, "#\001", line)
-      for (i = 1; i <= 6 && match(line, /[^ \t]+/); ++i) {
+      for (i = 1; i <= 7 && match(line, /[^ \t]+/); ++i) {
         field[i] = substr(line, RSTART, RLENGTH)
         line = substr(line, RSTART + RLENGTH)
       }

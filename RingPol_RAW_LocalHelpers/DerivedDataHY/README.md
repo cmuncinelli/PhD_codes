@@ -159,8 +159,8 @@ Follow these steps **in order** every time you register a brand-new train run.
 Open [`train_registry.conf`](train_registry.conf) and add one line:
 
 ```
-# TRAIN_RUN_ID  DATASET_NAME          WAGON_SHORTNAME    STORAGE_BASE                  HOST      ENABLED  OBSERVATIONS
-794736          LHC25ae_pass2         ITSandTPC_min3ITS  /home/users/cicerodm/RingPol  jarvis15  true
+# TRAIN_RUN_ID  DATASET_NAME          WAGON_SHORTNAME    STORAGE_BASE                  HOST      SYSTEM  ENABLED  OBSERVATIONS
+794736          LHC25ae_pass2         ITSandTPC_min3ITS  /home/users/cicerodm/RingPol  jarvis15  OO      true
 ```
 
 Fields are whitespace-separated. Lines starting with `#` are ignored.
@@ -278,7 +278,7 @@ in a single unattended run, use:
 - `--skip-forensics` (`-f`) skips Step 7. Useful when the AO2Ds have already
   been checked, or when they are no longer on disk.
 
-> **Important:** To overlay Monte Carlo, pp and/or Toy Model data on your final plots, ensure you update (if needed) the `MC_REF_DIR`, `PP_REF_DIR` and `TOY_MODEL_PATH` variables hardcoded at the top of the `run_all_wagons.sh` script.
+> **Important:** To overlay Monte Carlo, pp and/or Toy Model data on your final plots, ensure you update (if needed) the `MC_REF_DIR`, `PP_REF_DIR`, `OO_REF_DIR` and `TOY_MODEL_PATH` variables hardcoded at the top of the `run_all_wagons.sh` script.
 
 **Examples**
 ```
@@ -430,10 +430,10 @@ It does not process wagons stored on another machine yet: they are listed as ski
 The single source of truth for all registered train runs, on every machine. Maintained manually.
 
 ```
-# TRAIN_RUN_ID  DATASET_NAME       WAGON_SHORTNAME    STORAGE_BASE                  HOST      ENABLED  OBSERVATIONS
-634083          LHC25ae_pass2      ITSandTPC_min3ITS  /home/users/cicerodm/RingPol  jarvis15  false    Superseded by 794736
-794736          LHC25ae_pass2      ITSandTPC_min3ITS  /home/users/cicerodm/RingPol  jarvis15  true
-830776          LHC26_pass1_Thin   ITSandTPC-pp25     /storage/ALICE                hadrex2   false    Full pp 2026 dataset
+# TRAIN_RUN_ID  DATASET_NAME       WAGON_SHORTNAME    STORAGE_BASE                  HOST      SYSTEM  ENABLED  OBSERVATIONS
+634083          LHC25ae_pass2      ITSandTPC_min3ITS  /home/users/cicerodm/RingPol  jarvis15  OO      false    Superseded by 794736
+794736          LHC25ae_pass2      ITSandTPC_min3ITS  /home/users/cicerodm/RingPol  jarvis15  OO      true
+830776          LHC26_pass1_Thin   ITSandTPC-pp25     /storage/ALICE                hadrex2   pp      false    Full pp 2026 dataset
 ```
 
 | Column | Meaning |
@@ -442,6 +442,7 @@ The single source of truth for all registered train runs, on every machine. Main
 | `DATASET_NAME`, `WAGON_SHORTNAME` | Folder and subfolder of the wagon. `-` as the wagon means no subfolder |
 | `STORAGE_BASE` | Root of the RingPol data on the machine that stores the wagon |
 | `HOST` | That machine, as `hostname -s` prints it. Only it downloads the wagon |
+| `SYSTEM` | `OO`, `pp` or `PbPb`, also for simulations. `auxiliarySummaryPlots` names the wagon after it, and picks its [column](../README.md#which-wagon-fills-which-column) in the OO-against-pp plots |
 | `ENABLED` | `true` or `false`: whether `run_all_wagons.sh` processes the wagon. Trains are switched off here, never commented out |
 | `OBSERVATIONS` | Free text up to the end of the line, optional. No script reads it |
 
@@ -451,8 +452,8 @@ machines reach it over NFS, with `/<HOST>` in front:
 
 All scripts read it through [`common/train_registry.sh`](../common/train_registry.sh), which stops on:
 
-- a row that is not in one of the two valid forms (all six columns, or only the first four,
-  which mean "this machine, enabled"), so a typo cannot silently disable a wagon;
+- a row that is not in one of the two valid forms (all seven columns, or only the first four,
+  which mean "this machine, OO, enabled"), so a typo cannot silently disable a wagon;
 - two **enabled** trains with the same folder, which would overwrite each other's results.
 
 Type new rows with single spaces if you like: `../common/align_registry.sh` lines up the columns of

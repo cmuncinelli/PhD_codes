@@ -267,6 +267,11 @@ const std::string SIG_EXTRACT_RING_DIR = "Ring/";
 // The consumer's three proxy folders, in the order every per-proxy loop and axis of this macro uses.
 const std::vector<std::string> PROXIES = {"LeadP", "LeadJet", "SubJet"};
 
+// The two systems that ProofOfConcept/ (StreamlinedStory/ and EQD/ included), TemplateCorrection/ and SineFitCorrection/ set
+// side by side, as their labels, folders and canvas names call them: the centrality-selected one, and pp (minimum bias).
+// auxiliarySummaryPlots() sets the first one, once, from the system of the wagon.
+std::string STORY_SYSTEM[2] = {"OO", "pp"};
+
 // Toy Model scenario to compare against. The toy books a 2 x 4 x 3 grid of
 // {WithEtaGate, WithoutEtaGate} x {NoCuts, pTCutOnly, DCACutOnly, BothCuts} x {EtaPos, EtaNeg, All}.
 // WithEtaGate/BothCuts is the internally consistent one (the toy's own header notes that
@@ -7439,28 +7444,28 @@ void DrawPocRedux(TDirectory* fileRoot, const std::string& rootPath, const std::
         if (!d.valid) continue;
         if (!fitsOnly) {
             DrawPocPanels({levelPanel(d, 0), levelPanel(d, 1)}, "Canvas_IntegratedLevels_" + d.proxy,
-                          d.head + ": integrated " + sym + ", OO against pp", fileRoot, dir, true);
+                          d.head + ": integrated " + sym + ", " + STORY_SYSTEM[0] + " against pp", fileRoot, dir, true);
             DrawPocPanels({estimatePanel(d, 0, 0), estimatePanel(d, 1, 0)}, "Canvas_IntegratedEstimatesR_" + d.proxy,
-                          d.head + ": integrated estimates (R units), OO against pp", fileRoot, dir, true);
+                          d.head + ": integrated estimates (R units), " + STORY_SYSTEM[0] + " against pp", fileRoot, dir, true);
             DrawPocPanels({estimatePanel(d, 0, 1), estimatePanel(d, 1, 1)}, "Canvas_IntegratedEstimatesP_" + d.proxy,
-                          d.head + ": integrated estimates of P_{R}, diluted by f_{S}, OO against pp", fileRoot, dir, true);
+                          d.head + ": integrated estimates of P_{R}, diluted by f_{S}, " + STORY_SYSTEM[0] + " against pp", fileRoot, dir, true);
         }
         DrawPocPanels({fitLevelPanel(d, 0, 0), fitLevelPanel(d, 0, 1)}, "Canvas_FitLevels_" + d.proxy,
-                      d.head + ": fitted offsets p_{0}, OO against pp", fileRoot, dir, true);
+                      d.head + ": fitted offsets p_{0}, " + STORY_SYSTEM[0] + " against pp", fileRoot, dir, true);
         DrawPocPanels({fitEstimatePanel(d, 0, 0, 0), fitEstimatePanel(d, 0, 1, 0)}, "Canvas_FitEstimatesR_" + d.proxy,
-                      d.head + ": #Deltap_{0} (R units), OO against pp", fileRoot, dir, true);
+                      d.head + ": #Deltap_{0} (R units), " + STORY_SYSTEM[0] + " against pp", fileRoot, dir, true);
         DrawPocPanels({fitEstimatePanel(d, 0, 0, 1), fitEstimatePanel(d, 0, 1, 1)}, "Canvas_FitEstimatesP_" + d.proxy,
-                      d.head + ": #Deltap_{0} as P_{R}, diluted by f_{S}, OO against pp", fileRoot, dir, true);
+                      d.head + ": #Deltap_{0} as P_{R}, diluted by f_{S}, " + STORY_SYSTEM[0] + " against pp", fileRoot, dir, true);
     }
     for (const auto& d : data) {
         if (!d.valid) continue;
         const std::string symDir = dir + "/SymmetrizationQA";
         DrawPocPanels({fitLevelPanel(d, 1, 0), fitLevelPanel(d, 1, 1)}, "Canvas_FitLevels_" + d.proxy,
-                      d.head + ": fitted offsets p_{0}, OO against pp" + symTag, fileRoot, symDir, true);
+                      d.head + ": fitted offsets p_{0}, " + STORY_SYSTEM[0] + " against pp" + symTag, fileRoot, symDir, true);
         DrawPocPanels({fitEstimatePanel(d, 1, 0, 0), fitEstimatePanel(d, 1, 1, 0)}, "Canvas_FitEstimatesR_" + d.proxy,
-                      d.head + ": #Deltap_{0} (R units), OO against pp" + symTag, fileRoot, symDir, true);
+                      d.head + ": #Deltap_{0} (R units), " + STORY_SYSTEM[0] + " against pp" + symTag, fileRoot, symDir, true);
         DrawPocPanels({fitEstimatePanel(d, 1, 0, 1), fitEstimatePanel(d, 1, 1, 1)}, "Canvas_FitEstimatesP_" + d.proxy,
-                      d.head + ": #Deltap_{0} as P_{R}, diluted by f_{S}, OO against pp" + symTag, fileRoot, symDir, true);
+                      d.head + ": #Deltap_{0} as P_{R}, diluted by f_{S}, " + STORY_SYSTEM[0] + " against pp" + symTag, fileRoot, symDir, true);
     }
     for (int which = 0; which < 2; ++which)
         for (const auto& d : data) {
@@ -7468,9 +7473,9 @@ void DrawPocRedux(TDirectory* fileRoot, const std::string& rootPath, const std::
             const std::string pureDir = dir + "/PurityCorrected" + (which ? "/SymmetrizationQA" : "");
             if (!which && !fitsOnly)
                 DrawPocPanels({estimatePanel(d, 0, 2), estimatePanel(d, 1, 2)}, "Canvas_IntegratedEstimatesP_" + d.proxy,
-                              d.head + ": integrated estimates of P_{S} (purity-corrected), OO against pp", fileRoot, pureDir, true);
+                              d.head + ": integrated estimates of P_{S} (purity-corrected), " + STORY_SYSTEM[0] + " against pp", fileRoot, pureDir, true);
             DrawPocPanels({fitEstimatePanel(d, which, 0, 2), fitEstimatePanel(d, which, 1, 2)}, "Canvas_FitEstimatesP_" + d.proxy,
-                          d.head + ": #Deltap_{0} as P_{S} (purity-corrected), OO against pp" + (which ? symTag : ""),
+                          d.head + ": #Deltap_{0} as P_{S} (purity-corrected), " + STORY_SYSTEM[0] + " against pp" + (which ? symTag : ""),
                           fileRoot, pureDir, true);
         }
 }
@@ -7828,8 +7833,6 @@ void DrawProofOfConcept(FileCache& cache, TDirectory* fileRoot, const std::strin
 // folder and the every-bin constants in NonSymmetrizedQA/; a combination has no chi2/ndf, so the _PDG canvases lose their
 // quality panels, and C_1 stays empty. EQD/'s sine column is plot 4's combined value.
 
-/// @brief The two systems as the story names them: the centrality-selected heavy-ion data, and the pp reference.
-const std::string STORY_SYSTEM[2] = {"OO", "pp"};
 /// @brief The story's name for the mixed-event proxies (the rest of the macro still calls them "MixedEv Jet").
 const std::string STORY_MIXED_LABEL = "Mix. Jet";
 /// @brief The story's name for the random proxy directions, the control of RandomJet/ (elsewhere "Rand Jet").
@@ -9757,10 +9760,10 @@ void DrawEqd(TDirectory* fileRoot, const std::string& dirPath, const PocCell& ce
             return pn;
         };
         DrawPocPanels({summaryPanel(estimate, false, cell.proxy + ", " + StorySystemText(0), yTitle)},
-                      "Canvas_" + std::to_string(first + 2) + summaryName + "OO",
+                      "Canvas_" + std::to_string(first + 2) + summaryName + STORY_SYSTEM[0],
                       cell.head + ": " + estimatesText + ", " + STORY_SYSTEM[0], fileRoot, estDir, false, true);
         DrawPocPanels({summaryPanel(estimate, true, cell.proxy + ", " + bothSystems, yTitle)},
-                      "Canvas_" + std::to_string(first + 3) + summaryName + "OOAndPp",
+                      "Canvas_" + std::to_string(first + 3) + summaryName + STORY_SYSTEM[0] + "AndPp",
                       cell.head + ": " + estimatesText + ", " + STORY_SYSTEM[0] + " and " + STORY_SYSTEM[1], fileRoot, estDir,
                       false, true);
 
@@ -9774,7 +9777,7 @@ void DrawEqd(TDirectory* fileRoot, const std::string& dirPath, const PocCell& ce
         qa.note = "QA: each system over its data's peak purity (bin counting)\nf_{S}(" + STORY_SYSTEM[0] + ") = " +
                   purityText(integrated.purity[0]) + ", f_{S}(" + STORY_SYSTEM[1] + ") = " + purityText(integrated.purity[1]) +
                   (sineNote.empty() ? "" : "\n" + sineNote);
-        DrawPocPanels({qa}, "Canvas_" + std::to_string(first + 3) + summaryName + "OOAndPp",
+        DrawPocPanels({qa}, "Canvas_" + std::to_string(first + 3) + summaryName + STORY_SYSTEM[0] + "AndPp",
                       cell.head + ": QA, " + estimatesText + " over the peak purity", fileRoot, estDir + "/PurityCorrectedQA",
                       false, true);
     }
@@ -9815,7 +9818,7 @@ void DrawEqd(TDirectory* fileRoot, const std::string& dirPath, const PocCell& ce
     vs.fitKeyToText = true;
     vs.look = slideLook;
     vs.look.keyRows = 4;
-    DrawPocPanels({vs}, "Canvas_" + std::to_string(first + 4) + "_SummaryRVs" + token + "_OOAndPp",
+    DrawPocPanels({vs}, "Canvas_" + std::to_string(first + 4) + "_SummaryRVs" + token + "_" + STORY_SYSTEM[0] + "AndPp",
                   cell.head + ": R and " + cell.ringSym + ", each over its in-peak response", fileRoot, dirPath, false, true);
 }
 
@@ -9898,7 +9901,7 @@ void DrawStreamlinedStory(FileCache& cache, TDirectory* fileRoot, const std::str
                     } else {
                         ppKeyFound = StoryMassKeyOf(cache, keyCell.ppFile, proxy, ss.massWindowSigma, ppKey);
                         if (ppKeyFound && (ppKey.peak != key.peak || ppKey.sideband != key.sideband))
-                            WarnSkip("StreamlinedStory keys", "pp ran with other mass windows than OO: the shared canvases name OO's",
+                            WarnSkip("StreamlinedStory keys", "pp ran with other mass windows than " + STORY_SYSTEM[0] + ": the shared canvases name " + STORY_SYSTEM[0] + "'s",
                                      dirPath);
                     }
                 }
@@ -13685,8 +13688,8 @@ void DrawTemplateAbsolutePhiTest(FileCache& cache, TDirectory* fileRoot, const s
         }
 
     // The targets: the bare nominal file's data only
-    const std::string where = "OO/" + fam.familyName + "/" + proxy + "/AbsolutePhi" + std::to_string(nAbsolute);
-    const std::string head = fam.familyName + ", " + proxy + ", OO (no centrality selection)";
+    const std::string where = STORY_SYSTEM[0] + "/" + fam.familyName + "/" + proxy + "/AbsolutePhi" + std::to_string(nAbsolute);
+    const std::string head = fam.familyName + ", " + proxy + ", " + STORY_SYSTEM[0] + " (no centrality selection)";
     TemplateCellTargets tg;
     if (!BuildTemplateTargets(cache, {nominalFile, "", "", "", ""}, proxy, nomLambda, nomPair, where, head, ts, tg)) return;
     std::vector<std::array<ValErr, kTplNRegions>> absShifts, nomShifts;
@@ -13754,8 +13757,8 @@ void DrawTemplateZVtxTest(FileCache& cache, TDirectory* fileRoot, const std::str
                  refinementFile);
         return;
     }
-    const std::string where = "OO/" + fam.familyName + "/" + proxy + "/ZVtx" + std::to_string(nZ);
-    const std::string head = fam.familyName + ", " + proxy + ", OO (no centrality selection), " + std::to_string(nZ) + " PVz bins";
+    const std::string where = STORY_SYSTEM[0] + "/" + fam.familyName + "/" + proxy + "/ZVtx" + std::to_string(nZ);
+    const std::string head = fam.familyName + ", " + proxy + ", " + STORY_SYSTEM[0] + " (no centrality selection), " + std::to_string(nZ) + " PVz bins";
     TemplateCellTargets tg;
     if (!BuildTemplateTargets(cache, {refinementFile, "", "", "", ""}, proxy, lambda, pair, where, head, ts, tg)) return;
     DrawTemplateCellRefinement(fileRoot, lambda, pair, tg, where, head, ts);
@@ -14233,14 +14236,14 @@ void DrawTemplateGradation(const TemplateSystems& systems, const std::string& ti
     for (bool resampled : {false, true}) {
         const std::string twin = resampled ? StoryTwinSuffix() : "";
         DrawPocPanels({TemplateGradationPanel(systems, kTplPeak, resampled, false, titleHead + ", " + StorySystemText(0) + ", " + peak, ts)},
-                      "Canvas_1_Gradation_OO" + twin, stepByStep + STORY_SYSTEM[0], fileRoot, dirPath, false, true);
+                      "Canvas_1_Gradation_" + STORY_SYSTEM[0] + twin, stepByStep + STORY_SYSTEM[0], fileRoot, dirPath, false, true);
         DrawPocPanels({TemplateGradationPanel(systems, kTplPeak, resampled, true, titleHead + ", " + bothSystems + ", " + peak, ts)},
-                      "Canvas_2_Gradation_OOAndPp" + twin, stepByStep + STORY_SYSTEM[0] + " and " + STORY_SYSTEM[1], fileRoot,
+                      "Canvas_2_Gradation_" + STORY_SYSTEM[0] + "AndPp" + twin, stepByStep + STORY_SYSTEM[0] + " and " + STORY_SYSTEM[1], fileRoot,
                       dirPath, false, true);
     }
     // Plot 3: the sideband, where Data - template is the closure on the background
     DrawPocPanels({TemplateGradationPanel(systems, kTplSideband, false, true, titleHead + ", " + bothSystems + ", " + sideband, ts)},
-                  "Canvas_3_GradationOutOfPeak_OOAndPp", stepByStep + sideband, fileRoot, dirPath, false, true);
+                  "Canvas_3_GradationOutOfPeak_" + STORY_SYSTEM[0] + "AndPp", stepByStep + sideband, fileRoot, dirPath, false, true);
 
     // Plot 4: one panel per channel, as the channels weigh a polarization differently (T27)
     struct ChannelColumn { int value; std::string label; int colour; int marker[2]; };
@@ -14272,7 +14275,7 @@ void DrawTemplateGradation(const TemplateSystems& systems, const std::string& ti
                                    {kChanPolDifference, "#splitline{Data - template,}{polar part}", ts.difference.color, {33, 27}}},
                                   titleHead + ", " + peak + ": polar part");
     polar.note = TEMPLATE_GRADATION_ERRORS + "\nCompare within a channel only (T27)";
-    DrawPocPanels({azimuthal, polar}, "Canvas_4_Channels_OOAndPp", titleHead + ": the even part by channel", fileRoot, dirPath,
+    DrawPocPanels({azimuthal, polar}, "Canvas_4_Channels_" + STORY_SYSTEM[0] + "AndPp", titleHead + ": the even part by channel", fileRoot, dirPath,
                   false, true);
 }
 
@@ -14343,7 +14346,7 @@ void DrawTemplateRedux(const TemplateSystems& systems, const std::string& titleH
         for (size_t c = 0; c < columns.size(); ++c) values.push_back({oo[c], pp[c]});
         const std::string region = ts.region[r].legendLabel;
         DrawPocPanels({TemplateReduxPanel(columns, values, systemKeys, titleHead + ", " + region, yTitle, note)},
-                      "Canvas_2_Redux_OOAndPp" + (r == kTplPeak ? std::string() : "_" + region),
+                      "Canvas_2_Redux_" + STORY_SYSTEM[0] + "AndPp" + (r == kTplPeak ? std::string() : "_" + region),
                       titleHead + ": data, template and Data - template, " + region, fileRoot, dirPath, false, true);
     }
     // Plot 3: the ring amplitude, InPeak
@@ -14361,7 +14364,7 @@ void DrawTemplateRedux(const TemplateSystems& systems, const std::string& titleH
                                  ringZ + ": no reference subtracted; both diluted by the background under the peak";
     DrawPocPanels({TemplateReduxPanel(ringColumns, ringValues, systemKeys, titleHead + ", " + ts.region[kTplPeak].legendLabel,
                                       "ring amplitude", ringNote)},
-                  "Canvas_3_RingAmplitude_OOAndPp", titleHead + ": the ring amplitude, Differential Ring Method and " + ringZ, fileRoot,
+                  "Canvas_3_RingAmplitude_" + STORY_SYSTEM[0] + "AndPp", titleHead + ": the ring amplitude, Differential Ring Method and " + ringZ, fileRoot,
                   dirPath, false, true);
 
     // Plots 4 and 5: plot 3's numbers raw, InPeak, <R_z> beside Data - template (plot 1A's third column), each in a panel
@@ -14377,7 +14380,7 @@ void DrawTemplateRedux(const TemplateSystems& systems, const std::string& titleH
             rawRingZValues[0][g] = systems[g]->ringZRaw[kTplPeak];
             starLikeValues[0][g] = systems[g]->column[kGradTemplate][kTplPeak];
         }
-    const std::string rawRingName[2] = {"Canvas_4_RawRing_OO", "Canvas_5_RawRing_OOAndPp"};
+    const std::string rawRingName[2] = {"Canvas_4_RawRing_" + STORY_SYSTEM[0], "Canvas_5_RawRing_" + STORY_SYSTEM[0] + "AndPp"};
     for (int step = 0; step < 2; ++step) {
         const bool withPp = (step == 1);
         const std::string padSystems = withPp ? systemKeys[0] + " and " + systemKeys[1] : systemKeys[0];
@@ -14434,7 +14437,7 @@ void DrawTemplateNoSubtraction(const TemplateSystems& systems, const std::string
         }
         const std::string bothSystems = StorySystemText(0) + " and " + StorySystemText(1);
         DrawPocPanels({TemplateReduxPanel(columns, values, regionKeys, titleHead + ", " + bothSystems, yTitle, b.note)},
-                      Form("Canvas_%d_%s_OOAndPp", b.firstPlot, b.name.c_str()),
+                      Form("Canvas_%d_%s_%sAndPp", b.firstPlot, b.name.c_str(), STORY_SYSTEM[0].c_str()),
                       titleHead + ": " + pairText + ", " + STORY_SYSTEM[0] + " and " + STORY_SYSTEM[1], fileRoot, dirPath, false, true);
         // Plot n+1: InPeak alone, one column per system in its colour, the baseline open and dashed beside the data (circles
         // both, so the key's filled and open circles name them exactly)
@@ -14445,7 +14448,7 @@ void DrawTemplateNoSubtraction(const TemplateSystems& systems, const std::string
             values.push_back({dataOf(g, kTplPeak), baselineOf(b, g, kTplPeak)});
         }
         DrawPocPanels({TemplateReduxPanel(columns, values, {ts.data.legendLabel, b.label}, titleHead + ", " + regionKeys[0], yTitle, b.note)},
-                      Form("Canvas_%d_%s_InPeak_OOAndPp", b.firstPlot + 1, b.name.c_str()),
+                      Form("Canvas_%d_%s_InPeak_%sAndPp", b.firstPlot + 1, b.name.c_str(), STORY_SYSTEM[0].c_str()),
                       titleHead + ": " + pairText + ", " + regionKeys[0], fileRoot, dirPath, false, true);
         // Plots n+2 and n+3: one system each, the data and its baseline, InPeak and OutOfPeak side by side
         for (int g = 0; g < 2; ++g) {
@@ -14504,7 +14507,7 @@ void DrawTemplateGradations(TDirectory* fileRoot, const std::map<std::tuple<int,
                                              proxy + ", " + bothSystems + ", " + ts.region[kTplPeak].legendLabel + ": " + pairText, ts);
         pn.yTitle = "difference of the even parts of p_{0}";
         pn.note = TEMPLATE_GRADATION_ERRORS + "; the species' in quadrature";
-        DrawPocPanels({pn}, "Canvas_" + CanvasSafe(species[0] + "Minus" + species[1]) + "_OOAndPp",
+        DrawPocPanels({pn}, "Canvas_" + CanvasSafe(species[0] + "Minus" + species[1]) + "_" + STORY_SYSTEM[0] + "AndPp",
                       proxy + ": " + pairText + " at every level of the correction", fileRoot, dirPath, false, true);
     }
 }
@@ -14830,7 +14833,7 @@ DiffRResult ComputeDiffRCell(FileCache& cache, TDirectory* fileRoot, const PocCe
     // The x bins are the OO data's in-peak cube's, which every other cube must share
     const TProfile3D* xRef = samples[0][kDiffRDataIn].cube;
     if (!xRef) {
-        CountSkip("SineFitCorrection/DifferentialR", "no in-peak " + var.cube + " in the OO data", cell.dirPath);
+        CountSkip("SineFitCorrection/DifferentialR", "no in-peak " + var.cube + " in the " + STORY_SYSTEM[0] + " data", cell.dirPath);
         release();
         return res;
     }
@@ -14839,7 +14842,7 @@ DiffRResult ComputeDiffRCell(FileCache& cache, TDirectory* fileRoot, const PocCe
     for (auto& row : samples)
         for (auto& smp : row)
             if (smp.cube && PocEdgesOf(smp.cube->GetXaxis()) != res.edges) {
-                WarnSkip(smp.look.legendLabel + ", " + var.cube, "x binning differs from the OO data's", smp.file);
+                WarnSkip(smp.look.legendLabel + ", " + var.cube, "x binning differs from the " + STORY_SYSTEM[0] + " data's", smp.file);
                 delete smp.cube;
                 smp.cube = nullptr;
             }
@@ -15039,7 +15042,7 @@ void DrawDiffRCanvases(TDirectory* fileRoot, const std::string& dirPath, const s
             series.push_back(DiffRSeriesOf(res.points[g][region ? kDiffRDataOut : kDiffRDataIn], res.edges, data));
             series.push_back(DiffRSeriesOf(res.points[g][region ? kDiffRMixedOut : kDiffRMixedIn], res.edges, mixed));
         }
-        DrawDiffRSeries(series, res, "Canvas_" + std::to_string(region + 1) + "_" + var.folder + "_" + regionName[region] + "_OOAndPp",
+        DrawDiffRSeries(series, res, "Canvas_" + std::to_string(region + 1) + "_" + var.folder + "_" + regionName[region] + "_" + STORY_SYSTEM[0] + "AndPp",
                         titleHead + ": " + even + " vs " + sym + ", " + regionName[region] + ", nothing subtracted", fileRoot,
                         dirPath + "/NoSubtraction", even, true);
     }
@@ -15065,7 +15068,7 @@ void DrawDiffRCanvases(TDirectory* fileRoot, const std::string& dirPath, const s
             series.push_back(DiffRSeriesOf(res.points[g][subtracted[i].quantity], res.edges, DiffRLookOf(ss, g, subtracted[i].quantity)));
             fits.push_back(PocFitConstant(res.points[g][subtracted[i].quantity]));
         }
-        DrawDiffRSeries(series, res, "Canvas_" + std::to_string(i + 1) + "_" + var.folder + "_" + subtracted[i].tag + "_OOAndPp",
+        DrawDiffRSeries(series, res, "Canvas_" + std::to_string(i + 1) + "_" + var.folder + "_" + subtracted[i].tag + "_" + STORY_SYSTEM[0] + "AndPp",
                         titleHead + ": " + evenDelta + " vs " + sym + ", " + subtracted[i].what + ", constant fitted", fileRoot,
                         dirPath + "/Subtracted", evenDelta, true, fits);
     }
@@ -15077,7 +15080,7 @@ void DrawDiffRCanvases(TDirectory* fileRoot, const std::string& dirPath, const s
         look.lineStyle = 1;
         responses.push_back(DiffRSeriesOf(res.response[g], res.edges, look, false));
     }
-    DrawDiffRSeries(responses, res, "Canvas_ResponseVs" + var.folder + "_OOAndPp",
+    DrawDiffRSeries(responses, res, "Canvas_ResponseVs" + var.folder + "_" + STORY_SYSTEM[0] + "AndPp",
                     titleHead + ": the in-peak data's response r_{0} = (#alpha^{2}/3)<Var_{b}(R)>_{b} vs " + sym +
                         ", with the even part's weights",
                     fileRoot, dirPath + "/ResponseQA", "r_{0}", false);
@@ -15184,6 +15187,10 @@ void DrawSineFitCorrection(FileCache& cache, TDirectory* fileRoot, const std::st
  *                     signal-extracted block.
  * @param massWindowSigma The sigma (GeV/c^2) of the consumer's mass windows, run_all_wagons.sh's SIGMA: it only names
  *                     the windows in StreamlinedStory/'s keys. 0 (or absent) leaves them InPeak and OutOfPeak.
+ * @param system       The wagon's system: "OO", "pp", "PbPb". It decides which column of the OO-against-pp blocks the wagon
+ *                     fills, its own system's, and the reference fills the other one (README, "Which wagon fills which column").
+ * @param ooRefDir     Directory holding the OO reference's ConsumerResults files. Read only for a pp wagon, where it takes the
+ *                     place of the pp reference. Empty disables it.
  */
 void auxiliarySummaryPlots(const std::string& consumerDir,
                            const std::string& mcRefDir = "",
@@ -15191,7 +15198,18 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
                            const std::string& toyModelPath = "",
                            bool doIndividualComparisons = false,
                            const std::string& sigExtractDir = "",
-                           double massWindowSigma = 0.) {
+                           double massWindowSigma = 0.,
+                           const std::string& system = "OO",
+                           const std::string& ooRefDir = "") {
+    // The OO-against-pp blocks: the wagon fills its own system's column, the reference the other one
+    const bool isPpWagon = (system == "pp");
+    STORY_SYSTEM[0] = isPpWagon ? "OO" : system;
+    const std::string& storyDir   = isPpWagon ? ooRefDir : consumerDir;
+    const std::string& storyPpDir = isPpWagon ? consumerDir : ppRefDir;
+    // The wagon's own curves name their system, except in an OO wagon: the labels are part of many canvas names, and those
+    // of the OO wagons stay as they have always been
+    const std::string dataLabel = (system == "OO") ? "Data" : system + " Data";
+
     // Every fit of this macro goes through Minuit2, silenced. The old TMinuit prints MINOS and IMPROVE banners ("NEW
     // MINIMUM FOUND. GO BACK TO MINIMIZATION STEP.") whatever the "Q" option says. Strategy 2 buys the more careful
     // Hessian that the curved p1/p2 valley of the constant-plus-odd fits needs (see OddPlusConstantFitter).
@@ -15218,7 +15236,7 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
         {"_forcePreviousJet",               "Prev Jet",                  kOrange+1, 1, 34, false, false, false, false}, // Full cross (bold "+")
         {"_MixedEventProxies",              "MixedEv Jet",               kRed,      1, 20, false, true,  false, false}, // Open circle
         {"_MixedEventProxies_10ColGap",     "MixedEv Jet (10coll gap)",  kRed+1,    2, 25, false, false, false, false}, // Open circle, dashed line
-        {"_analysisCuts",                   "Data (AN-Cuts)",            kBlack,    2, 24, false, true,  false, false}, // Open circle, dashed line
+        {"_analysisCuts",                   dataLabel + " (AN-Cuts)",    kBlack,    2, 24, false, true,  false, false}, // Open circle, dashed line
         {"_MixedEventProxies_analysisCuts", "MixedEv Jet (AN-Cuts)",     kRed,      2, 20, false, true,  false, false}, // Open circle
         // The same mixed events, each target now borrowing nProxyResamples distinct jets: darker grey and an open
         // diamond, solid or dashed exactly as its single-borrow parent (off the reduced canvases)
@@ -15245,7 +15263,7 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
         {"_forcePerpToJet_noGateEtaOnProxy", "Perp to Jet (no #eta gate)", kGreen+2, 3, 28, false, false, false, true}, // Open cross
 
         // Tighter primary-vertex selection. Unrelated to the proxy machinery, so it gets its own colour.
-        {"_5cmZvtx",                      "Data, |Zvtx| < 5 cm",         kBlack,    1, 24, false, true,  false, false} // Open circle, similar to dataConfig, as this is also data.
+        {"_5cmZvtx",                      dataLabel + ", |Zvtx| < 5 cm", kBlack,    1, 24, false, true,  false, false} // Open circle, similar to dataConfig, as this is also data.
 
         // Kept for reference: the resampled variations were superseded by the gated ones above.
         // Uncomment (and re-run the corresponding consumer configs) if they are ever needed again.
@@ -15253,10 +15271,12 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
         // {"_forcePerpToJet_10resamples",   "Perp to Jet (10 resam.)",   kGreen+2, 2, 26, false}  // Open triangle up
     };
 
-    VariationConfig dataConfig = {"", "Data", kBlack,  1, 8, true}; // Thick black line. Thickness is controlled by the flag turned "true", essentially
+    VariationConfig dataConfig = {"", dataLabel, kBlack,  1, 8, true}; // Thick black line. Thickness is controlled by the flag turned "true", essentially
     VariationConfig mcConfig   = {"", "OO MC Base", kCyan+1, 2, 29, false}; // Full stars for MC, with a darker cyan type of color (see TColor and TAttMarker)
                                                                              // Kept line as dashed because MC error bars are (VERY!) large with current statistics
     VariationConfig ppConfig   = {"", "pp Data", kAzure+2, 2, 47, false}; // X shape, something between blue and cyan
+    VariationConfig ooConfig   = ppConfig; // The other system of a pp wagon, in the look that pp has in the other wagons
+    ooConfig.legendLabel = "OO Data";
     VariationConfig toyConfig  = {"", "Toy Model", kViolet+1, 2, 33, false}; // Diamond shape, purple-ish
 
     // External reference datasets, in the order they should appear on the categorical axes.
@@ -15264,7 +15284,7 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
     // Each family reads them through its own list (see externalsNoToy), so they are "All" here.
     std::vector<ExternalRef> externalsAll = {
         {mcConfig,  mcRefDir,      ExternalRef::kConsumerDir},
-        {ppConfig,  ppRefDir,      ExternalRef::kConsumerDir},
+        isPpWagon ? ExternalRef{ooConfig, ooRefDir, ExternalRef::kConsumerDir} : ExternalRef{ppConfig, ppRefDir, ExternalRef::kConsumerDir},
         {toyConfig, toyModelPath,  ExternalRef::kToyModel}
     };
 
@@ -15503,6 +15523,7 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
     std::cout << "========================================================\n";
     std::cout << " Generating Auxiliary Plots\n";
     std::cout << " Output:            " << outFilePath << "\n";
+    std::cout << " Wagon:             " << system << "\n";
     // The references and the signal extraction are choices of the run: an absent one is stated here, once
     for (const auto& ext : externalsAll)
         std::cout << " " << ext.config.legendLabel << ": " << std::string(std::max(0, 17 - static_cast<int>(ext.config.legendLabel.size())), ' ')
@@ -18364,8 +18385,9 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
     } else {
         PocStyles pocStyles;
         pocStyles.data     = dataConfig;
-        pocStyles.dataIn   = PocRelabel(massVariations[0], dataConfig.legendLabel + " InPeak");
-        pocStyles.dataOut  = PocRelabel(massVariations[1], dataConfig.legendLabel + " OutOfPeak");
+        if (isPpWagon) pocStyles.data.legendLabel = ooConfig.legendLabel; // This column is the OO reference's
+        pocStyles.dataIn   = PocRelabel(massVariations[0], pocStyles.data.legendLabel + " InPeak");
+        pocStyles.dataOut  = PocRelabel(massVariations[1], pocStyles.data.legendLabel + " OutOfPeak");
         pocStyles.mixed    = PocRelabel(*itMixed, itMixed->legendLabel);
         pocStyles.mixedIn  = PocRelabel(*itMixed, itMixed->legendLabel + " InPeak");
         pocStyles.mixedOut = PocRelabel(*itMixed, itMixed->legendLabel + " OutOfPeak");
@@ -18376,7 +18398,7 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
         pocStyles.dataInRef = pocStyles.dataIn;
         pocStyles.dataInRef.isData = true;
         pocStyles.ppIn = PocRelabel(ppConfig, ppConfig.legendLabel + " (MB) InPeak");
-        DrawProofOfConcept(cache, fOut, consumerDir, ppRefDir, fullFamilies, pocStyles);
+        DrawProofOfConcept(cache, fOut, storyDir, storyPpDir, fullFamilies, pocStyles);
 
         // StreamlinedStory: the same files, the full ring against R_z. Each column takes its system's colour (the data's,
         // the mixed events', pp's) and each mass region its massVariations marker, so the key reads the same in every
@@ -18391,8 +18413,8 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
         StoryStyles storyStyles;
         const VariationConfig* columnColour[4] = {&dataConfig, &*itMixed, &ppConfig, &*itMixed};
         for (int col = 0; col < 4; ++col) {
-            const std::string& system = STORY_SYSTEM[col / 2];
-            storyStyles.column[col] = (col % 2) ? STORY_MIXED_LABEL + " " + system : system + " " + dataConfig.legendLabel;
+            const std::string& columnSystem = STORY_SYSTEM[col / 2];
+            storyStyles.column[col] = (col % 2) ? STORY_MIXED_LABEL + " " + columnSystem : columnSystem + " Data";
             storyStyles.in[col]  = PocMethodStyle(*columnColour[col], massVariations[0].markerStyle);
             storyStyles.out[col] = PocMethodStyle(*columnColour[col], massVariations[1].markerStyle);
             storyStyles.in[col].legendLabel  = storyStyles.column[col] + " InPeak";
@@ -18440,17 +18462,19 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
             }
             stylesByControl.insert({POC_RANDJET_TAG, randomStyles});
         }
-        DrawStreamlinedStory(cache, fOut, consumerDir, ppRefDir, fullFamilies, stylesByControl);
+        DrawStreamlinedStory(cache, fOut, storyDir, storyPpDir, fullFamilies, stylesByControl);
 
         // SineFitCorrection/DifferentialR: the story's sine fits again, bin by bin in a pair variable (see its block
         // comment), in the story's single-borrow looks
-        std::cout << " -> SineFitCorrection/DifferentialR (the story's sine fits per Delta R bin, OO and pp)...\n";
-        DrawSineFitCorrection(cache, fOut, consumerDir, ppRefDir, fullFamilies, storyStyles);
+        std::cout << " -> SineFitCorrection/DifferentialR (the story's sine fits per Delta R bin, " + STORY_SYSTEM[0] + " and pp)...\n";
+        DrawSineFitCorrection(cache, fOut, storyDir, storyPpDir, fullFamilies, storyStyles);
     }
 
     // TemplateCorrection: note 29's template correction, from the consumer's TemplateInputs/ (see its block comment)
-    std::cout << " -> TemplateCorrection (note 29's template, per species, and its gradation for OO and pp)...\n";
-    DrawTemplateCorrection(cache, fOut, consumerDir, ppRefDir, fullFamilies, TemplateStylesOf(dataConfig, ppConfig, sysVariations));
+    std::cout << " -> TemplateCorrection (note 29's template, per species, and its gradation for " + STORY_SYSTEM[0] + " and pp)...\n";
+    VariationConfig templateData = dataConfig;
+    templateData.legendLabel = "Data"; // Its labels and titles add the system themselves
+    DrawTemplateCorrection(cache, fOut, storyDir, storyPpDir, fullFamilies, TemplateStylesOf(templateData, ppConfig, sysVariations));
 
     cache.CloseAll(); // Release every input file before closing the output
 
@@ -18466,11 +18490,13 @@ int main(int argc, char** argv) {
     if (argc < 2) { // Check is argc < 2 because this is the bare minimum. Everything after consumerDir is optional
         std::cerr << "Usage: " << argv[0]
                   << " <consumerDir> [mcRefDir] [ppRefDir] [toyModelPath]"
-                     " [doIndividualComparisons] [sigExtractDir] [massWindowSigma]\n"
+                     " [doIndividualComparisons] [sigExtractDir] [massWindowSigma] [system] [ooRefDir]\n"
                      "  sigExtractDir defaults to <consumerDir>/../results_SigExtract;"
                      " pass \"none\" to skip the signal-extraction plots.\n"
                      "  massWindowSigma (GeV/c^2) names the consumer's mass windows in the story's keys"
                      " (run_all_wagons.sh passes its SIGMA); absent, they are InPeak and OutOfPeak.\n"
+                     "  system is OO (default), pp or PbPb: the column of the OO-against-pp blocks that <consumerDir> fills. For pp,"
+                     " ooRefDir fills the other one, and ppRefDir is not read.\n"
                      "  Longitudinal-ring outputs (_useRingZ, _useRingZT) in <consumerDir> are detected by name and"
                      " summarised as <family>_RingZ and <family>_RingZT.\n";
         return 1;
@@ -18502,8 +18528,11 @@ int main(int argc, char** argv) {
         else std::cerr << "  [Warning] massWindowSigma \"" << argv[7] << "\" is not a positive number: ignored\n";
     }
 
+    const std::string system = (argc > 8) ? argv[8] : "OO";
+    const std::string ooRefDir = (argc > 9) ? argv[9] : "";
+
     auxiliarySummaryPlots(consumerDir, mcRefDir, ppRefDir, toyModelPath, doIndividual,
-                          sigExtractDir, massWindowSigma);
+                          sigExtractDir, massWindowSigma, system, ooRefDir);
     return 0;
 }
 #endif
