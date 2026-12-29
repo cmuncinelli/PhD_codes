@@ -6,7 +6,7 @@
 #
 # Purpose:
 #   Optional end-to-end wrapper that runs the full analysis chain for every
-#   wagon registered in a train registry file, against every consumer config
+#   enabled wagon of a train registry file, against every consumer config
 #   found in a given directory.
 #
 #   For each (wagon, config) pair it will:
@@ -96,6 +96,10 @@
 # Root of the PhD_codes git repository. All macro paths are derived from here.
 REPO_DIR="/home/users/cicerodm/PhD_codes"
 
+# The only machine that runs this script ("hostname -s"). The others only store and download: without this check,
+# hadrex2 would start consumers on the wagons it stores.
+PROCESSING_HOST="jarvis15"
+
 # Absolute paths to the ROOT macros used in the post-processing steps.
 EXTRACT_DELTA_MACRO="${REPO_DIR}/RingPol_RAW_LocalHelpers/extractDeltaErrors.cxx"
 SIGNAL_EXTRACT_MACRO="${REPO_DIR}/RingPol_RAW_LocalHelpers/signalExtractionRing.cxx"
@@ -108,6 +112,7 @@ FORENSICS_MACRO="${REPO_DIR}/RingPol_RAW_LocalHelpers/zvtxBitForensics.cxx"
 FRAMEWORK_DIR="${REPO_DIR}/RingPol_RAW_LocalHelpers/DerivedDataHY"
 CONSUMER_SCRIPT="${FRAMEWORK_DIR}/runDerivedDataConsumer_HY.sh"
 DEFAULT_REGISTRY="${FRAMEWORK_DIR}/train_registry.conf"
+source "${REPO_DIR}/RingPol_RAW_LocalHelpers/common/train_registry.sh" || exit 1
 # Directory containing dpl-config-DerivedConsumer-*.json files.
 # Can be overridden by passing a path as $2.
 DEFAULT_CONFIGS_DIR="/home/users/cicerodm/RingPol/consumer_configs"
@@ -294,7 +299,7 @@ CONSUMER_CONFIGS_DIR="${POSITIONAL_ARGS[1]:-$DEFAULT_CONFIGS_DIR}"
 # files that every slot appends to. Each entry is a single short line written with
 # ">>", which the kernel appends atomically, so concurrent slots cannot interleave
 # halfway through a line.
-# Format is unchanged: "WAGON_SHORTNAME | CONFIG_SUFFIX | STAGE".
+# Format is unchanged: "WAGON_LABEL | CONFIG_SUFFIX | STAGE".
 RUN_TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/run_all_wagons.XXXXXX")
 FAILURES_FILE="${RUN_TMP_DIR}/failures.txt"
 SKIPPED_FILE="${RUN_TMP_DIR}/skipped.txt"
@@ -480,6 +485,12 @@ if [ $COMPILE_ONLY -eq 1 ]; then
   exit 0
 fi
 
+if [ "$THIS_HOST" != "$PROCESSING_HOST" ]; then
+  echo "Error: this script runs on ${PROCESSING_HOST} (PROCESSING_HOST), and this is ${THIS_HOST}."
+  echo "If this is ${PROCESSING_HOST} under another name, set RINGPOL_HOST=${PROCESSING_HOST}."
+  exit 1
+fi
+
 # ==============================================================================
 # COORDINATOR LOG
 # ==============================================================================
@@ -614,21 +625,24 @@ for (( SLOT_IDX = 0; SLOT_IDX < NUM_SLOTS; SLOT_IDX++ )); do
   SLOT_REPORT+="${SLOT_REPORT:+, }S$((SLOT_IDX + 1)) $( [ -n "${SLOT_NODES[SLOT_IDX]}" ] && echo "node ${SLOT_NODES[SLOT_IDX]}" || echo "unbound" )"
 done
 
-# Collect wagon entries from registry (skip comments and blanks)
-WAGON_DATASETS=()
-WAGON_SHORTNAMES=()
+# Collect the enabled wagons of the registry, in its order
+read_registry "$REGISTRY" || exit 1
+WAGON_LABELS=()
 WAGON_DIRS=()
-while IFS= read -r LINE || [ -n "$LINE" ]; do
-  [[ "$LINE" =~ ^\s*# ]] && continue
-  [[ -z "${LINE// }"   ]] && continue
-  read -r _ DATASET_NAME WAGON_SHORTNAME STORAGE_BASE _ <<< "$LINE"
-  WAGON_DATASETS+=("$DATASET_NAME")
-  WAGON_SHORTNAMES+=("$WAGON_SHORTNAME")
-  WAGON_DIRS+=("${STORAGE_BASE}/${DATASET_NAME}/${WAGON_SHORTNAME}")
-done < "$REGISTRY"
+for ROW in "${!REG_IDS[@]}"; do
+  [ "${REG_ENABLED[$ROW]}" -eq 1 ] || continue
+  # AO2Ds stored on another machine have to be staged on this one first, which is not implemented yet
+  if [ "${REG_HOSTS[$ROW]}" != "$THIS_HOST" ]; then
+    say "[main] ${REG_LABELS[$ROW]} SKIPPED: stored on ${REG_HOSTS[$ROW]}, and there is no staging to ${THIS_HOST} yet"
+    record_skip "${REG_LABELS[$ROW]} | ALL_CONFIGS | stored on ${REG_HOSTS[$ROW]}"
+    continue
+  fi
+  WAGON_LABELS+=("${REG_LABELS[$ROW]}")
+  WAGON_DIRS+=("${REG_DIRS[$ROW]}")
+done
 
 if [ ${#WAGON_DIRS[@]} -eq 0 ]; then
-  echo "Error: no wagons found in registry: ${REGISTRY}"
+  echo "Error: no enabled wagon stored on ${THIS_HOST} in registry: ${REGISTRY}"
   exit 1
 fi
 
@@ -680,7 +694,7 @@ compile_macros
 # ==============================================================================
 echo "========================================================"
 echo "  run_all_wagons.sh"
-echo "  Wagons       : ${#WAGON_DIRS[@]}"
+echo "  Wagons       : ${#WAGON_DIRS[@]} (of ${#REG_IDS[@]} in the registry)"
 echo "  Configs      : ${#CONFIG_FILES[@]} per wagon (${SPECIES_REPORT})"
 echo "  Jobs         : ${#JOB_CONFIGS[@]} (wagon by wagon, species interleaved)"
 echo "  NUMA nodes   : ${NUMA_NODES[*]:-none detected (running unbound)}"
@@ -720,16 +734,15 @@ echo ""
 #   - Failures and skips go through record_failure/record_skip (files), because a
 #     subshell cannot append to the parent's arrays.
 #
-# Arguments: $1 DATASET_NAME  $2 WAGON_SHORTNAME  $3 WORK_DIR  $4 CONFIG_FILE
-#            $5 NUMA_NODE (may be empty)  $6 SLOT_TAG  $7 STAT_FRACTION
+# Arguments: $1 WAGON_LABEL  $2 WORK_DIR  $3 CONFIG_FILE
+#            $4 NUMA_NODE (may be empty)  $5 SLOT_TAG  $6 STAT_FRACTION
 run_config_steps() {
-  local DATASET_NAME="$1"
-  local WAGON_SHORTNAME="$2"
-  local WORK_DIR="$3"
-  local CONFIG_FILE="$4"
-  local NUMA_NODE="$5"
-  local SLOT_TAG="$6"
-  local STAT_FRACTION="$7"
+  local WAGON_LABEL="$1"
+  local WORK_DIR="$2"
+  local CONFIG_FILE="$3"
+  local NUMA_NODE="$4"
+  local SLOT_TAG="$5"
+  local STAT_FRACTION="$6"
 
   # Derive the output suffix the consumer will use, e.g. "JustLambda"
   local CONFIG_BASENAME CONS_SUFFIX CONSUMER_RESULT
@@ -739,7 +752,7 @@ run_config_steps() {
   CONSUMER_RESULT="${WORK_DIR}/results_consumer/ConsumerResults_${CONS_SUFFIX}.root"
 
   # Tag every printed line with the slot and the wagon, since the slots share one terminal and work on different wagons.
-  local PREFIX="[${SLOT_TAG}] ${DATASET_NAME}/${WAGON_SHORTNAME}"
+  local PREFIX="[${SLOT_TAG}] ${WAGON_LABEL}"
 
   # Defining folders for each post-processing step:
   local SIGNAL_EXTRACT_DIR="${WORK_DIR}/results_SigExtract"
@@ -786,7 +799,7 @@ run_config_steps() {
       CONSUMER_STAGE="consumer"
       [ $CONSUMER_EXIT -eq 130 ] && CONSUMER_STAGE="consumer (interrupted)"
       say "${PREFIX} [1/7] consumer        : ${CONS_SUFFIX}  -> FAILED  (log: ${WRAPPER_LOG})"
-      record_failure "${DATASET_NAME}/${WAGON_SHORTNAME} | ${CONS_SUFFIX} | ${CONSUMER_STAGE}"
+      record_failure "${WAGON_LABEL} | ${CONS_SUFFIX} | ${CONSUMER_STAGE}"
       return 0
     fi
     # The launcher's own summary of the run (O2 wall time and busy cores), copied as is
@@ -799,7 +812,7 @@ run_config_steps() {
     BATCHES_TOTAL="${CONSUMER_BATCHES##*/}"
     if [ -n "$CONSUMER_BATCHES" ] && [ "$BATCHES_MERGED" != "$BATCHES_TOTAL" ]; then
       say "${PREFIX} [1/7] consumer        : ${CONS_SUFFIX}  -> PARTIAL ($(( BATCHES_TOTAL - BATCHES_MERGED ))/${BATCHES_TOTAL} batches failed, log: ${WRAPPER_LOG})${CONSUMER_TIMING:+  (${CONSUMER_TIMING})}"
-      record_failure "${DATASET_NAME}/${WAGON_SHORTNAME} | ${CONS_SUFFIX} | consumer (partial: ${BATCHES_MERGED}/${BATCHES_TOTAL} batches)"
+      record_failure "${WAGON_LABEL} | ${CONS_SUFFIX} | consumer (partial: ${BATCHES_MERGED}/${BATCHES_TOTAL} batches)"
     else
       say "${PREFIX} [1/7] consumer        : ${CONS_SUFFIX}  -> OK${CONSUMER_TIMING:+  (${CONSUMER_TIMING})}"
     fi
@@ -811,7 +824,7 @@ run_config_steps() {
       # Just a convenience workaround, in other words.
     if [ ! -f "$CONSUMER_RESULT" ]; then
       say "${PREFIX} [1/7] consumer        : ${CONS_SUFFIX} (SKIPPED)  -> SKIPPED (no ConsumerResults file for this config)"
-      record_skip "${DATASET_NAME}/${WAGON_SHORTNAME} | ${CONS_SUFFIX} | missing_consumer_result"
+      record_skip "${WAGON_LABEL} | ${CONS_SUFFIX} | missing_consumer_result"
       return 0
     fi
     say "${PREFIX} [1/7] consumer        : ${CONS_SUFFIX} (SKIPPED)  -> OK (Found file)"
@@ -824,7 +837,7 @@ run_config_steps() {
     say "${PREFIX} [2/7] extractDeltaErr : ${CONS_SUFFIX}  -> OK"
   else
     say "${PREFIX} [2/7] extractDeltaErr : ${CONS_SUFFIX}  -> FAILED  (log: ${DELTA_LOG})"
-    record_failure "${DATASET_NAME}/${WAGON_SHORTNAME} | ${CONS_SUFFIX} | extractDeltaErrors"
+    record_failure "${WAGON_LABEL} | ${CONS_SUFFIX} | extractDeltaErrors"
   fi
 
   # ------------------------------------------------------------------
@@ -835,7 +848,7 @@ run_config_steps() {
       say "${PREFIX} [3/7] sigExtract      : ${CONS_SUFFIX}  -> OK"
     else
       say "${PREFIX} [3/7] sigExtract      : ${CONS_SUFFIX}  -> FAILED  (log: ${SIG_LOG})"
-      record_failure "${DATASET_NAME}/${WAGON_SHORTNAME} | ${CONS_SUFFIX} | signalExtractionRing"
+      record_failure "${WAGON_LABEL} | ${CONS_SUFFIX} | signalExtractionRing"
     fi
   else
     say "${PREFIX} [3/7] sigExtract      : ${CONS_SUFFIX} (SKIPPED)"
@@ -848,7 +861,7 @@ run_config_steps() {
     say "${PREFIX} [4/7] cumulDCA        : ${CONS_SUFFIX}  -> OK"
   else
     say "${PREFIX} [4/7] cumulDCA        : ${CONS_SUFFIX}  -> FAILED  (log: ${CUMUL_LOG})"
-    record_failure "${DATASET_NAME}/${WAGON_SHORTNAME} | ${CONS_SUFFIX} | makeCumulDCA"
+    record_failure "${WAGON_LABEL} | ${CONS_SUFFIX} | makeCumulDCA"
   fi
 
   # ------------------------------------------------------------------
@@ -858,7 +871,7 @@ run_config_steps() {
     say "${PREFIX} [5/7] auxPerConfig    : ${CONS_SUFFIX}  -> OK"
   else
     say "${PREFIX} [5/7] auxPerConfig    : ${CONS_SUFFIX}  -> FAILED  (log: ${AUX_PERCONFIG_LOG})"
-    record_failure "${DATASET_NAME}/${WAGON_SHORTNAME} | ${CONS_SUFFIX} | auxPerConfigPlots"
+    record_failure "${WAGON_LABEL} | ${CONS_SUFFIX} | auxPerConfigPlots"
   fi
 }
 
@@ -885,7 +898,7 @@ run_slot() {
     [ -e "$STOP_FILE" ] && break
     mkdir "${CLAIMS_DIR}/${JOB_IDX}" 2>/dev/null || continue
     WAGON_IDX="${JOB_WAGONS[$JOB_IDX]}"
-    run_config_steps "${WAGON_DATASETS[$WAGON_IDX]}" "${WAGON_SHORTNAMES[$WAGON_IDX]}" "${WAGON_DIRS[$WAGON_IDX]}" \
+    run_config_steps "${WAGON_LABELS[$WAGON_IDX]}" "${WAGON_DIRS[$WAGON_IDX]}" \
                      "${JOB_CONFIGS[$JOB_IDX]}" "$NUMA_NODE" "$SLOT_TAG" "$STAT_FRACTION"
     touch "${DONE_DIR}/${WAGON_IDX}/${JOB_IDX}"
     NUM_RAN=$((NUM_RAN + 1))
@@ -908,15 +921,14 @@ done
 # Meanwhile the slots carry on with the next wagons' jobs, which is what keeps them busy.
 for (( WAGON_IDX = 0; WAGON_IDX < ${#WAGON_DIRS[@]}; WAGON_IDX++ )); do
 
-  DATASET_NAME="${WAGON_DATASETS[$WAGON_IDX]}"
-  WAGON_SHORTNAME="${WAGON_SHORTNAMES[$WAGON_IDX]}"
+  WAGON_LABEL="${WAGON_LABELS[$WAGON_IDX]}"
   WORK_DIR="${WAGON_DIRS[$WAGON_IDX]}"
-  PREFIX="[main] ${DATASET_NAME}/${WAGON_SHORTNAME}"
+  PREFIX="[main] ${WAGON_LABEL}"
   mkdir -p "${WORK_DIR}/results_consumer/logs"
 
   if [ "${WAGON_NOT_PROCESSED[$WAGON_IDX]}" -eq 1 ]; then
     say "${PREFIX} [1-6/7] SKIPPED: no ConsumerResults_*.root found (wagon not processed yet)"
-    record_skip "${DATASET_NAME}/${WAGON_SHORTNAME} | ALL_CONFIGS | not processed yet"
+    record_skip "${WAGON_LABEL} | ALL_CONFIGS | not processed yet"
   fi
 
   # ------------------------------------------------------------------
@@ -1050,7 +1062,7 @@ for (( WAGON_IDX = 0; WAGON_IDX < ${#WAGON_DIRS[@]}; WAGON_IDX++ )); do
 
       if [ $FORENSICS_EXIT -ne 0 ]; then
         say "${PREFIX} [7/7] zvtxBitForensics       : -> FAILED  (log: ${FORENSICS_LOG})"
-        record_failure "${DATASET_NAME}/${WAGON_SHORTNAME} | ALL_CONFIGS | zvtxBitForensics"
+        record_failure "${WAGON_LABEL} | ALL_CONFIGS | zvtxBitForensics"
       else
         say "${PREFIX} [7/7] zvtxBitForensics       : -> OK"
       fi
@@ -1095,11 +1107,11 @@ for (( WAGON_IDX = 0; WAGON_IDX < ${#WAGON_DIRS[@]}; WAGON_IDX++ )); do
   if [ $WAGON_COMPLETE -eq 0 ]; then
     # Not run on a partial set: it would mix this run's files with whatever older ones are still on disk
     say "${PREFIX} [6/7] auxiliarySummaryPlots  : -> FAILED (only ${#DONE_MARKERS[@]} of ${WAGON_NUM_JOBS[$WAGON_IDX]} jobs reported in: a slot was killed)"
-    record_failure "${DATASET_NAME}/${WAGON_SHORTNAME} | ALL_CONFIGS | lost jobs (slot killed)"
+    record_failure "${WAGON_LABEL} | ALL_CONFIGS | lost jobs (slot killed)"
   elif [ ${#SUMMARY_INPUTS[@]} -eq 0 ]; then
     # Nothing to aggregate across. Not a failure: there is simply no input.
     say "${PREFIX} [6/7] auxiliarySummaryPlots  : -> SKIPPED (no ConsumerResults files to aggregate)"
-    record_skip "${DATASET_NAME}/${WAGON_SHORTNAME} | ALL_CONFIGS | auxiliarySummaryPlots"
+    record_skip "${WAGON_LABEL} | ALL_CONFIGS | auxiliarySummaryPlots"
   else
     say "${PREFIX} [6/7] auxiliarySummaryPlots  : running (all ${WAGON_NUM_JOBS[$WAGON_IDX]} jobs through Steps 1-5)"
     # Forwarding the consumer results directory, the MC and pp references, the Toy Model path, the one-vs-one switch,
@@ -1128,7 +1140,7 @@ for (( WAGON_IDX = 0; WAGON_IDX < ${#WAGON_DIRS[@]}; WAGON_IDX++ )); do
 
     if [ $AUX_EXIT -ne 0 ]; then
       say "${PREFIX} [6/7] auxiliarySummaryPlots  : -> FAILED  (log: ${AUX_LOG})"
-      record_failure "${DATASET_NAME}/${WAGON_SHORTNAME} | ALL_CONFIGS | auxiliarySummaryPlots"
+      record_failure "${WAGON_LABEL} | ALL_CONFIGS | auxiliarySummaryPlots"
     else
       say "${PREFIX} [6/7] auxiliarySummaryPlots  : -> OK"
     fi
@@ -1166,6 +1178,6 @@ if [ ${#SKIPPED[@]} -gt 0 ]; then
   echo ""
   print_report_table "SKIPPED STEP" "${SKIPPED[@]}"
   echo "  (Typically a wagon whose consumer has not been run yet, seen under"
-  echo "   --post-process-only. Run without -p, or drop the wagon from the registry.)"
+  echo "   --post-process-only. Run without -p, or set ENABLED to false in the registry.)"
 fi
 echo "========================================================"

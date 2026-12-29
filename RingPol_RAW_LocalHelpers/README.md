@@ -28,6 +28,7 @@ canvases.
 |---|---|
 | [`Local_framework/`](Local_framework) | Running the O2 DPL workflow locally on raw AODs: download helpers, path generators, multi-threaded execution scripts. |
 | [`DerivedDataHY/`](DerivedDataHY) | Downloading and analyzing Hyperloop-produced derived data. Holds the train registry and the coordinator script. See its [own README](DerivedDataHY/README.md). |
+| [`common/`](common) | What the scripts of the other folders share: the registry reader. |
 | [`JsonExamples/`](JsonExamples) | Example DPL workflow configs (`.json`): both-hyperon, $\Lambda$-only, $\bar\Lambda$-only, and full QA with permissive $p_{\rm T}$ cuts. |
 
 The C++ macros live at the top level of this folder. All but one are driven by

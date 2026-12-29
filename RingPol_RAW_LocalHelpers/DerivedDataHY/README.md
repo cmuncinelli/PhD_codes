@@ -87,7 +87,7 @@ the registry: one folder per dataset, one subfolder per wagon configuration.
 |-- consumer_configs/                       # dpl-config-DerivedConsumer-*.json used by run_all_wagons.sh
 |-- coordinator_logs/                       # run_all_wagons.sh logs, one per run, + logBashCoordinator_latest.log
 |-- LHC25ae_pass2/
-|   +-- ITSandTPC_min3ITS/                  # train run 634083
+|   +-- ITSandTPC_min3ITS/                  # train run 794736
 |       |-- alien_paths.txt                 # <- you fill this in (paste from HY)
 |       |-- aod_collections/                # <- legacy XML workflow only
 |       |-- download_ledger.txt             # auto-generated: index <-> grid folder of every file
@@ -151,25 +151,28 @@ Follow these steps **in order** every time you register a brand-new train run.
 Open [`train_registry.conf`](train_registry.conf) and add one line:
 
 ```
-# TRAIN_RUN_ID  DATASET_NAME          WAGON_SHORTNAME    STORAGE_BASE
-634083          LHC25ae_pass2         ITSandTPC_min3ITS  /home/users/cicerodm/RingPol
+# TRAIN_RUN_ID  DATASET_NAME          WAGON_SHORTNAME    STORAGE_BASE                  HOST      ENABLED  OBSERVATIONS
+794736          LHC25ae_pass2         ITSandTPC_min3ITS  /home/users/cicerodm/RingPol  jarvis15  true
 ```
 
 Fields are whitespace-separated. Lines starting with `#` are ignored.
 Choose a `WAGON_SHORTNAME` that is short and unambiguous
-(e.g. `ITSandTPC_min3ITS`, `UsingTOF`).
+(e.g. `ITSandTPC_min3ITS`, `UsingTOF`). `HOST` is the machine that will store the
+AO2Ds: Steps 2 to 4 run there. See the
+[script reference](#train_registryconf) for every column.
 
 ---
 
 ### Step 2 -- Scaffold the folder structure
 
 ```bash
-./init_wagon_structure.sh
+./init_wagon_structure.sh           # every enabled wagon stored on this machine
+./init_wagon_structure.sh 830776    # or one train, enabled or not
 ```
 
-Reads the registry and creates every required subdirectory for **all**
-registered runs. Also creates a blank `alien_paths.txt` in each new wagon
-folder. Safe to re-run -- existing folders and files are never overwritten.
+Reads the registry and creates every required subdirectory. Also creates a blank
+`alien_paths.txt` in each new wagon folder. Safe to re-run -- existing folders and
+files are never overwritten.
 
 ---
 
@@ -197,7 +200,7 @@ handles all formats.
 > has been run in the current terminal before proceeding.
 
 ```bash
-./download_hyperloop.sh 634083
+./download_hyperloop.sh 794736
 ```
 
 This calls the helper scripts in sequence:
@@ -255,7 +258,7 @@ outputs with `hadd`. Output lands in:
 
 ### Step 7 -- (Optional) Run the full chain for all wagons at once
 
-If you want to process every registered wagon against every consumer config
+If you want to process every enabled wagon against every consumer config
 in a single unattended run, use:
 
 ```bash
@@ -354,7 +357,7 @@ them are downloaded again, since the merged file cannot be extended reliably.
 ### B4 -- Running the full chain unattended
 
 Once all wagons are downloaded and configs are in place, `run_all_wagons.sh`
-iterates over every registry entry and every config file automatically:
+iterates over every enabled registry entry and every config file automatically:
 
 ```bash
 ./run_all_wagons.sh
@@ -398,16 +401,17 @@ if the repository moves. The other absolute paths at its top (default configs
 folder, coordinator log folder, MC, pp and Toy Model references) point at the
 data, not at the repository, so a repo move leaves them alone.
 
-To download straight to a storage machine, give both scripts a registry of its own,
-whose `STORAGE_BASE` is a path on that machine:
+To download straight to a storage machine, register the train with that machine as its
+`HOST` and a `STORAGE_BASE` that exists there, then run both scripts on it:
 
 ```bash
-./init_wagon_structure.sh /path/to/storage_registry.conf
-./download_hyperloop.sh <TRAIN_RUN_ID> /path/to/storage_registry.conf
+./init_wagon_structure.sh 830776    # on hadrex2
+./download_hyperloop.sh 830776
 ```
 
-A separate registry is needed because `init_wagon_structure.sh` creates the folders of
-**every** entry it reads.
+One registry serves every machine. `download_hyperloop.sh` refuses a train stored
+elsewhere, and `run_all_wagons.sh` runs only on `PROCESSING_HOST` (jarvis15).
+It does not process wagons stored on another machine yet: they are listed as skipped.
 
 ---
 
@@ -415,26 +419,46 @@ A separate registry is needed because `init_wagon_structure.sh` creates the fold
 
 ### [`train_registry.conf`](train_registry.conf)
 
-The single source of truth for all registered train runs. Maintained manually.
+The single source of truth for all registered train runs, on every machine. Maintained manually.
 
 ```
-# TRAIN_RUN_ID  DATASET_NAME          WAGON_SHORTNAME      STORAGE_BASE
-634083          LHC25ae_pass2         ITSandTPC_min3ITS    /home/users/cicerodm/RingPol
-634033          LHC25ae_pass2_small   ITSandTPC_min3ITS    /home/users/cicerodm/RingPol
-634032          LHC25ae_pass2_small   UsingTOF             /home/users/cicerodm/RingPol
-634031          LHC25ae_pass2_small   UsingTOF_min3ITS     /home/users/cicerodm/RingPol
-634030          LHC25ae_pass2_small   ITSandTPC            /home/users/cicerodm/RingPol
+# TRAIN_RUN_ID  DATASET_NAME       WAGON_SHORTNAME    STORAGE_BASE                  HOST      ENABLED  OBSERVATIONS
+634083          LHC25ae_pass2      ITSandTPC_min3ITS  /home/users/cicerodm/RingPol  jarvis15  false    Superseded by 794736
+794736          LHC25ae_pass2      ITSandTPC_min3ITS  /home/users/cicerodm/RingPol  jarvis15  true
+830776          LHC26_pass1_Thin   ITSandTPC-pp25     /storage/ALICE                hadrex2   false    Full pp 2026 dataset
 ```
+
+| Column | Meaning |
+|---|---|
+| `TRAIN_RUN_ID` | Hyperloop train run number |
+| `DATASET_NAME`, `WAGON_SHORTNAME` | Folder and subfolder of the wagon. `-` as the wagon means no subfolder |
+| `STORAGE_BASE` | Root of the RingPol data on the machine that stores the wagon |
+| `HOST` | That machine, as `hostname -s` prints it. Only it downloads the wagon |
+| `ENABLED` | `true` or `false`: whether `run_all_wagons.sh` processes the wagon. Trains are switched off here, never commented out |
+| `OBSERVATIONS` | Free text up to the end of the line, optional. No script reads it |
+
+On `HOST`, the wagon folder is `<STORAGE_BASE>/<DATASET_NAME>/<WAGON_SHORTNAME>`. The other
+machines reach it over NFS, with `/<HOST>` in front:
+`/hadrex2/storage/ALICE/LHC26_pass1_Thin/ITSandTPC-pp25`.
+
+All scripts read it through [`common/train_registry.sh`](../common/train_registry.sh), which stops on:
+
+- a row that is not in one of the two valid forms (all six columns, or only the first four,
+  which mean "this machine, enabled"), so a typo cannot silently disable a wagon;
+- two **enabled** trains with the same folder, which would overwrite each other's results.
+
+If `hostname -s` does not give the name used in `HOST`, set `RINGPOL_HOST` to that name.
 
 ---
 
 ### [`init_wagon_structure.sh`](init_wagon_structure.sh)
 
 ```bash
-./init_wagon_structure.sh
+./init_wagon_structure.sh [REGISTRY] [TRAIN_RUN_ID ...]
 ```
 
-Reads the registry and creates the following tree for every entry:
+Creates the following tree for the given trains or, without train IDs, for every enabled
+wagon stored on this machine:
 ```
 <WAGON>/
   alien_paths.txt          <- blank; fill with AliEN paths from HY
@@ -444,8 +468,9 @@ Reads the registry and creates the following tree for every entry:
   results_consumer/logs/
   results_consumer/used_configs/
 ```
-Safe to re-run at any time. A hidden `.initialized` sentinel records the
-creation timestamp; subsequent runs skip already-initialized wagons.
+Safe to re-run at any time. A hidden `.initialized_consumer` sentinel records the
+train and the creation timestamp; subsequent runs skip already-initialized wagons, and
+`download_hyperloop.sh` refuses to download another train into that folder.
 
 > **Note:** `results_SigExtract/`, `results_DeltaErr/`, `results_CumulativePlots/`,
 > and `results_AuxPerConfig/` are *not* scaffolded by this script. Each is created
@@ -467,7 +492,8 @@ creation timestamp; subsequent runs skip already-initialized wagons.
 | `--purge` | Delete the individual `AnalysisResults_*.root` files once all of them are downloaded and merged |
 
 Main entry point. Looks up the train run in the registry (default:
-`train_registry.conf`), verifies `alien_paths.txt` is non-empty, then calls the helper
+`train_registry.conf`), whether it is enabled or not, and checks that this machine is the
+one that stores it. Then verifies `alien_paths.txt` is non-empty, and calls the helper
 scripts in order. No assumption is made about the current working directory. Only one
 instance can run per wagon.
 
@@ -742,8 +768,8 @@ splits, merge lists and per-batch results.
 | `--cleanup` | Remove the compiled macro executables and exit immediately |
 | `--compile` | Compile the macro executables and exit, without running anything (with `--debug` for the debug build) |
 
-The master script for full local chain execution. Reads `train_registry.conf` to enumerate all
-wagons, then for every `dpl-config-DerivedConsumer-*.json` found in
+The master script for full local chain execution. Reads `train_registry.conf` to enumerate the
+enabled wagons, then for every `dpl-config-DerivedConsumer-*.json` found in
 `CONSUMER_CONFIGS_DIR` (default: `/home/users/cicerodm/RingPol/consumer_configs`)
 runs the following steps:
 

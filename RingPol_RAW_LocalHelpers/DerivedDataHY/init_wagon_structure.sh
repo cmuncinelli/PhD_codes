@@ -9,7 +9,11 @@
 #   structure. Safe to re-run at any time: existing directories and files are 
 #   never overwritten or deleted.
 #
-#   For each entry in the registry, the following tree is created:
+#   Only the wagons stored on this machine (HOST column) are created. Without
+#   train IDs, these are the enabled ones. A disabled wagon is created by naming
+#   its train.
+#
+#   For each of them, the following tree is created:
 #
 #     <STORAGE_BASE>/<DATASET_NAME>/<WAGON_SHORTNAME>/
 #       aod_collections/           <- place MonALISA XML files here manually
@@ -19,13 +23,14 @@
 #       results_consumer/used_configs/
 #
 # Usage:
-#   ./init_wagon_structure.sh [REGISTRY_FILE]
+#   ./init_wagon_structure.sh [REGISTRY_FILE] [TRAIN_RUN_ID ...]
 #
-#   REGISTRY_FILE is optional. If omitted, the script defaults to using the 
-#   legacy 'train_registry.conf' located in the same directory as this script.
+#   REGISTRY_FILE is optional. If omitted, the script uses the
+#   'train_registry.conf' located in the same directory as this script.
 #
-# Example (Legacy / Hyperloop workflow):
+# Examples (Hyperloop workflow):
 #   ./init_wagon_structure.sh
+#   ./init_wagon_structure.sh 830776
 #
 # Example (Local offline workflow):
 #   ./init_wagon_structure.sh /home/users/cicerodm/RingPol/LHC25ae_pass2_local/local_registry_auto.conf
@@ -42,17 +47,37 @@ set -e
 FRAMEWORK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_REGISTRY="${FRAMEWORK_DIR}/train_registry.conf"
 
-# Use the first argument if provided, otherwise fall back to the legacy default
-REGISTRY="${1:-$DEFAULT_REGISTRY}"
+# Numbers are train IDs, anything else is the registry
+REGISTRY="$DEFAULT_REGISTRY"
+TRAIN_RUN_IDS=()
+for ARG in "$@"; do
+  if [[ "$ARG" =~ ^[0-9]+$ ]]; then TRAIN_RUN_IDS+=("$ARG"); else REGISTRY="$ARG"; fi
+done
 
-if [ ! -f "$REGISTRY" ]; then
-  echo "Error: Registry not found at: ${REGISTRY}"
-  exit 1
+source "${FRAMEWORK_DIR}/../common/train_registry.sh"
+read_registry "$REGISTRY" || exit 1
+
+# Rows to create: the trains given as arguments, or every enabled wagon of this machine
+ROWS=()
+if [ ${#TRAIN_RUN_IDS[@]} -gt 0 ]; then
+  for TRAIN_RUN_ID in "${TRAIN_RUN_IDS[@]}"; do
+    find_train "$TRAIN_RUN_ID" || exit 1
+    if [ "${REG_HOSTS[$REG_ROW]}" != "$THIS_HOST" ]; then
+      echo "Error: train ${TRAIN_RUN_ID} is stored on ${REG_HOSTS[$REG_ROW]}, and this is ${THIS_HOST}."
+      exit 1
+    fi
+    ROWS+=("$REG_ROW")
+  done
+else
+  for ROW in "${!REG_IDS[@]}"; do
+    if [ "${REG_ENABLED[$ROW]}" -eq 1 ] && [ "${REG_HOSTS[$ROW]}" = "$THIS_HOST" ]; then ROWS+=("$ROW"); fi
+  done
 fi
 
 echo "========================================================"
 echo "  Initializing Wagon Structures (Consumer)"
 echo "  Registry: ${REGISTRY}"
+echo "  Machine : ${THIS_HOST} (${#ROWS[@]} wagon(s) to check)"
 echo "========================================================"
 echo ""
 
@@ -60,22 +85,14 @@ CREATED=0
 SKIPPED=0
 
 ###############################################################################
-# Process each non-comment, non-empty line in the registry
+# Process each selected row of the registry
 ###############################################################################
-while IFS= read -r LINE || [ -n "$LINE" ]; do
+for ROW in "${ROWS[@]}"; do
 
-  # Skip comment lines and blank lines
-  [[ "$LINE" =~ ^\s*# ]] && continue
-  [[ -z "${LINE// }" ]]  && continue
-
-  # Parse the four fields expected in the registry format
-  # Format: TRAIN_RUN_ID  DATASET_NAME  WAGON_SHORTNAME  STORAGE_BASE
-  TRAIN_RUN_ID=$( echo "$LINE" | awk '{print $1}')
-  DATASET_NAME=$(  echo "$LINE" | awk '{print $2}')
-  WAGON_SHORTNAME=$(echo "$LINE" | awk '{print $3}')
-  STORAGE_BASE=$(  echo "$LINE" | awk '{print $4}')
-
-  WORK_DIR="${STORAGE_BASE}/${DATASET_NAME}/${WAGON_SHORTNAME}"
+  TRAIN_RUN_ID="${REG_IDS[$ROW]}"
+  DATASET_NAME="${REG_DATASETS[$ROW]}"
+  WAGON_SHORTNAME="${REG_WAGONS[$ROW]}"
+  WORK_DIR="${REG_DIRS[$ROW]}"
 
   echo "  Train run ${TRAIN_RUN_ID}  ->  ${WORK_DIR}"
 
@@ -109,7 +126,7 @@ while IFS= read -r LINE || [ -n "$LINE" ]; do
     (( ++SKIPPED ))
   fi
 
-done < "$REGISTRY"
+done
 
 echo ""
 echo "Done.  Created: ${CREATED}  |  Already existed: ${SKIPPED}"

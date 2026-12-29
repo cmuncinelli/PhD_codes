@@ -22,6 +22,8 @@
 #   Safe to interrupt (Ctrl+C) and to re-run at any time: only the files that
 #   are not on disk yet are downloaded.
 #
+#   Runs only on the machine that stores the train (HOST column of the registry).
+#
 # Usage:
 #   ./download_hyperloop.sh [OPTIONS] <TRAIN_RUN_ID> [REGISTRY]
 #
@@ -43,7 +45,7 @@
 #
 # Before running:
 #   - Register the train run in train_registry.conf.
-#   - Run init_wagon_structure.sh to create the folder tree.
+#   - Run "./init_wagon_structure.sh <TRAIN_RUN_ID>" to create the folder tree.
 #   - Fill in <WORK_DIR>/alien_paths.txt with the comma-separated list of
 #     AliEN directory paths copied from the Hyperloop interface.
 #
@@ -65,6 +67,8 @@ GEN_PATHS_SCRIPT="${FRAMEWORK_DIR}/gen_input_paths.sh"
 DOWNLOAD_SCRIPT="${FRAMEWORK_DIR}/download_files.sh"
 MERGE_SCRIPT="${FRAMEWORK_DIR}/merge_analysis_results.sh"
 DEFAULT_REGISTRY="${FRAMEWORK_DIR}/train_registry.conf"
+
+source "${FRAMEWORK_DIR}/../common/train_registry.sh"
 
 ###############################################################################
 # Read arguments
@@ -112,26 +116,20 @@ for REQUIRED in "$CONVERT_ALIEN_SCRIPT" "$GEN_PATHS_SCRIPT" \
   fi
 done
 
-chmod +x "$CONVERT_ALIEN_SCRIPT" "$GEN_PATHS_SCRIPT" \
-         "$DOWNLOAD_SCRIPT" "$MERGE_SCRIPT"
-
 ###############################################################################
 # Look up the train run in the registry
 ###############################################################################
-REGISTRY_LINE=$(grep -v '^\s*#' "$REGISTRY" \
-  | awk -v id="$TRAIN_RUN_ID" '$1 == id {print}')
+read_registry "$REGISTRY" || exit 1
+find_train "$TRAIN_RUN_ID" || exit 1
 
-if [ -z "$REGISTRY_LINE" ]; then
-  echo "Error: Train run ID '${TRAIN_RUN_ID}' not found in ${REGISTRY}"
-  echo "Please add an entry to it before downloading."
+DATASET_NAME="${REG_DATASETS[$REG_ROW]}"
+WAGON_SHORTNAME="${REG_WAGONS[$REG_ROW]}"
+WORK_DIR="${REG_DIRS[$REG_ROW]}"
+
+if [ "${REG_HOSTS[$REG_ROW]}" != "$THIS_HOST" ]; then
+  echo "Error: train ${TRAIN_RUN_ID} is stored on ${REG_HOSTS[$REG_ROW]}, and this is ${THIS_HOST}. Run this script there."
   exit 1
 fi
-
-DATASET_NAME=$(   echo "$REGISTRY_LINE" | awk '{print $2}')
-WAGON_SHORTNAME=$(echo "$REGISTRY_LINE" | awk '{print $3}')
-STORAGE_BASE=$(   echo "$REGISTRY_LINE" | awk '{print $4}')
-
-WORK_DIR="${STORAGE_BASE}/${DATASET_NAME}/${WAGON_SHORTNAME}"
 
 echo "============================================================"
 echo "  Train run ID   : ${TRAIN_RUN_ID}"
@@ -145,9 +143,11 @@ echo "============================================================"
 ###############################################################################
 if [ ! -f "${WORK_DIR}/alien_paths.txt" ]; then
   echo "Error: alien_paths.txt not found in: ${WORK_DIR}"
-  echo "Fill it with the AliEN directory paths from the Hyperloop interface."
+  echo "Run './init_wagon_structure.sh ${TRAIN_RUN_ID}', then fill it with the AliEN directory paths from the Hyperloop interface."
   exit 1
 fi
+
+check_folder_train "${WORK_DIR}/.initialized_consumer" "$TRAIN_RUN_ID" || exit 1
 
 if ! grep -qE '[^[:space:]]' "${WORK_DIR}/alien_paths.txt"; then
   echo "Error: alien_paths.txt exists but appears to be empty."
