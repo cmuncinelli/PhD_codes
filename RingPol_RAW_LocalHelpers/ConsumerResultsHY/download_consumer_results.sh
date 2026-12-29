@@ -35,6 +35,7 @@
 # Options:
 #   -h, --help         Show usage
 #   -j, --jobs N       Files downloaded at once (default: see download_files.sh)
+#   --slow-download    No lower limit on the speed of a download (see download_files.sh)
 #   --merge-jobs N     hadd processes (default: MERGE_JOBS below)
 #
 # Example:
@@ -67,21 +68,24 @@ source "${COMMON_DIR}/download_helpers.sh"
 # Read arguments
 ###############################################################################
 usage() {
-  echo "Usage: $0 [-j N] [--merge-jobs N] <TRAIN_RUN_ID> [REGISTRY]"
+  echo "Usage: $0 [-j N] [--slow-download] [--merge-jobs N] <TRAIN_RUN_ID> [REGISTRY]"
   echo "Example: $0 839031"
   echo ""
   echo "  -j, --jobs N   : files downloaded at once (default: see download_files.sh)"
+  echo "  --slow-download: no lower limit on the speed of a download"
   echo "  --merge-jobs N : hadd processes (default: ${MERGE_JOBS})"
   echo "  REGISTRY       : registry file (default: ${DEFAULT_REGISTRY})"
 }
 
 PARALLEL_FILES=""
+SLOW_OPTION=()
 POSITIONAL=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help)    usage; exit 0 ;;
     -j|--jobs)    PARALLEL_FILES="$2"; shift ;;
+    --slow-download) SLOW_OPTION=(--slow-download) ;;
     --merge-jobs) MERGE_JOBS="$2"; shift ;;
     -*)           echo "Error: unknown option: $1"; usage; exit 1 ;;
     *)            POSITIONAL+=("$1") ;;
@@ -158,7 +162,7 @@ fi
 echo ""
 echo "[Step 2] Downloading AnalysisResults files..."
 AR_BEFORE=$(count_files "${WORK_DIR}/AnalysisResults" "AnalysisResults")
-"${COMMON_DIR}/download_files.sh" "$LEDGER_FILE" "${WORK_DIR}/AnalysisResults" "AnalysisResults" "$PARALLEL_FILES" || [ $? -ne 130 ] || exit 130
+"${COMMON_DIR}/download_files.sh" "$LEDGER_FILE" "${WORK_DIR}/AnalysisResults" "AnalysisResults" "$PARALLEL_FILES" "${SLOW_OPTION[@]}" || [ $? -ne 130 ] || exit 130
 AR_AFTER=$(count_files "${WORK_DIR}/AnalysisResults" "AnalysisResults")
 MISSING=$(( LEDGER_ROWS - AR_AFTER ))
 

@@ -23,7 +23,7 @@ On the machine that stores the train (jarvis15), with the O2 environment loaded:
 ```
 
 Step 3 can be interrupted and run again: only the missing files are downloaded. It ends with a summary, whose `Status`
-is `COMPLETE` or `INCOMPLETE`. Run it inside `tmux` or `screen`, since a full train takes long.
+is `COMPLETE` or `INCOMPLETE`. If the files still missing were only too slow, add `--slow-download`. Run it inside `tmux` or `screen`, since a full train takes long.
 
 | File | You edit or call it? | What it is |
 |---|---|---|

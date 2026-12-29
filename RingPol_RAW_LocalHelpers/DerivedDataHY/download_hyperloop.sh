@@ -33,6 +33,7 @@
 # Options:
 #   -h, --help       Show usage
 #   -j, --jobs N     Files downloaded at once (default: see download_files.sh)
+#   --slow-download  No lower limit on the speed of a download (see download_files.sh)
 #   --purge          Delete the individual AnalysisResults files once all of them
 #                    are downloaded and merged (default: keep them)
 #
@@ -76,15 +77,17 @@ source "${COMMON_DIR}/download_helpers.sh"
 # Read arguments
 ###############################################################################
 usage() {
-  echo "Usage: $0 [-j N] [--purge] <TRAIN_RUN_ID> [REGISTRY]"
+  echo "Usage: $0 [-j N] [--slow-download] [--purge] <TRAIN_RUN_ID> [REGISTRY]"
   echo "Example: $0 634083"
   echo ""
   echo "  -j, --jobs N : files downloaded at once (default: see download_files.sh)"
+  echo "  --slow-download : no lower limit on the speed of a download"
   echo "  --purge      : delete the individual AnalysisResults files once all are merged"
   echo "  REGISTRY     : registry file (default: ${DEFAULT_REGISTRY})"
 }
 
 PARALLEL_FILES=""
+SLOW_OPTION=()
 PURGE_OPTION=()
 POSITIONAL=()
 
@@ -92,6 +95,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
     -j|--jobs) PARALLEL_FILES="$2"; shift ;;
+    --slow-download) SLOW_OPTION=(--slow-download) ;;
     --purge)   PURGE_OPTION=(--purge) ;;
     -*)        echo "Error: unknown option: $1"; usage; exit 1 ;;
     *)         POSITIONAL+=("$1") ;;
@@ -184,7 +188,7 @@ AR_BEFORE=$(count_files "${WORK_DIR}/AnalysisResults" "AnalysisResults")
 ###############################################################################
 echo ""
 echo "[Step 2] Downloading AO2D files..."
-"$DOWNLOAD_SCRIPT" "$LEDGER_FILE" "${WORK_DIR}/AO2Ds" "AO2D" "$PARALLEL_FILES" || [ $? -ne 130 ] || exit 130
+"$DOWNLOAD_SCRIPT" "$LEDGER_FILE" "${WORK_DIR}/AO2Ds" "AO2D" "$PARALLEL_FILES" "${SLOW_OPTION[@]}" || [ $? -ne 130 ] || exit 130
 
 ###############################################################################
 # Step 3: Download AnalysisResults files into AnalysisResults/
@@ -200,7 +204,7 @@ if [ -f "${WORK_DIR}/AnalysisResults_merged.root" ] && [ "$AR_MERGED_ROWS" = "$L
   AR_BEFORE=$LEDGER_ROWS
   AR_AFTER=$LEDGER_ROWS
 else
-  "$DOWNLOAD_SCRIPT" "$LEDGER_FILE" "${WORK_DIR}/AnalysisResults" "AnalysisResults" "$PARALLEL_FILES" || [ $? -ne 130 ] || exit 130
+  "$DOWNLOAD_SCRIPT" "$LEDGER_FILE" "${WORK_DIR}/AnalysisResults" "AnalysisResults" "$PARALLEL_FILES" "${SLOW_OPTION[@]}" || [ $? -ne 130 ] || exit 130
   AR_AFTER=$(count_files "${WORK_DIR}/AnalysisResults" "AnalysisResults")
 fi
 

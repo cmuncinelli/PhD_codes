@@ -496,6 +496,7 @@ train and the creation timestamp; subsequent runs skip already-initialized wagon
 | --- | --- |
 | `-h`, `--help` | Show usage |
 | `-j N`, `--jobs N` | Download `N` files at once instead of `PARALLEL_FILES` (set in `download_files.sh`) |
+| `--slow-download` | No lower limit on the speed of a download, for files on slow storage |
 | `--purge` | Delete the individual `AnalysisResults_*.root` files once all of them are downloaded and merged |
 
 Main entry point. Looks up the train run in the registry (default:
@@ -566,7 +567,7 @@ nothing says which grid files those are.
 ### [`download_files.sh`](../common/download_files.sh)
 
 ```bash
-../common/download_files.sh <LEDGER_FILE> <OUTPUT_DIR> <FILE_PREFIX> [PARALLEL_FILES]
+../common/download_files.sh <LEDGER_FILE> <OUTPUT_DIR> <FILE_PREFIX> [PARALLEL_FILES] [--slow-download]
 ```
 
 Called twice by the orchestrator -- once for AO2Ds and once for AnalysisResults.
@@ -580,7 +581,10 @@ recover a truncated file, which then merges without an error but with part of it
 gone. Whatever is in `.staging/` is partial, and is deleted on Ctrl+C and at the next start.
 
 **Slow or stuck transfers** are dropped when a file grows by less than `MIN_RATE` on
-average over `RATE_WINDOW` seconds. Files that failed are tried again after all the
+average over `RATE_WINDOW` seconds. The last few files may sit on a slow storage element, where
+no attempt will ever reach that rate, so the limit is lifted from the second pass on, once at most
+`SLOW_PASS_PERCENT` of the ledger is missing. `--slow-download` lifts it from the start. A transfer
+is then dropped only if nothing arrives for `STALL_WINDOW` seconds. Files that failed are tried again after all the
 others, since a storage element that is in trouble now is likely still in trouble a second
 later. The options of `alien_cp` do not do this job:
 
@@ -596,7 +600,9 @@ later. The options of `alien_cp` do not do this job:
 | `PARALLEL_FILES` | 4 | Files downloaded at once. The last lines of the output give the total rate, which tells whether more would help |
 | `MIN_RATE` | 500 kB/s | Slowest acceptable transfer |
 | `RATE_WINDOW` | 300 s | Time over which that rate is averaged |
-| `MAX_PASSES` | 3 | How many times the missing files are gone through |
+| `STALL_WINDOW` | 1800 s | Without that limit, how long a transfer may stay without any new data |
+| `MAX_PASSES` | 2 | How many times the missing files are gone through |
+| `SLOW_PASS_PERCENT` | 10% | From the second pass on, the limit is lifted if at most this share of the ledger is missing |
 | `MAX_FAILURES_IN_A_ROW` | 20 | Stop after this many: the grid token, the network or the disk is then the likely problem |
 | `MIN_FREE_GB` | 100 GB | Start no new download with less free disk space |
 
