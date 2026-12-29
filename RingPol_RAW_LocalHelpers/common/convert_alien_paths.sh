@@ -15,8 +15,13 @@
 #
 #     <WORK_DIR>/download_ledger.txt
 #
-#   The ledger has one row per grid subdirectory: its INDEX and its full path.
-#   Row N stands for both files of that subdirectory:
+#   With --flat, for trains that only produce AnalysisResults.root, the path itself
+#   (.../hy_XXXXXXX) goes to the ledger, if it holds that file. Its subdirectories
+#   (0001, 0002, ...) are the pieces that Hyperloop merged into it, and must not be
+#   added on top of it.
+#
+#   The ledger has one row per grid directory: its INDEX and its full path.
+#   Row N stands for the files of that directory:
 #
 #     <GRID_DIRECTORY>/AO2D.root            -> AO2Ds/AO2D_N.root
 #     <GRID_DIRECTORY>/AnalysisResults.root -> AnalysisResults/AnalysisResults_N.root
@@ -39,6 +44,7 @@
 #
 # Arguments:
 #   $1 : WORK_DIR -- absolute path to the per-wagon working directory
+#   $2 : --flat   -- (optional) the files are directly in the paths, see above
 #
 # Exit codes:
 #   0 : every path was listed
@@ -58,9 +64,10 @@ set -e
 # Read and validate WORK_DIR
 ###############################################################################
 WORK_DIR="$1"
+LAYOUT="$2"
 
-if [ -z "$WORK_DIR" ]; then
-  echo "Usage: $0 <WORK_DIR>"
+if [ -z "$WORK_DIR" ] || [[ -n "$LAYOUT" && "$LAYOUT" != "--flat" ]]; then
+  echo "Usage: $0 <WORK_DIR> [--flat]"
   exit 1
 fi
 
@@ -74,17 +81,19 @@ LEDGER_FILE="${WORK_DIR}/download_ledger.txt"
 
 if [ ! -f "$ALIEN_PATHS_FILE" ]; then
   echo "Error: alien_paths.txt not found in: ${WORK_DIR}"
-  echo "Fill in the file created by init_wagon_structure.sh before running."
+  echo "Create it with the AliEN paths of the train, copied from the Hyperloop interface."
   exit 1
 fi
 
-# Without a ledger, nothing says which grid file each AO2D on disk came from, so
+# Without a ledger, nothing says which grid file each file on disk came from, so
 # a new ledger could give their indices to other files
-if [ ! -f "$LEDGER_FILE" ] && [ -d "${WORK_DIR}/AO2Ds" ] \
-   && [ -n "$(find "${WORK_DIR}/AO2Ds" -maxdepth 1 -name 'AO2D_*.root' -print -quit)" ]; then
-  echo "Error: ${WORK_DIR}/AO2Ds holds files, but there is no download_ledger.txt."
+FILES_DIR="AO2Ds"
+[ "$LAYOUT" = "--flat" ] && FILES_DIR="AnalysisResults"
+if [ ! -f "$LEDGER_FILE" ] && [ -d "${WORK_DIR}/${FILES_DIR}" ] \
+   && [ -n "$(find "${WORK_DIR}/${FILES_DIR}" -maxdepth 1 -name '*_*.root' -print -quit)" ]; then
+  echo "Error: ${WORK_DIR}/${FILES_DIR} holds files, but there is no download_ledger.txt."
   echo "This wagon was downloaded before the ledger existed. Use a new wagon folder,"
-  echo "or empty AO2Ds/ to download it again from scratch."
+  echo "or empty ${FILES_DIR}/ to download it again from scratch."
   exit 1
 fi
 
@@ -108,52 +117,88 @@ if [ -z "$PATHS" ]; then
   exit 1
 fi
 
+# The header line also keeps the ledger non-empty, which the NR == FNR tests below need to tell their two inputs apart
+if [ ! -f "$LEDGER_FILE" ]; then
+  echo "# INDEX  GRID_DIRECTORY   (rows are only ever appended: do not edit or reorder)" > "$LEDGER_FILE"
+fi
+
 ###############################################################################
-# Main loop: alien_ls each provided directory
+# alien_ls each provided directory
 #
 # Expected structure (one level deep, confirmed by user):
 #   <ALIEN_DIR>/001/AO2D.root
 #   <ALIEN_DIR>/001/AnalysisResults.root
 #   <ALIEN_DIR>/002/AO2D.root
 #   ...
+#
+# Expected structure with --flat:
+#   <ALIEN_DIR>/AnalysisResults.root
+#   <ALIEN_DIR>/0001/            <- already inside the file above
+#   ...
 ###############################################################################
+PARALLEL_LISTINGS=8 # With --flat. alien_ls takes a second or so per path, and there can be more than a thousand
+MAX_PRINTED=10      # Paths that could not be listed, with --flat
+
 TOTAL_PATHS=0
 UNLISTED_PATHS=0
 GRID_DIRS_FOUND=$(mktemp)
 trap 'rm -f "$GRID_DIRS_FOUND"' EXIT
 
-while IFS= read -r ALIEN_DIR; do
+list_subdirectories() {
+  while IFS= read -r ALIEN_DIR; do
 
-  (( TOTAL_PATHS += 1 ))
+    (( TOTAL_PATHS += 1 ))
 
-  # The exit code of alien_ls is not used: some O2 environments return non-zero
-  # even on a successful listing. A path counts as listed when it gives at least
-  # one numeric subdirectory. Other entries, such as "aod_collection.xml", are
-  # not output folders.
-  LISTING=$(alien_ls "$ALIEN_DIR" < /dev/null 2>&1) || true
-  SUBDIRS=$(echo "$LISTING" | sed 's/\/$//' | grep -E '^[0-9]+$' || true)
+    # The exit code of alien_ls is not used: some O2 environments return non-zero
+    # even on a successful listing. A path counts as listed when it gives at least
+    # one numeric subdirectory. Other entries, such as "aod_collection.xml", are
+    # not output folders.
+    LISTING=$(alien_ls "$ALIEN_DIR" < /dev/null 2>&1) || true
+    SUBDIRS=$(echo "$LISTING" | sed 's/\/$//' | grep -E '^[0-9]+$' || true)
 
-  if [ -z "$SUBDIRS" ]; then
-    echo "  Warning: no subdirectories listed for ${ALIEN_DIR}. alien_ls said:"
-    echo "    ${LISTING:-(nothing)}"
-    (( UNLISTED_PATHS += 1 ))
-    continue
+    if [ -z "$SUBDIRS" ]; then
+      echo "  Warning: no subdirectories listed for ${ALIEN_DIR}. alien_ls said:"
+      echo "    ${LISTING:-(nothing)}"
+      (( UNLISTED_PATHS += 1 ))
+      continue
+    fi
+
+    echo "$SUBDIRS" | sed "s|^|${ALIEN_DIR}/|" >> "$GRID_DIRS_FOUND"
+
+  done <<< "$PATHS"
+}
+
+# Prints the path if AnalysisResults.root is directly in it
+check_flat_path() {
+  if alien_ls "$1" < /dev/null 2>/dev/null | grep -x "AnalysisResults.root" > /dev/null; then echo "$1"; fi
+}
+
+# Only the paths that are not in the ledger yet: the others cannot give anything new
+list_flat_paths() {
+  local NEW_PATHS LISTED
+  NEW_PATHS=$(awk 'NR == FNR { known[$2] = 1; next } !($1 in known) { known[$1] = 1; print $1 }' "$LEDGER_FILE" <(echo "$PATHS"))
+  TOTAL_PATHS=$(echo "$PATHS" | sort -u | wc -l)
+  [ -n "$NEW_PATHS" ] || return 0
+
+  echo "  Listing $(echo "$NEW_PATHS" | wc -l) new path(s), ${PARALLEL_LISTINGS} at a time..."
+  export -f check_flat_path
+  LISTED=$(echo "$NEW_PATHS" | xargs -P "$PARALLEL_LISTINGS" -I{} bash -c 'check_flat_path "$1"' _ {})
+
+  # The listings end in any order: back to the order of alien_paths.txt
+  echo "$NEW_PATHS" | grep -xF -f <(echo "$LISTED") >> "$GRID_DIRS_FOUND" || true
+  UNLISTED_PATHS=$(( $(echo "$NEW_PATHS" | wc -l) - $(wc -l < "$GRID_DIRS_FOUND") ))
+  if [ "$UNLISTED_PATHS" -gt 0 ]; then
+    echo "  Warning: no AnalysisResults.root seen in ${UNLISTED_PATHS} path(s):"
+    echo "$NEW_PATHS" | grep -vxF -f "$GRID_DIRS_FOUND" | head -n "$MAX_PRINTED" | sed 's/^/    /'
+    [ "$UNLISTED_PATHS" -le "$MAX_PRINTED" ] || echo "    ..."
   fi
+}
 
-  echo "$SUBDIRS" | sed "s|^|${ALIEN_DIR}/|" >> "$GRID_DIRS_FOUND"
-
-done <<< "$PATHS"
+if [ "$LAYOUT" = "--flat" ]; then list_flat_paths; else list_subdirectories; fi
 
 ###############################################################################
-# Append the new subdirectories to the ledger
-#
-# The header line also keeps the ledger non-empty, which the NR == FNR test
-# below needs to tell the two files apart.
+# Append the new directories to the ledger
 ###############################################################################
-if [ ! -f "$LEDGER_FILE" ]; then
-  echo "# INDEX  GRID_DIRECTORY   (rows are only ever appended: do not edit or reorder)" > "$LEDGER_FILE"
-fi
-
 ROWS_BEFORE=$(grep -vc '^#' "$LEDGER_FILE" || true)
 
 NEW_ROWS=$(awk '

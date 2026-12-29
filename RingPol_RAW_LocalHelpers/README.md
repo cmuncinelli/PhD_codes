@@ -28,6 +28,8 @@ canvases.
 |---|---|
 | [`Local_framework/`](Local_framework) | Running the O2 DPL workflow locally on raw AODs: download helpers, path generators, multi-threaded execution scripts. |
 | [`DerivedDataHY/`](DerivedDataHY) | Downloading and analyzing Hyperloop-produced derived data. Holds the train registry and the coordinator script. See its [own README](DerivedDataHY/README.md). |
+| [`ConsumerResultsHY/`](ConsumerResultsHY) | Downloading and post-processing the output of consumers that already ran on Hyperloop. See its [own README](ConsumerResultsHY/README.md). |
+| [`common/`](common) | What the scripts of the two folders above share: the registry reader and the grid download scripts. |
 | [`JsonExamples/`](JsonExamples) | Example DPL workflow configs (`.json`): both-hyperon, $\Lambda$-only, $\bar\Lambda$-only, and full QA with permissive $p_{\rm T}$ cuts. |
 
 The C++ macros live at the top level of this folder. All but one are driven by
@@ -87,7 +89,7 @@ Every per-config macro takes the same two arguments, in essence:
 
 The output directory is explicit, not inferred from the input path, and is created recursively if absent. The output filename is derived from the input basename by substituting the prefix, e.g. `ConsumerResults_BothHyperons.root` becomes `ErrorPropagation_BothHyperons.root`.
 
-The two per-wagon macros differ: `auxiliarySummaryPlots.exe` takes `<consumerDir> [mcRefDir] [ppRefDir] [toyModelPath] [doIndividualComparisons] [sigExtractDir] [massWindowSigma]`, and `zvtxBitForensics.exe` takes a manifest and an output file (see its [appendix](#appendix----ao2d-bit-forensics-in-detail)).
+The two per-wagon macros differ: `auxiliarySummaryPlots.exe` takes `<consumerDir> [mcRefDir] [ppRefDir] [toyModelPath] [doIndividualComparisons] [sigExtractDir] [massWindowSigma] [system] [ooRefDir] [subsampleDir] [subsampleLabel] [fullLabel]`, and `zvtxBitForensics.exe` takes a manifest and an output file (see its [appendix](#appendix----ao2d-bit-forensics-in-detail)).
 
 ## The consumer layout
 
@@ -1846,6 +1848,54 @@ They are first order, with the full derivative of the exact inversion.
 
 Each corrections folder also holds `SpeciesCombination/`, with $\tfrac12(P_\Lambda+P_{\bar\Lambda})$ and $\tfrac12(P_\Lambda-P_{\bar\Lambda})$ per proxy and pair, for every ring definition. A topological fake has the same unitless acceptance moment for both species, so it changes sign with $\alpha$, while a vorticity ring does not. The average therefore suppresses such fakes, to $0.6\%$ given $\lvert\alpha_\Lambda\rvert\neq\lvert\alpha_{\bar\Lambda}\rvert$, and the half-difference contains them with no vorticity signal (`LongitudinalRing.tex`, Prop. 6.2). Charge-driven fakes and a polarization from the magnetic field do not cancel; they land in the half-difference. The two species are disjoint samples, so their errors add in quadrature.
 
+### Which wagon fills which column
+
+`ProofOfConcept/` (with `StreamlinedStory/` and `EQD/`), `TemplateCorrection/` and `SineFitCorrection/` set two systems side
+by side: OO, centrality-selected, and pp, minimum bias. The wagon fills the column of its own system, given by the `SYSTEM`
+column of the registry, and the reference fills the other one:
+
+| Wagon | OO column | pp column |
+|---|---|---|
+| OO | the wagon | `PP_REF_DIR` |
+| pp | `OO_REF_DIR` | the wagon |
+| PbPb | the wagon, named PbPb in labels, folders and canvases | `PP_REF_DIR` |
+
+Everything else in the file is about the wagon itself, whatever its system, with the references drawn on top. There, its
+curves are called `Data` in an OO wagon, and `pp Data` or `PbPb Data` in the others, and a pp wagon has the OO reference on
+top (`OO Data`) instead of the pp one. The labels are part of many canvas names, so OO wagons keep the plain `Data`.
+
+### `SubsampleComparison/` and `StatisticsQA/` -- did the result survive the full statistics?
+
+The pp 2026 data were first analysed on a medium sample (LHC26ac, `PP_SUBSAMPLE_DIR`), and then in full (`PP_REF_DIR`). The
+medium sample is **contained** in the full one, about 1/30 of it, so the two are not independent measurements.
+
+`TemplateCorrection/NoSubtraction/<Species>/<Proxy>/StatisticsQA/` repeats the canvases of the folder above it that have a pp
+column (OO against pp, and pp alone), with the medium sample's data and baseline there too, as green diamonds. The order is
+always full data, medium data, full baseline, medium baseline. The final canvases themselves do not change. It is in the summary of every wagon whose pp column is `PP_REF_DIR`.
+
+`SubsampleComparison/` is in the summary of the full pp wagon only, and sets the two samples side by side:
+
+| Canvas | What |
+|---|---|
+| `Canvas_1_Estimates_<Proxy>` | per species, the three estimates of `EQD/` and the even part of the data's own sine $p_0$ with nothing subtracted: medium open, full filled |
+| `Canvas_2_EstimatesCombined_<Proxy>` | the same, the two species combined |
+| `Canvas_3_Levels_<Proxy>` | the integrated levels behind them: Data and Mix. Jet, InPeak and OutOfPeak |
+| `Rz/` | the same three for $R_z$, which has no sine fits |
+| `Overlays/<Species>/<Group>/` | every 1D observable of the summary's table, with the $\chi^2$ of the difference |
+
+The strip under each plot is the difference (medium $-$ full) over its own error. For data, with $\sigma_m$ and $\sigma_f$ the
+errors of the two means, the shared candidates give ${\rm Cov}=\sigma_f^2$, so
+
+$${\rm Var}(m-f)=\sigma_m^2-\sigma_f^2,$$
+
+where quadrature would say $\sigma_m^2+\sigma_f^2$ (`PocMeanMinusSubsetMean`, with each sample's own spread). The mixed events
+stay in quadrature: the $\Lambda$s are shared, but each run borrowed its own jets, and two rings of one $\Lambda$ around unrelated
+jets are nearly uncorrelated. Data $-$ Mix. Jet then has one part of each kind. The sine columns use the PDG-scaled errors of
+the points above. At 1/30 all this moves the errors by about 3% at most, but it is exact for any fraction.
+
+Two caveats. The full sample leaves out a few files (`excluded_files.txt`), so that some of the medium's candidates may be
+missing from it. And the strips of one canvas are not independent of each other: the estimates share their $\Lambda$s.
+
 ### `ProofOfConcept/` -- the mass peak against three controls
 
 The simplest question the analysis can ask: is there more ring in the $\Lambda$ mass peak than in the three places where none should be?
@@ -2785,7 +2835,7 @@ canvas that would only repeat another, and empty bins inside a curve, which show
 
 ### Reference paths
 
-`MC_REF_DIR`, `PP_REF_DIR` and `TOY_MODEL_PATH` are **hardcoded at the top of
+`MC_REF_DIR`, `PP_REF_DIR`, `PP_SUBSAMPLE_DIR`, `OO_REF_DIR` and `TOY_MODEL_PATH` are **hardcoded at the top of
 `run_all_wagons.sh`**, not discovered. Update them there if the local storage layout changes. Set any of them to `""` to drop that overlay.
 
 ---

@@ -267,6 +267,11 @@ const std::string SIG_EXTRACT_RING_DIR = "Ring/";
 // The consumer's three proxy folders, in the order every per-proxy loop and axis of this macro uses.
 const std::vector<std::string> PROXIES = {"LeadP", "LeadJet", "SubJet"};
 
+// The two systems that ProofOfConcept/ (StreamlinedStory/ and EQD/ included), TemplateCorrection/ and SineFitCorrection/ set
+// side by side, as their labels, folders and canvas names call them: the centrality-selected one, and pp (minimum bias).
+// auxiliarySummaryPlots() sets the first one, once, from the system of the wagon.
+std::string STORY_SYSTEM[2] = {"OO", "pp"};
+
 // Toy Model scenario to compare against. The toy books a 2 x 4 x 3 grid of
 // {WithEtaGate, WithoutEtaGate} x {NoCuts, pTCutOnly, DCACutOnly, BothCuts} x {EtaPos, EtaNeg, All}.
 // WithEtaGate/BothCuts is the internally consistent one (the toy's own header notes that
@@ -806,14 +811,18 @@ enum LowerPadMode {
     kNoLowerPad,
     kDifference, // Data - Variation, errors added in quadrature
     kPull,       // (Data - Variation) / sqrt(sigmaData^2 + sigmaVar^2)
-    kSelfPull    // Each curve divided by its OWN error, for canvases that already show a difference
+    kSelfPull,   // Each curve divided by its OWN error, for canvases that already show a difference
+    kSubsetPull  // (Variation - Data) / sigma, for a variation whose candidates are a part of the data's (SubsampleComparison/)
 };
+
+/// @brief True for the modes in units of sigma, which share their y range and their bands.
+bool IsPullMode(LowerPadMode mode) { return mode == kPull || mode == kSelfPull || mode == kSubsetPull; }
 
 /// @brief Canvas-name suffix identifying a lower-pad variant. Empty for kNoLowerPad.
 std::string LowerPadSuffix(LowerPadMode mode) {
     if (mode == kDifference) return "_Diff";
     if (mode == kPull) return "_Pull";
-    if (mode == kSelfPull) return "_Pull";
+    if (mode == kSelfPull || mode == kSubsetPull) return "_Pull";
     return "";
 }
 
@@ -822,8 +831,13 @@ std::string LowerPadYTitle(LowerPadMode mode) {
     if (mode == kDifference) return "D - V";
     if (mode == kPull) return "(D-V)/#sigma";
     if (mode == kSelfPull) return "value/#sigma";
+    if (mode == kSubsetPull) return "Difference/#sigma";
     return "";
 }
+
+/// @brief (<y>_sub - <y>_full)/sigma in one bin, where the candidates of sub are a part of those of full. False without
+///        both means. Defined with the rest of SubsampleComparison/, once the candidate moments exist.
+bool SubsetPull(TH1* pFull, TH1* pSub, int bin, double& pull);
 
 /**
  * @brief Builds the lower-pad curve for one variation against the data.
@@ -884,6 +898,13 @@ TH1D* MakeLowerPadHist(TH1* pData, TH1* pVar, LowerPadMode mode, const std::stri
             double comb = h->GetBinError(i);
             h->SetBinContent(i, (comb > 1e-12) ? diff / comb : 0.0);
             h->SetBinError(i, 0.0);
+        }
+    }
+    if (mode == kSubsetPull) {
+        for (int i = 1; i <= h->GetNbinsX(); ++i) {
+            double pull = 0.;
+            h->SetBinContent(i, SubsetPull(pData, pVar, i, pull) ? pull : 0.);
+            h->SetBinError(i, 0.);
         }
     }
     return h;
@@ -1451,7 +1472,7 @@ void DrawComparisonCanvas(const std::vector<ProfileBundle>& inputBundles,
         // pull, where the interesting question is only "how many sigma", and where a single wild bin
         // would otherwise compress everything else into a flat line.
         double lowMin = 0.0, lowMax = 0.0;
-        if (lowerPad == kPull || lowerPad == kSelfPull) {
+        if (IsPullMode(lowerPad)) {
             lowMin = -4.0;
             lowMax = 4.0;
             for (const auto& lb : lowerBundles) { // Widen (never shrink) if points genuinely run off scale
@@ -1506,7 +1527,7 @@ void DrawComparisonCanvas(const std::vector<ProfileBundle>& inputBundles,
         // the hatch lines are transparent, so every point stays visible whatever the paint order ends up
         // being. Alpha was tried first and abandoned, since ROOT's transparency is ignored by several
         // canvas backends.
-        if (lowerPad == kPull || lowerPad == kSelfPull) {
+        if (IsPullMode(lowerPad)) {
             TBox* band2 = new TBox(xMin, std::max(-2.0, lowMin), xMax, std::min(2.0, lowMax));
             band2->SetFillColor(kYellow - 3);
             band2->SetFillStyle(3005); // Coarse diagonal hatching, +/- 2 sigma
@@ -1529,7 +1550,7 @@ void DrawComparisonCanvas(const std::vector<ProfileBundle>& inputBundles,
         // Same point-graph treatment as the upper pad, and crucially the SAME offset index, so a
         // curve sits at the same x in both panels and the eye can track it between them.
         for (size_t k = 0; k < lowerBundles.size(); ++k) {
-            const bool isPull = (lowerPad == kPull || lowerPad == kSelfPull);
+            const bool isPull = IsPullMode(lowerPad);
             TGraphAsymmErrors* gLow = MakeOffsetPointGraph(
                 lowerBundles[k].profile, static_cast<int>(lowerUpperIdx[k]), nCurves, spread,
                 canvasName + Form("_glow%zu", k));
@@ -6456,6 +6477,10 @@ struct PocPanel {
     // the last step (EQD/), so its points do not move when the next step adds its own
     std::vector<ValErr> frameVals = {};
     PocPanelLook look = {};
+    // One value per column for the strip, in place of every value over its own error: a difference between the values of
+    // the column, say. Empty: the default strip
+    std::vector<ValErr> stripVals = {};
+    std::string stripTitle = "value/#sigma";
 };
 
 /**
@@ -6597,8 +6622,10 @@ void DrawPocPanels(const std::vector<PocPanel>& panels, const std::string& name,
                 hasOf[ip] = true;
                 yLo = std::min(yLo, v.first - v.second);
                 yHi = std::max(yHi, v.first + v.second);
-                if (v.second > 0.) { pLo = std::min(pLo, v.first / v.second); pHi = std::max(pHi, v.first / v.second); }
+                if (v.second > 0. && pn.stripVals.empty()) { pLo = std::min(pLo, v.first / v.second); pHi = std::max(pHi, v.first / v.second); }
             }
+        for (const auto& v : pn.stripVals)
+            if (v.second > 0.) { pLo = std::min(pLo, v.first / v.second); pHi = std::max(pHi, v.first / v.second); }
         if (!(yHi >= yLo)) { yLo = -1.; yHi = 1.; }
         double margin = 0.1 * (yHi - yLo);
         if (margin < 1e-12) margin = (std::abs(yHi) > 1e-12) ? 0.1 * std::abs(yHi) : 0.05;
@@ -6772,7 +6799,7 @@ void DrawPocPanels(const std::vector<PocPanel>& panels, const std::string& name,
 
         // value/sigma strip, with the column labels
         lo->cd();
-        TH1D* lowFrame = new TH1D(Form("%s_lowframe%d", name.c_str(), ip), ";;value/#sigma", n, 0, n);
+        TH1D* lowFrame = new TH1D(Form("%s_lowframe%d", name.c_str(), ip), (";;" + pn.stripTitle).c_str(), n, 0, n);
         lowFrame->SetDirectory(nullptr);
         lowFrame->SetStats(0);
         for (int i = 0; i < n; ++i) lowFrame->GetXaxis()->SetBinLabel(i + 1, pn.labels[i].c_str());
@@ -6799,7 +6826,16 @@ void DrawPocPanels(const std::vector<PocPanel>& panels, const std::string& name,
         zeroLow->SetBit(kCanDelete);
         zeroLow->Draw();
         if (pn.columnSeparators) drawSeparators(n, pullLoOf[ip], pullHiOf[ip]);
-        for (int j = 0; j < nV; ++j) {
+        for (size_t i = 0; i < pn.stripVals.size(); ++i) {
+            if (pn.stripVals[i].second <= 0.) continue;
+            TGraph* g = new TGraph(1);
+            g->SetPoint(0, i + 0.5, pn.stripVals[i].first / pn.stripVals[i].second);
+            g->SetMarkerStyle(20);
+            g->SetMarkerSize(1.5);
+            g->SetBit(kCanDelete);
+            g->Draw("P");
+        }
+        for (int j = 0; j < nV && pn.stripVals.empty(); ++j) {
             if (pn.vals[j].second <= 0.) continue;
             TGraphAsymmErrors* g = new TGraphAsymmErrors(1);
             g->SetPoint(0, xOf[j], pn.vals[j].first / pn.vals[j].second); // Same offset as in the value pad
@@ -7439,28 +7475,28 @@ void DrawPocRedux(TDirectory* fileRoot, const std::string& rootPath, const std::
         if (!d.valid) continue;
         if (!fitsOnly) {
             DrawPocPanels({levelPanel(d, 0), levelPanel(d, 1)}, "Canvas_IntegratedLevels_" + d.proxy,
-                          d.head + ": integrated " + sym + ", OO against pp", fileRoot, dir, true);
+                          d.head + ": integrated " + sym + ", " + STORY_SYSTEM[0] + " against pp", fileRoot, dir, true);
             DrawPocPanels({estimatePanel(d, 0, 0), estimatePanel(d, 1, 0)}, "Canvas_IntegratedEstimatesR_" + d.proxy,
-                          d.head + ": integrated estimates (R units), OO against pp", fileRoot, dir, true);
+                          d.head + ": integrated estimates (R units), " + STORY_SYSTEM[0] + " against pp", fileRoot, dir, true);
             DrawPocPanels({estimatePanel(d, 0, 1), estimatePanel(d, 1, 1)}, "Canvas_IntegratedEstimatesP_" + d.proxy,
-                          d.head + ": integrated estimates of P_{R}, diluted by f_{S}, OO against pp", fileRoot, dir, true);
+                          d.head + ": integrated estimates of P_{R}, diluted by f_{S}, " + STORY_SYSTEM[0] + " against pp", fileRoot, dir, true);
         }
         DrawPocPanels({fitLevelPanel(d, 0, 0), fitLevelPanel(d, 0, 1)}, "Canvas_FitLevels_" + d.proxy,
-                      d.head + ": fitted offsets p_{0}, OO against pp", fileRoot, dir, true);
+                      d.head + ": fitted offsets p_{0}, " + STORY_SYSTEM[0] + " against pp", fileRoot, dir, true);
         DrawPocPanels({fitEstimatePanel(d, 0, 0, 0), fitEstimatePanel(d, 0, 1, 0)}, "Canvas_FitEstimatesR_" + d.proxy,
-                      d.head + ": #Deltap_{0} (R units), OO against pp", fileRoot, dir, true);
+                      d.head + ": #Deltap_{0} (R units), " + STORY_SYSTEM[0] + " against pp", fileRoot, dir, true);
         DrawPocPanels({fitEstimatePanel(d, 0, 0, 1), fitEstimatePanel(d, 0, 1, 1)}, "Canvas_FitEstimatesP_" + d.proxy,
-                      d.head + ": #Deltap_{0} as P_{R}, diluted by f_{S}, OO against pp", fileRoot, dir, true);
+                      d.head + ": #Deltap_{0} as P_{R}, diluted by f_{S}, " + STORY_SYSTEM[0] + " against pp", fileRoot, dir, true);
     }
     for (const auto& d : data) {
         if (!d.valid) continue;
         const std::string symDir = dir + "/SymmetrizationQA";
         DrawPocPanels({fitLevelPanel(d, 1, 0), fitLevelPanel(d, 1, 1)}, "Canvas_FitLevels_" + d.proxy,
-                      d.head + ": fitted offsets p_{0}, OO against pp" + symTag, fileRoot, symDir, true);
+                      d.head + ": fitted offsets p_{0}, " + STORY_SYSTEM[0] + " against pp" + symTag, fileRoot, symDir, true);
         DrawPocPanels({fitEstimatePanel(d, 1, 0, 0), fitEstimatePanel(d, 1, 1, 0)}, "Canvas_FitEstimatesR_" + d.proxy,
-                      d.head + ": #Deltap_{0} (R units), OO against pp" + symTag, fileRoot, symDir, true);
+                      d.head + ": #Deltap_{0} (R units), " + STORY_SYSTEM[0] + " against pp" + symTag, fileRoot, symDir, true);
         DrawPocPanels({fitEstimatePanel(d, 1, 0, 1), fitEstimatePanel(d, 1, 1, 1)}, "Canvas_FitEstimatesP_" + d.proxy,
-                      d.head + ": #Deltap_{0} as P_{R}, diluted by f_{S}, OO against pp" + symTag, fileRoot, symDir, true);
+                      d.head + ": #Deltap_{0} as P_{R}, diluted by f_{S}, " + STORY_SYSTEM[0] + " against pp" + symTag, fileRoot, symDir, true);
     }
     for (int which = 0; which < 2; ++which)
         for (const auto& d : data) {
@@ -7468,9 +7504,9 @@ void DrawPocRedux(TDirectory* fileRoot, const std::string& rootPath, const std::
             const std::string pureDir = dir + "/PurityCorrected" + (which ? "/SymmetrizationQA" : "");
             if (!which && !fitsOnly)
                 DrawPocPanels({estimatePanel(d, 0, 2), estimatePanel(d, 1, 2)}, "Canvas_IntegratedEstimatesP_" + d.proxy,
-                              d.head + ": integrated estimates of P_{S} (purity-corrected), OO against pp", fileRoot, pureDir, true);
+                              d.head + ": integrated estimates of P_{S} (purity-corrected), " + STORY_SYSTEM[0] + " against pp", fileRoot, pureDir, true);
             DrawPocPanels({fitEstimatePanel(d, which, 0, 2), fitEstimatePanel(d, which, 1, 2)}, "Canvas_FitEstimatesP_" + d.proxy,
-                          d.head + ": #Deltap_{0} as P_{S} (purity-corrected), OO against pp" + (which ? symTag : ""),
+                          d.head + ": #Deltap_{0} as P_{S} (purity-corrected), " + STORY_SYSTEM[0] + " against pp" + (which ? symTag : ""),
                           fileRoot, pureDir, true);
         }
 }
@@ -7828,8 +7864,6 @@ void DrawProofOfConcept(FileCache& cache, TDirectory* fileRoot, const std::strin
 // folder and the every-bin constants in NonSymmetrizedQA/; a combination has no chi2/ndf, so the _PDG canvases lose their
 // quality panels, and C_1 stays empty. EQD/'s sine column is plot 4's combined value.
 
-/// @brief The two systems as the story names them: the centrality-selected heavy-ion data, and the pp reference.
-const std::string STORY_SYSTEM[2] = {"OO", "pp"};
 /// @brief The story's name for the mixed-event proxies (the rest of the macro still calls them "MixedEv Jet").
 const std::string STORY_MIXED_LABEL = "Mix. Jet";
 /// @brief The story's name for the random proxy directions, the control of RandomJet/ (elsewhere "Rand Jet").
@@ -9757,10 +9791,10 @@ void DrawEqd(TDirectory* fileRoot, const std::string& dirPath, const PocCell& ce
             return pn;
         };
         DrawPocPanels({summaryPanel(estimate, false, cell.proxy + ", " + StorySystemText(0), yTitle)},
-                      "Canvas_" + std::to_string(first + 2) + summaryName + "OO",
+                      "Canvas_" + std::to_string(first + 2) + summaryName + STORY_SYSTEM[0],
                       cell.head + ": " + estimatesText + ", " + STORY_SYSTEM[0], fileRoot, estDir, false, true);
         DrawPocPanels({summaryPanel(estimate, true, cell.proxy + ", " + bothSystems, yTitle)},
-                      "Canvas_" + std::to_string(first + 3) + summaryName + "OOAndPp",
+                      "Canvas_" + std::to_string(first + 3) + summaryName + STORY_SYSTEM[0] + "AndPp",
                       cell.head + ": " + estimatesText + ", " + STORY_SYSTEM[0] + " and " + STORY_SYSTEM[1], fileRoot, estDir,
                       false, true);
 
@@ -9774,7 +9808,7 @@ void DrawEqd(TDirectory* fileRoot, const std::string& dirPath, const PocCell& ce
         qa.note = "QA: each system over its data's peak purity (bin counting)\nf_{S}(" + STORY_SYSTEM[0] + ") = " +
                   purityText(integrated.purity[0]) + ", f_{S}(" + STORY_SYSTEM[1] + ") = " + purityText(integrated.purity[1]) +
                   (sineNote.empty() ? "" : "\n" + sineNote);
-        DrawPocPanels({qa}, "Canvas_" + std::to_string(first + 3) + summaryName + "OOAndPp",
+        DrawPocPanels({qa}, "Canvas_" + std::to_string(first + 3) + summaryName + STORY_SYSTEM[0] + "AndPp",
                       cell.head + ": QA, " + estimatesText + " over the peak purity", fileRoot, estDir + "/PurityCorrectedQA",
                       false, true);
     }
@@ -9815,7 +9849,7 @@ void DrawEqd(TDirectory* fileRoot, const std::string& dirPath, const PocCell& ce
     vs.fitKeyToText = true;
     vs.look = slideLook;
     vs.look.keyRows = 4;
-    DrawPocPanels({vs}, "Canvas_" + std::to_string(first + 4) + "_SummaryRVs" + token + "_OOAndPp",
+    DrawPocPanels({vs}, "Canvas_" + std::to_string(first + 4) + "_SummaryRVs" + token + "_" + STORY_SYSTEM[0] + "AndPp",
                   cell.head + ": R and " + cell.ringSym + ", each over its in-peak response", fileRoot, dirPath, false, true);
 }
 
@@ -9898,7 +9932,7 @@ void DrawStreamlinedStory(FileCache& cache, TDirectory* fileRoot, const std::str
                     } else {
                         ppKeyFound = StoryMassKeyOf(cache, keyCell.ppFile, proxy, ss.massWindowSigma, ppKey);
                         if (ppKeyFound && (ppKey.peak != key.peak || ppKey.sideband != key.sideband))
-                            WarnSkip("StreamlinedStory keys", "pp ran with other mass windows than OO: the shared canvases name OO's",
+                            WarnSkip("StreamlinedStory keys", "pp ran with other mass windows than " + STORY_SYSTEM[0] + ": the shared canvases name " + STORY_SYSTEM[0] + "'s",
                                      dirPath);
                     }
                 }
@@ -13685,8 +13719,8 @@ void DrawTemplateAbsolutePhiTest(FileCache& cache, TDirectory* fileRoot, const s
         }
 
     // The targets: the bare nominal file's data only
-    const std::string where = "OO/" + fam.familyName + "/" + proxy + "/AbsolutePhi" + std::to_string(nAbsolute);
-    const std::string head = fam.familyName + ", " + proxy + ", OO (no centrality selection)";
+    const std::string where = STORY_SYSTEM[0] + "/" + fam.familyName + "/" + proxy + "/AbsolutePhi" + std::to_string(nAbsolute);
+    const std::string head = fam.familyName + ", " + proxy + ", " + STORY_SYSTEM[0] + " (no centrality selection)";
     TemplateCellTargets tg;
     if (!BuildTemplateTargets(cache, {nominalFile, "", "", "", ""}, proxy, nomLambda, nomPair, where, head, ts, tg)) return;
     std::vector<std::array<ValErr, kTplNRegions>> absShifts, nomShifts;
@@ -13754,8 +13788,8 @@ void DrawTemplateZVtxTest(FileCache& cache, TDirectory* fileRoot, const std::str
                  refinementFile);
         return;
     }
-    const std::string where = "OO/" + fam.familyName + "/" + proxy + "/ZVtx" + std::to_string(nZ);
-    const std::string head = fam.familyName + ", " + proxy + ", OO (no centrality selection), " + std::to_string(nZ) + " PVz bins";
+    const std::string where = STORY_SYSTEM[0] + "/" + fam.familyName + "/" + proxy + "/ZVtx" + std::to_string(nZ);
+    const std::string head = fam.familyName + ", " + proxy + ", " + STORY_SYSTEM[0] + " (no centrality selection), " + std::to_string(nZ) + " PVz bins";
     TemplateCellTargets tg;
     if (!BuildTemplateTargets(cache, {refinementFile, "", "", "", ""}, proxy, lambda, pair, where, head, ts, tg)) return;
     DrawTemplateCellRefinement(fileRoot, lambda, pair, tg, where, head, ts);
@@ -14080,6 +14114,10 @@ void TemplateRingZOf(FileCache& cache, const std::string& file, const std::strin
 //                                       and 2 for the even part of p0)
 //   with n = 1 for MixedJet and 5 for Template. Mix. Jet removes the event class's share alone (note 29, tab. keeps), so
 //   its set bounds that share; the template's set bounds all three.
+//   StatisticsQA/, where the pp data hold a part that was also analysed on its own (TemplateSubsample): the same plots n,
+//   n+1 and n+3, with that part's data and baseline in the pp columns too, as diamonds in a colour of their own. In every
+//   plot the order is the full data, the part's data, the full baseline, the part's baseline. Did the result survive the
+//   full statistics? The two are not independent samples: SubsampleComparison/ has the errors of their differences.
 
 /// @brief The gradation's columns, in order: each removes one more share of the even fake (see the block comment above).
 enum TemplateGradationColumn { kGradData, kGradRandom, kGradMixed, kGradRotated, kGradRotatedAnalytic, kGradTemplate, kGradN };
@@ -14109,6 +14147,13 @@ struct TemplateGradation {
         std::fill_n(mixed, kTplNRegions, kPocMissing);
     }
 };
+
+/// @brief A part of the pp data analysed on its own, for the pp columns of NoSubtraction/: where its files are, and its name
+///        on the plots. An empty directory: none.
+struct TemplateSubsample { std::string dir, label; };
+
+/// @brief The key of that part among the gradations, whose systems are 0 (OO) and 1 (pp).
+constexpr int kTemplatePart = 2;
 
 /// @brief The gradations of OO and pp, [system]; nullptr where that system was not computed.
 using TemplateSystems = std::array<const TemplateGradation*, 2>;
@@ -14233,14 +14278,14 @@ void DrawTemplateGradation(const TemplateSystems& systems, const std::string& ti
     for (bool resampled : {false, true}) {
         const std::string twin = resampled ? StoryTwinSuffix() : "";
         DrawPocPanels({TemplateGradationPanel(systems, kTplPeak, resampled, false, titleHead + ", " + StorySystemText(0) + ", " + peak, ts)},
-                      "Canvas_1_Gradation_OO" + twin, stepByStep + STORY_SYSTEM[0], fileRoot, dirPath, false, true);
+                      "Canvas_1_Gradation_" + STORY_SYSTEM[0] + twin, stepByStep + STORY_SYSTEM[0], fileRoot, dirPath, false, true);
         DrawPocPanels({TemplateGradationPanel(systems, kTplPeak, resampled, true, titleHead + ", " + bothSystems + ", " + peak, ts)},
-                      "Canvas_2_Gradation_OOAndPp" + twin, stepByStep + STORY_SYSTEM[0] + " and " + STORY_SYSTEM[1], fileRoot,
+                      "Canvas_2_Gradation_" + STORY_SYSTEM[0] + "AndPp" + twin, stepByStep + STORY_SYSTEM[0] + " and " + STORY_SYSTEM[1], fileRoot,
                       dirPath, false, true);
     }
     // Plot 3: the sideband, where Data - template is the closure on the background
     DrawPocPanels({TemplateGradationPanel(systems, kTplSideband, false, true, titleHead + ", " + bothSystems + ", " + sideband, ts)},
-                  "Canvas_3_GradationOutOfPeak_OOAndPp", stepByStep + sideband, fileRoot, dirPath, false, true);
+                  "Canvas_3_GradationOutOfPeak_" + STORY_SYSTEM[0] + "AndPp", stepByStep + sideband, fileRoot, dirPath, false, true);
 
     // Plot 4: one panel per channel, as the channels weigh a polarization differently (T27)
     struct ChannelColumn { int value; std::string label; int colour; int marker[2]; };
@@ -14272,7 +14317,7 @@ void DrawTemplateGradation(const TemplateSystems& systems, const std::string& ti
                                    {kChanPolDifference, "#splitline{Data - template,}{polar part}", ts.difference.color, {33, 27}}},
                                   titleHead + ", " + peak + ": polar part");
     polar.note = TEMPLATE_GRADATION_ERRORS + "\nCompare within a channel only (T27)";
-    DrawPocPanels({azimuthal, polar}, "Canvas_4_Channels_OOAndPp", titleHead + ": the even part by channel", fileRoot, dirPath,
+    DrawPocPanels({azimuthal, polar}, "Canvas_4_Channels_" + STORY_SYSTEM[0] + "AndPp", titleHead + ": the even part by channel", fileRoot, dirPath,
                   false, true);
 }
 
@@ -14343,7 +14388,7 @@ void DrawTemplateRedux(const TemplateSystems& systems, const std::string& titleH
         for (size_t c = 0; c < columns.size(); ++c) values.push_back({oo[c], pp[c]});
         const std::string region = ts.region[r].legendLabel;
         DrawPocPanels({TemplateReduxPanel(columns, values, systemKeys, titleHead + ", " + region, yTitle, note)},
-                      "Canvas_2_Redux_OOAndPp" + (r == kTplPeak ? std::string() : "_" + region),
+                      "Canvas_2_Redux_" + STORY_SYSTEM[0] + "AndPp" + (r == kTplPeak ? std::string() : "_" + region),
                       titleHead + ": data, template and Data - template, " + region, fileRoot, dirPath, false, true);
     }
     // Plot 3: the ring amplitude, InPeak
@@ -14361,7 +14406,7 @@ void DrawTemplateRedux(const TemplateSystems& systems, const std::string& titleH
                                  ringZ + ": no reference subtracted; both diluted by the background under the peak";
     DrawPocPanels({TemplateReduxPanel(ringColumns, ringValues, systemKeys, titleHead + ", " + ts.region[kTplPeak].legendLabel,
                                       "ring amplitude", ringNote)},
-                  "Canvas_3_RingAmplitude_OOAndPp", titleHead + ": the ring amplitude, Differential Ring Method and " + ringZ, fileRoot,
+                  "Canvas_3_RingAmplitude_" + STORY_SYSTEM[0] + "AndPp", titleHead + ": the ring amplitude, Differential Ring Method and " + ringZ, fileRoot,
                   dirPath, false, true);
 
     // Plots 4 and 5: plot 3's numbers raw, InPeak, <R_z> beside Data - template (plot 1A's third column), each in a panel
@@ -14377,7 +14422,7 @@ void DrawTemplateRedux(const TemplateSystems& systems, const std::string& titleH
             rawRingZValues[0][g] = systems[g]->ringZRaw[kTplPeak];
             starLikeValues[0][g] = systems[g]->column[kGradTemplate][kTplPeak];
         }
-    const std::string rawRingName[2] = {"Canvas_4_RawRing_OO", "Canvas_5_RawRing_OOAndPp"};
+    const std::string rawRingName[2] = {"Canvas_4_RawRing_" + STORY_SYSTEM[0], "Canvas_5_RawRing_" + STORY_SYSTEM[0] + "AndPp"};
     for (int step = 0; step < 2; ++step) {
         const bool withPp = (step == 1);
         const std::string padSystems = withPp ? systemKeys[0] + " and " + systemKeys[1] : systemKeys[0];
@@ -14395,10 +14440,31 @@ void DrawTemplateRedux(const TemplateSystems& systems, const std::string& titleH
     }
 }
 
+/// @brief One more sample in a column of a Redux/ panel: its values[slot], as filled and open diamonds, with an entry in
+///        the key. An empty label leaves the key as it is.
+/// @param besideEach False: after the two points that are there. True: each value right after the point of the same slot,
+///                   and with its line style, for the columns whose two slots are two samples (the data and a baseline).
+void AddSampleToColumn(PocPanel& pn, int column, const std::vector<ValErr>& values, const std::string& label, bool besideEach = false) {
+    const int colour = kGreen + 2, marker[2] = {33, 27}; // No other sample of these panels has the colour or the shape
+    // A column draws its points in the order in which the panel holds them
+    size_t at = std::find(pn.columnOf.begin(), pn.columnOf.end(), column) - pn.columnOf.begin();
+    for (size_t slot = 0; slot < values.size(); ++slot) {
+        const int lineStyle = besideEach ? pn.cfgs[at].lineStyle : 1;
+        at = besideEach ? at + 1 : pn.vals.size();
+        pn.columnOf.insert(pn.columnOf.begin() + at, column);
+        pn.cfgs.insert(pn.cfgs.begin() + at, VariationConfig{"", label, colour, lineStyle, marker[slot], false});
+        pn.vals.insert(pn.vals.begin() + at, values[slot]);
+        ++at; // The next slot's point of the panel
+    }
+    if (!label.empty()) pn.markerLegend.push_back({label, marker[0]});
+}
+
 /// @brief Plots 1 to 8 of NoSubtraction/ for one species, or for the species combined (see the block comment above
 ///        Gradation/): per baseline (Mix. Jet, then the template), the data's even part of p0 beside the baseline's own.
+/// @param part      The gradation of a part of the pp data, for StatisticsQA/, or nullptr. partLabel is its name.
 void DrawTemplateNoSubtraction(const TemplateSystems& systems, const std::string& titleHead, const std::string& dirPath,
-                               TDirectory* fileRoot, const TemplateStyles& ts) {
+                               TDirectory* fileRoot, const TemplateStyles& ts, const TemplateGradation* part = nullptr,
+                               const std::string& partLabel = "") {
     const std::array<std::string, 2> regionKeys = {ts.region[kTplPeak].legendLabel, ts.region[kTplSideband].legendLabel};
     const int systemColour[2] = {ts.data.color, ts.pp.color};
     const std::string yTitle = "even part of p_{0}";
@@ -14417,6 +14483,7 @@ void DrawTemplateNoSubtraction(const TemplateSystems& systems, const std::string
         {"Template", ts.tmpl.legendLabel, ts.tmpl.color, {21, 25}, &TemplateGradation::tmpl,
          pdgErrors + "\nThe template's error is the replicas' spread.", 5}};
     const int dataMarker[2] = {20, 24};
+    const std::string qaDir = dirPath + "/StatisticsQA";
     auto dataOf = [&](int g, int r) { return systems[g] ? systems[g]->column[kGradData][r] : kPocMissing; };
     auto baselineOf = [&](const Baseline& b, int g, int r) { return systems[g] ? (systems[g]->*b.values)[r] : kPocMissing; };
     for (const Baseline& b : baselines) {
@@ -14433,9 +14500,22 @@ void DrawTemplateNoSubtraction(const TemplateSystems& systems, const std::string
             values.push_back({baselineOf(b, g, kTplPeak), baselineOf(b, g, kTplSideband)});
         }
         const std::string bothSystems = StorySystemText(0) + " and " + StorySystemText(1);
-        DrawPocPanels({TemplateReduxPanel(columns, values, regionKeys, titleHead + ", " + bothSystems, yTitle, b.note)},
-                      Form("Canvas_%d_%s_OOAndPp", b.firstPlot, b.name.c_str()),
-                      titleHead + ": " + pairText + ", " + STORY_SYSTEM[0] + " and " + STORY_SYSTEM[1], fileRoot, dirPath, false, true);
+        // The part of the pp data, [the data, the baseline][region]
+        std::vector<ValErr> partValues[2];
+        if (part)
+            for (int r : {kTplPeak, kTplSideband}) {
+                partValues[0].push_back(part->column[kGradData][r]);
+                partValues[1].push_back((part->*b.values)[r]);
+            }
+        PocPanel allSamples = TemplateReduxPanel(columns, values, regionKeys, titleHead + ", " + bothSystems, yTitle, b.note);
+        const std::string allSamplesName = Form("Canvas_%d_%s_%sAndPp", b.firstPlot, b.name.c_str(), STORY_SYSTEM[0].c_str());
+        const std::string allSamplesTitle = titleHead + ": " + pairText + ", " + STORY_SYSTEM[0] + " and " + STORY_SYSTEM[1];
+        DrawPocPanels({allSamples}, allSamplesName, allSamplesTitle, fileRoot, dirPath, false, true);
+        if (part) {
+            AddSampleToColumn(allSamples, 1, partValues[0], partLabel);
+            AddSampleToColumn(allSamples, 3, partValues[1], "");
+            DrawPocPanels({allSamples}, allSamplesName, allSamplesTitle, fileRoot, qaDir, false, true);
+        }
         // Plot n+1: InPeak alone, one column per system in its colour, the baseline open and dashed beside the data (circles
         // both, so the key's filled and open circles name them exactly)
         columns.clear();
@@ -14444,18 +14524,29 @@ void DrawTemplateNoSubtraction(const TemplateSystems& systems, const std::string
             columns.push_back({STORY_SYSTEM[g], systemColour[g], {dataMarker[0], dataMarker[1]}, {1, 2}});
             values.push_back({dataOf(g, kTplPeak), baselineOf(b, g, kTplPeak)});
         }
-        DrawPocPanels({TemplateReduxPanel(columns, values, {ts.data.legendLabel, b.label}, titleHead + ", " + regionKeys[0], yTitle, b.note)},
-                      Form("Canvas_%d_%s_InPeak_OOAndPp", b.firstPlot + 1, b.name.c_str()),
-                      titleHead + ": " + pairText + ", " + regionKeys[0], fileRoot, dirPath, false, true);
+        PocPanel inPeak = TemplateReduxPanel(columns, values, {ts.data.legendLabel, b.label}, titleHead + ", " + regionKeys[0], yTitle, b.note);
+        const std::string inPeakName = Form("Canvas_%d_%s_InPeak_%sAndPp", b.firstPlot + 1, b.name.c_str(), STORY_SYSTEM[0].c_str());
+        const std::string inPeakTitle = titleHead + ": " + pairText + ", " + regionKeys[0];
+        DrawPocPanels({inPeak}, inPeakName, inPeakTitle, fileRoot, dirPath, false, true);
+        if (part) {
+            AddSampleToColumn(inPeak, 1, {partValues[0].front(), partValues[1].front()}, partLabel, true);
+            DrawPocPanels({inPeak}, inPeakName, inPeakTitle, fileRoot, qaDir, false, true);
+        }
         // Plots n+2 and n+3: one system each, the data and its baseline, InPeak and OutOfPeak side by side
         for (int g = 0; g < 2; ++g) {
             if (!systems[g]) continue;
             columns = {{STORY_SYSTEM[g] + " " + ts.data.legendLabel, systemColour[g], {dataMarker[0], dataMarker[1]}},
                        {b.label + " " + STORY_SYSTEM[g], b.colour, {b.marker[0], b.marker[1]}}};
             values = {{dataOf(g, kTplPeak), dataOf(g, kTplSideband)}, {baselineOf(b, g, kTplPeak), baselineOf(b, g, kTplSideband)}};
-            DrawPocPanels({TemplateReduxPanel(columns, values, regionKeys, titleHead + ", " + StorySystemText(g), yTitle, b.note)},
-                          Form("Canvas_%d_%s_%s", b.firstPlot + 2 + g, b.name.c_str(), STORY_SYSTEM[g].c_str()),
-                          titleHead + ": " + pairText + ", " + STORY_SYSTEM[g], fileRoot, dirPath, false, true);
+            PocPanel oneSystem = TemplateReduxPanel(columns, values, regionKeys, titleHead + ", " + StorySystemText(g), yTitle, b.note);
+            const std::string oneSystemName = Form("Canvas_%d_%s_%s", b.firstPlot + 2 + g, b.name.c_str(), STORY_SYSTEM[g].c_str());
+            const std::string oneSystemTitle = titleHead + ": " + pairText + ", " + STORY_SYSTEM[g];
+            DrawPocPanels({oneSystem}, oneSystemName, oneSystemTitle, fileRoot, dirPath, false, true);
+            if (part && g == 1) {
+                AddSampleToColumn(oneSystem, 0, partValues[0], partLabel);
+                AddSampleToColumn(oneSystem, 1, partValues[1], "");
+                DrawPocPanels({oneSystem}, oneSystemName, oneSystemTitle, fileRoot, qaDir, false, true);
+            }
         }
     }
 }
@@ -14463,9 +14554,10 @@ void DrawTemplateNoSubtraction(const TemplateSystems& systems, const std::string
 /**
  * @brief Gradation/, Redux/ and NoSubtraction/ (see the block comment above), from the gradations keyed (system, species,
  *        proxy): per species and proxy, then Combined/ from the first two species, where both were computed in a system.
+ *        System 2, where present, is a part of the pp data, for NoSubtraction/ alone; partLabel is its name.
  */
 void DrawTemplateGradations(TDirectory* fileRoot, const std::map<std::tuple<int, std::string, std::string>, TemplateGradation>& gradations,
-                            const std::vector<std::string>& species, const TemplateStyles& ts) {
+                            const std::vector<std::string>& species, const TemplateStyles& ts, const std::string& partLabel) {
     for (const auto& proxy : PROXIES) {
         auto find = [&](int g, const std::string& sp) -> const TemplateGradation* {
             const auto it = gradations.find(std::make_tuple(g, sp, proxy));
@@ -14476,7 +14568,8 @@ void DrawTemplateGradations(TDirectory* fileRoot, const std::map<std::tuple<int,
             if (!systems[0] && !systems[1]) continue;
             DrawTemplateGradation(systems, sp + ", " + proxy, TEMPLATE_DIR + "/Gradation/" + sp + "/" + proxy, fileRoot, ts);
             DrawTemplateRedux(systems, sp + ", " + proxy, TEMPLATE_DIR + "/Redux/" + sp + "/" + proxy, fileRoot, ts);
-            DrawTemplateNoSubtraction(systems, sp + ", " + proxy, TEMPLATE_DIR + "/NoSubtraction/" + sp + "/" + proxy, fileRoot, ts);
+            DrawTemplateNoSubtraction(systems, sp + ", " + proxy, TEMPLATE_DIR + "/NoSubtraction/" + sp + "/" + proxy, fileRoot, ts,
+                                      find(kTemplatePart, sp), partLabel);
         }
         if (species.size() < 2) continue;
         TemplateGradation combined[2], difference[2];
@@ -14496,7 +14589,11 @@ void DrawTemplateGradations(TDirectory* fileRoot, const std::map<std::tuple<int,
         const std::string combinedHead = proxy + ", combined from the " + species[0] + " and " + species[1] + " fits";
         DrawTemplateGradation(combinedSystems, combinedHead, dirPath, fileRoot, ts);
         DrawTemplateRedux(combinedSystems, combinedHead, TEMPLATE_DIR + "/Redux/Combined/" + proxy, fileRoot, ts);
-        DrawTemplateNoSubtraction(combinedSystems, combinedHead, TEMPLATE_DIR + "/NoSubtraction/Combined/" + proxy, fileRoot, ts);
+        const TemplateGradation *partA = find(kTemplatePart, species[0]), *partB = find(kTemplatePart, species[1]);
+        TemplateGradation partCombined;
+        if (partA && partB) partCombined = TemplateGradationCombined(*partA, *partB, false);
+        DrawTemplateNoSubtraction(combinedSystems, combinedHead, TEMPLATE_DIR + "/NoSubtraction/Combined/" + proxy, fileRoot, ts,
+                                  (partA && partB) ? &partCombined : nullptr, partLabel);
         // The species against each other at every level: a polarization of the jet's vorticity is the same for both, so
         // what survives in a column is a fake that flips with alpha and is not yet removed (note 29, sec. 8.4)
         const std::string bothSystems = StorySystemText(0) + " and " + StorySystemText(1);
@@ -14504,7 +14601,7 @@ void DrawTemplateGradations(TDirectory* fileRoot, const std::map<std::tuple<int,
                                              proxy + ", " + bothSystems + ", " + ts.region[kTplPeak].legendLabel + ": " + pairText, ts);
         pn.yTitle = "difference of the even parts of p_{0}";
         pn.note = TEMPLATE_GRADATION_ERRORS + "; the species' in quadrature";
-        DrawPocPanels({pn}, "Canvas_" + CanvasSafe(species[0] + "Minus" + species[1]) + "_OOAndPp",
+        DrawPocPanels({pn}, "Canvas_" + CanvasSafe(species[0] + "Minus" + species[1]) + "_" + STORY_SYSTEM[0] + "AndPp",
                       proxy + ": " + pairText + " at every level of the correction", fileRoot, dirPath, false, true);
     }
 }
@@ -14513,9 +14610,10 @@ void DrawTemplateGradations(TDirectory* fileRoot, const std::map<std::tuple<int,
  * @brief Writes TemplateCorrection/ (see the block comment): for both systems, every single species and every proxy whose
  *        data file exists; Gradation/, Redux/ and NoSubtraction/ last, from both systems' results, though their folders
  *        come first in the file.
+ * @param part A part of the pp data analysed on its own: only its points in NoSubtraction/ are drawn.
  */
 void DrawTemplateCorrection(FileCache& cache, TDirectory* fileRoot, const std::string& consumerDir, const std::string& ppRefDir,
-                            const std::vector<FamilyConfig>& families, const TemplateStyles& ts) {
+                            const std::vector<FamilyConfig>& families, const TemplateStyles& ts, const TemplateSubsample& part) {
     EnsureDir(fileRoot, TEMPLATE_DIR + "/Gradation"); // The headlines first, when browsing the file
     EnsureDir(fileRoot, TEMPLATE_DIR + "/Redux");
     EnsureDir(fileRoot, TEMPLATE_DIR + "/NoSubtraction");
@@ -14584,7 +14682,27 @@ void DrawTemplateCorrection(FileCache& cache, TDirectory* fileRoot, const std::s
             DrawTemplateZVtxTest(cache, fileRoot, consumerDir, fam, proxy, ts);
         }
     }
-    DrawTemplateGradations(fileRoot, gradations, species, ts);
+    // The part of the pp data: the same computation, with none of its canvases
+    for (const auto& fam : families) {
+        if (part.dir.empty() || fam.dataSuffix == BOTH_SPECIES_SUFFIX) continue;
+        const TemplateFiles files = TemplateFilesOf("", part.dir, fam, 1);
+        const std::string where = part.label + "/" + fam.familyName;
+        if (gSystem->AccessPathName(files.data.c_str())) {
+            CountSkip("TemplateCorrection", "data file not run", where);
+            continue;
+        }
+        for (const auto& proxy : PROXIES) {
+            TemplateSide lambda, pair;
+            TemplateCellTargets tg;
+            if (!LoadTemplateSide(cache, files.data, proxy, true, lambda) || !LoadTemplateSide(cache, files.data, proxy, false, pair) ||
+                !TemplateSameCells(lambda, pair) ||
+                !BuildTemplateTargets(cache, files, proxy, lambda, pair, where + "/" + proxy, fam.familyName + ", " + proxy + ", " + part.label, ts, tg))
+                continue; // Counted by the loaders
+            gradations[std::make_tuple(kTemplatePart, fam.familyName, proxy)] =
+                TemplateGradationOf(ComputeTemplateCell(cache, files, proxy, lambda, pair, tg), pair, tg);
+        }
+    }
+    DrawTemplateGradations(fileRoot, gradations, species, ts, part.label);
 }
 
 // ===============================
@@ -14830,7 +14948,7 @@ DiffRResult ComputeDiffRCell(FileCache& cache, TDirectory* fileRoot, const PocCe
     // The x bins are the OO data's in-peak cube's, which every other cube must share
     const TProfile3D* xRef = samples[0][kDiffRDataIn].cube;
     if (!xRef) {
-        CountSkip("SineFitCorrection/DifferentialR", "no in-peak " + var.cube + " in the OO data", cell.dirPath);
+        CountSkip("SineFitCorrection/DifferentialR", "no in-peak " + var.cube + " in the " + STORY_SYSTEM[0] + " data", cell.dirPath);
         release();
         return res;
     }
@@ -14839,7 +14957,7 @@ DiffRResult ComputeDiffRCell(FileCache& cache, TDirectory* fileRoot, const PocCe
     for (auto& row : samples)
         for (auto& smp : row)
             if (smp.cube && PocEdgesOf(smp.cube->GetXaxis()) != res.edges) {
-                WarnSkip(smp.look.legendLabel + ", " + var.cube, "x binning differs from the OO data's", smp.file);
+                WarnSkip(smp.look.legendLabel + ", " + var.cube, "x binning differs from the " + STORY_SYSTEM[0] + " data's", smp.file);
                 delete smp.cube;
                 smp.cube = nullptr;
             }
@@ -15039,7 +15157,7 @@ void DrawDiffRCanvases(TDirectory* fileRoot, const std::string& dirPath, const s
             series.push_back(DiffRSeriesOf(res.points[g][region ? kDiffRDataOut : kDiffRDataIn], res.edges, data));
             series.push_back(DiffRSeriesOf(res.points[g][region ? kDiffRMixedOut : kDiffRMixedIn], res.edges, mixed));
         }
-        DrawDiffRSeries(series, res, "Canvas_" + std::to_string(region + 1) + "_" + var.folder + "_" + regionName[region] + "_OOAndPp",
+        DrawDiffRSeries(series, res, "Canvas_" + std::to_string(region + 1) + "_" + var.folder + "_" + regionName[region] + "_" + STORY_SYSTEM[0] + "AndPp",
                         titleHead + ": " + even + " vs " + sym + ", " + regionName[region] + ", nothing subtracted", fileRoot,
                         dirPath + "/NoSubtraction", even, true);
     }
@@ -15065,7 +15183,7 @@ void DrawDiffRCanvases(TDirectory* fileRoot, const std::string& dirPath, const s
             series.push_back(DiffRSeriesOf(res.points[g][subtracted[i].quantity], res.edges, DiffRLookOf(ss, g, subtracted[i].quantity)));
             fits.push_back(PocFitConstant(res.points[g][subtracted[i].quantity]));
         }
-        DrawDiffRSeries(series, res, "Canvas_" + std::to_string(i + 1) + "_" + var.folder + "_" + subtracted[i].tag + "_OOAndPp",
+        DrawDiffRSeries(series, res, "Canvas_" + std::to_string(i + 1) + "_" + var.folder + "_" + subtracted[i].tag + "_" + STORY_SYSTEM[0] + "AndPp",
                         titleHead + ": " + evenDelta + " vs " + sym + ", " + subtracted[i].what + ", constant fitted", fileRoot,
                         dirPath + "/Subtracted", evenDelta, true, fits);
     }
@@ -15077,7 +15195,7 @@ void DrawDiffRCanvases(TDirectory* fileRoot, const std::string& dirPath, const s
         look.lineStyle = 1;
         responses.push_back(DiffRSeriesOf(res.response[g], res.edges, look, false));
     }
-    DrawDiffRSeries(responses, res, "Canvas_ResponseVs" + var.folder + "_OOAndPp",
+    DrawDiffRSeries(responses, res, "Canvas_ResponseVs" + var.folder + "_" + STORY_SYSTEM[0] + "AndPp",
                     titleHead + ": the in-peak data's response r_{0} = (#alpha^{2}/3)<Var_{b}(R)>_{b} vs " + sym +
                         ", with the even part's weights",
                     fileRoot, dirPath + "/ResponseQA", "r_{0}", false);
@@ -15163,6 +15281,275 @@ void DrawSineFitCorrection(FileCache& cache, TDirectory* fileRoot, const std::st
     }
 }
 
+// -------------------------------------------------------------------------------------------------
+// SubsampleComparison: did the results of a smaller sample survive the full one?
+// -------------------------------------------------------------------------------------------------
+// The wagon (the full sample) against an earlier analysis of a part of its data (the subsample), on the same canvases:
+//   Canvas_1_Estimates_<Proxy>          the three estimates of EQD/ (R units, in-peak), and the even part of the data's own
+//                                       sine p0 with nothing subtracted (TemplateCorrection/NoSubtraction/), one panel per
+//                                       species: the subsample (open) beside the full sample (filled), and their
+//                                       difference in sigma
+//   Canvas_2_EstimatesCombined_<Proxy>  the same with the two species combined (PocCombineSpecies)
+//   Canvas_3_Levels_<Proxy>             the four integrated levels behind them: Data and Mix. Jet, InPeak and OutOfPeak
+//   Rz/                                 the same three for R_z, which has no sine fits
+//   Overlays/<Species>/<Group>/         every observable of the summary's table, with the difference in sigma per bin
+//
+// Errors of a difference d = sub - full. The candidates of the subsample are also in the full sample:
+//   Data levels                 PocMeanMinusSubsetMean: the shared candidates cancel, so quadrature would overstate it
+//   Mix. Jet levels             quadrature: the Lambdas are shared, but each run borrows its own jets, so that the rings of
+//                               one Lambda are nearly uncorrelated (rho ~ 1e-3, see PerV0Subtraction/)
+//   InPeak - OutOfPeak, Data - Mix. Jet   their two levels' differences, in quadrature
+//   Sine p0 of the data         Var(d) = s_sub^2 - s_full^2, as Cov(<y>_sub, <y>_full) = Var(<y>_full)
+//   Sine Delta p0               Var(d) = s_sub^2 + s_full^2 - 2 s_full,data^2, with s_full,data the error of the full data's
+//                               own p0: only the data part is shared
+// The sine's s_sub and s_full are the PDG-scaled errors, those of the points above the strip, and s_full,data is the plain
+// one: a fit that describes its points badly never makes a difference look more significant than its error bars do.
+
+const std::string SUBSAMPLE_COMPARISON_DIR = "SubsampleComparison";
+
+/// @brief sub - full for one mean, where the candidates of sub are a part of those of full.
+ValErr SubsampleDifference(const CandidateMoments& sub, const CandidateMoments& full) {
+    ValErr d = PocMeanMinusSubsetMean(full, sub);
+    if (d.second >= 0.) d.first = -d.first;
+    return d;
+}
+
+bool SubsetPull(TH1* pFull, TH1* pSub, int bin, double& pull) {
+    auto* full = dynamic_cast<TProfile*>(pFull);
+    auto* sub  = dynamic_cast<TProfile*>(pSub);
+    if (!full || !sub) return false;
+    const ValErr d = SubsampleDifference(BinMoments(sub, bin), BinMoments(full, bin));
+    if (!(d.second > 0.)) return false;
+    pull = d.first / d.second;
+    return true;
+}
+
+/// @brief One sample of the comparison: its integrated levels, and its sine Delta p0 (even part, as in EQD/).
+struct SubsampleResult {
+    RegionSample data, mixed; // Region index 0 is the sideband, 1 the peak
+    bool hasData = false, hasMixed = false;
+    PocConstantFit sineDelta; // In-peak Data - Mix. Jet
+    PocConstantFit sineData;  // The data's own p0, for the covariance of two samples
+};
+
+/**
+ * @brief The levels and the sine Delta p0 of one sample. The fits are those of the story (DrawStorySineP0): p0 + p1 sin(phi_AEE)
+ *        in every eta_Proxy slice, subtracted slice by slice, then the even part condensed. Nothing is drawn.
+ * @param ref    The map that defines the slices (the full sample's), or nullptr for no sine fit.
+ */
+SubsampleResult LoadSubsampleResult(FileCache& cache, const std::string& dataFile, const std::string& mixedFile, const std::string& proxy,
+                                    const TProfile2D* ref, const std::vector<PocSlice>& slices, const std::string& place) {
+    SubsampleResult r;
+    r.hasData  = LoadRegionSample(cache, dataFile, proxy, r.data);
+    r.hasMixed = LoadRegionSample(cache, mixedFile, proxy, r.mixed);
+    if (!ref || slices.empty() || !r.hasData || !r.hasMixed) return r;
+    std::vector<TH1*> owned;
+    const std::vector<PocFitSample> samples = {{{"", "Data", kBlack, 1, 20, false}, dataFile, kPocRegionPeak},
+                                               {{"", STORY_MIXED_LABEL, kRed, 1, 20, false}, mixedFile, kPocRegionPeak}};
+    const std::vector<PocSystemSlices> systems = PocSliceSamples(cache, ref, slices, samples, proxy, place, owned);
+    if (systems.size() == samples.size()) {
+        const PocSliceFitTable fits = PocFitSlices(systems, slices, kSineModel, "EtaSubsample");
+        std::vector<ValErr> delta(slices.size(), kPocMissing), data(slices.size(), kPocMissing);
+        for (size_t k = 0; k < slices.size(); ++k) {
+            if (!fits[0][k].valid) continue;
+            data[k] = {fits[0][k].p0, fits[0][k].p0Hesse};
+            if (fits[1][k].valid) delta[k] = PocP0Difference(fits[0][k], fits[1][k]);
+        }
+        auto evenPart = [&](const std::vector<ValErr>& perSlice) {
+            std::vector<PocAsymPoint> average, odd; // Only their values are needed here
+            std::vector<ValErr> averageValues;
+            PocSymmetrize(slices, PocMirrorOf(slices), perSlice, average, odd, averageValues);
+            return PocFitConstant(averageValues);
+        };
+        r.sineDelta = evenPart(delta);
+        r.sineData  = evenPart(data);
+    }
+    for (TH1* h : owned) delete h;
+    return r;
+}
+
+/// @brief The numbers of one panel: [column][0 the subsample, 1 the full sample], and their difference per column.
+struct SubsampleColumns {
+    std::vector<ValErr> values[2], difference;
+    void Add(const ValErr& sub, const ValErr& full, const ValErr& diff) {
+        values[0].push_back(sub);
+        values[1].push_back(full);
+        difference.push_back(diff);
+    }
+};
+
+/**
+ * @brief Writes SubsampleComparison/ (see the block comment above).
+ * @param fullDir, subDir   Directories of ConsumerResults files: the full sample, and the part of it analysed on its own.
+ * @param fullLabel, subLabel Their names on the plots.
+ */
+void DrawSubsampleComparison(FileCache& cache, TDirectory* fileRoot, const std::string& fullDir, const std::string& subDir,
+                             const std::string& fullLabel, const std::string& subLabel, const std::vector<FamilyConfig>& families,
+                             const std::vector<ObservableGroup>& groups, const StoryStyles& ss) {
+    const std::string dirs[2] = {subDir, fullDir}, sampleLabel[2] = {subLabel, fullLabel};
+    const std::vector<std::string> species = SingleSpeciesOf(families);
+    const LongitudinalRing* ringZ = nullptr;
+    for (const auto& lr : LONGITUDINAL_RINGS)
+        if (lr.name == STORY_LONG_RING) ringZ = &lr;
+    const std::vector<std::string> estimateLabels = {"InPeak - OutOfPeak", "Data - " + STORY_MIXED_LABEL,
+                                                     "Sine, Data - " + STORY_MIXED_LABEL, "Sine, Data alone"};
+    const std::vector<std::string> levelLabels = {"Data InPeak", "Data OutOfPeak", STORY_MIXED_LABEL + " InPeak",
+                                                  STORY_MIXED_LABEL + " OutOfPeak"};
+    // Looks: EQD/'s colour per estimate, the data's and the mixed events' colours for the levels. Open for the subsample
+    const int open[4] = {25, 24, 27, 26}, filled[4] = {21, 20, 33, 22};
+    auto lookOf = [&](int color, int shape, int sample) {
+        return VariationConfig{"", sampleLabel[sample], color, 1, sample ? filled[shape] : open[shape], false};
+    };
+    auto countText = [](double n) { return std::string(n >= 1e6 ? Form("%.1f million", n / 1e6) : Form("%.0f", n)); };
+    auto speciesText = [](const std::string& family) {
+        return family == "Lambda" ? std::string("#Lambda") : family == "AntiLambda" ? std::string("#bar{#Lambda}") : family;
+    };
+
+    std::vector<const LongitudinalRing*> rings = {nullptr}; // The full ring, then R_z
+    if (ringZ) rings.push_back(ringZ);
+    for (const LongitudinalRing* ring : rings) {
+        const std::string sym = std::string("<R") + (ring ? ring->symbolSuffix : "") + ">";
+        const std::string dirPath = SUBSAMPLE_COMPARISON_DIR + (ring ? "/" + ring->shortName : "");
+        const size_t nEstimates = ring ? 2 : 4; // R_z has no sine fits
+        for (const auto& proxy : PROXIES) {
+            std::map<std::string, SubsampleColumns> estimates, levels; // Per species
+            std::map<std::string, std::string> counts;                 // Per species: the size of each sample, for the note
+            for (const auto& fam : families) {
+                if (fam.dataSuffix == BOTH_SPECIES_SUFFIX) continue; // Its sine fits mean nothing (T16): combined below instead
+                const std::string stem = "/ConsumerResults_" + fam.dataSuffix + (ring ? ring->fileTag : "");
+                const std::string where = dirPath + ", " + fam.familyName + ", " + proxy;
+                if (gSystem->AccessPathName((dirs[0] + stem + ".root").c_str()) || gSystem->AccessPathName((dirs[1] + stem + ".root").c_str())) {
+                    CountSkip("SubsampleComparison", "data file not run in both samples", where);
+                    continue;
+                }
+                TProfile2D* ref = ring ? nullptr : PocFetchAeeEtaMap(cache, dirs[1] + stem + ".root", proxy);
+                const std::vector<PocSlice> slices = ref ? PocEtaSlices(ref, where) : std::vector<PocSlice>{};
+                SubsampleResult r[2];
+                for (int i = 0; i < 2; ++i)
+                    r[i] = LoadSubsampleResult(cache, dirs[i] + stem + ".root", dirs[i] + stem + POC_MIXED_TAG + ".root", proxy, ref, slices, where);
+                delete ref;
+                if (!r[0].hasData || !r[1].hasData) continue; // Counted by the loader
+
+                // The levels, and their differences: [0 Data, 1 Mix. Jet][region]
+                ValErr level[2][2][2], levelDiff[2][2]; // [sample] first in level
+                for (int region = 0; region < 2; ++region) {
+                    for (int i = 0; i < 2; ++i) {
+                        level[i][0][region] = PocMean(r[i].data.ring[region]);
+                        level[i][1][region] = r[i].hasMixed ? PocMean(r[i].mixed.ring[region]) : kPocMissing;
+                    }
+                    levelDiff[0][region] = SubsampleDifference(r[0].data.ring[region], r[1].data.ring[region]);
+                    levelDiff[1][region] = PocDiff(level[0][1][region], level[1][1][region]);
+                }
+                SubsampleColumns& lv = levels[fam.familyName];
+                for (int kind = 0; kind < 2; ++kind)
+                    for (int region : {1, 0}) lv.Add(level[0][kind][region], level[1][kind][region], levelDiff[kind][region]);
+
+                SubsampleColumns& es = estimates[fam.familyName];
+                es.Add(PocDiff(level[0][0][1], level[0][0][0]), PocDiff(level[1][0][1], level[1][0][0]), PocDiff(levelDiff[0][1], levelDiff[0][0]));
+                es.Add(PocDiff(level[0][0][1], level[0][1][1]), PocDiff(level[1][0][1], level[1][1][1]), PocDiff(levelDiff[0][1], levelDiff[1][1]));
+                if (!ring) {
+                    auto addSine = [&](const PocConstantFit& part, const PocConstantFit& full) {
+                        ValErr diff = kPocMissing;
+                        if (part.valid && full.valid) {
+                            const double sPart = part.ScaledError(), sFull = full.ScaledError(), shared = r[1].sineData.error;
+                            diff = {part.value - full.value, std::sqrt(std::max(sPart * sPart + sFull * sFull - 2. * shared * shared, 0.))};
+                        }
+                        es.Add(part.valid ? ValErr{part.value, part.ScaledError()} : kPocMissing,
+                               full.valid ? ValErr{full.value, full.ScaledError()} : kPocMissing, diff);
+                    };
+                    addSine(r[0].sineDelta, r[1].sineDelta);
+                    addSine(r[0].sineData, r[1].sineData);
+                }
+                const double n[2] = {r[0].data.ring[1].n, r[1].data.ring[1].n};
+                counts[fam.familyName] = countText(n[0]) + " and " + countText(n[1]) + " " + speciesText(fam.familyName) + " candidates in the peak";
+                for (size_t e = 0; e < es.difference.size(); ++e) // The log keeps the numbers of the headline canvas
+                    if (es.difference[e].second > 0.)
+                        std::cout << Form("    %s, %s, %s%s: %.3e +- %.1e (%s), %.3e +- %.1e (%s), difference %+.2f sigma\n", fam.familyName.c_str(),
+                                          proxy.c_str(), ring ? "R_z, " : "", estimateLabels[e].c_str(), es.values[0][e].first, es.values[0][e].second,
+                                          subLabel.c_str(), es.values[1][e].first, es.values[1][e].second, fullLabel.c_str(),
+                                          es.difference[e].first / es.difference[e].second);
+            }
+            if (estimates.empty()) continue;
+
+            auto panelOf = [&](const SubsampleColumns& c, const std::vector<std::string>& labels, bool isLevels, const std::string& title,
+                               const std::string& yTitle, const std::string& note) {
+                PocPanel pn;
+                pn.title = title;
+                pn.yTitle = yTitle;
+                pn.zeroLine = true;
+                pn.columnSeparators = true;
+                for (size_t col = 0; col < c.difference.size(); ++col) {
+                    pn.labels.push_back(labels[col]);
+                    const int color = isLevels ? (col < 2 ? ss.in[0].color : ss.in[1].color) : col < 3 ? ss.summary[col][0].color : kGreen + 2;
+                    for (int i = 0; i < 2; ++i) {
+                        pn.columnOf.push_back(static_cast<int>(col));
+                        pn.cfgs.push_back(lookOf(color, isLevels ? 1 : static_cast<int>(col), i));
+                        pn.vals.push_back(c.values[i][col]);
+                    }
+                }
+                pn.stripVals = c.difference;
+                pn.stripTitle = "Difference/#sigma";
+                pn.markerLegend = {{subLabel, 24}, {fullLabel, 20}};
+                pn.fitKeyToText = true;
+                pn.note = note;
+                pn.look = PocSlideLook();
+                pn.look.leftMargin = 0.13; // Room for the strip's title, longer than EQD/'s
+                pn.look.yTitleSize = 0.055;
+                pn.look.labelSize = isLevels ? 0.09 : 0.10;
+                return pn;
+            };
+            const std::string what = proxy + ", " + subLabel + " against " + fullLabel;
+            const std::string strip = "Strip: " + subLabel + " - " + fullLabel + ", which contains it";
+            std::vector<PocPanel> estimatePanels, levelPanels;
+            for (const auto& sp : species) {
+                if (!estimates.count(sp)) continue;
+                const std::string head = speciesText(sp) + ", " + proxy;
+                estimatePanels.push_back(panelOf(estimates[sp], estimateLabels, false, head, sym + ", InPeak", counts[sp] + "\n" + strip));
+                levelPanels.push_back(panelOf(levels[sp], levelLabels, true, head, sym, counts[sp] + "\n" + strip));
+            }
+            DrawPocPanels(estimatePanels, "Canvas_1_Estimates_" + proxy, what + ": the estimates of the ring", fileRoot, dirPath, true, true);
+            if (species.size() >= 2 && estimates.count(species[0]) && estimates.count(species[1])) {
+                const SubsampleColumns &a = estimates[species[0]], &b = estimates[species[1]];
+                SubsampleColumns both;
+                for (size_t e = 0; e < nEstimates; ++e)
+                    both.Add(PocCombineSpecies(a.values[0][e], b.values[0][e]), PocCombineSpecies(a.values[1][e], b.values[1][e]),
+                             PocCombineSpecies(a.difference[e], b.difference[e]));
+                DrawPocPanels({panelOf(both, estimateLabels, false, "#Lambda and #bar{#Lambda} combined, " + proxy, sym + ", InPeak", strip)},
+                              "Canvas_2_EstimatesCombined_" + proxy, what + ": the estimates of the ring, species combined", fileRoot, dirPath, true, true);
+            }
+            DrawPocPanels(levelPanels, "Canvas_3_Levels_" + proxy, what + ": the integrated levels", fileRoot, dirPath, true, true);
+        }
+    }
+
+    // Overlays/: the data of both samples, observable by observable
+    for (const auto& fam : families) {
+        if (fam.dataSuffix == BOTH_SPECIES_SUFFIX) continue;
+        const std::string file = "/ConsumerResults_" + fam.dataSuffix + ".root";
+        for (const auto& group : groups)
+            for (const auto& observable : group.profiles) {
+                std::unique_ptr<TProfile> full(cache.FetchClone<TProfile>(fullDir + file, TASK_DIR_IN_FILE + observable.path, false));
+                std::unique_ptr<TProfile> part(cache.FetchClone<TProfile>(subDir + file, TASK_DIR_IN_FILE + observable.path, false));
+                if (!full || !part) continue; // Counted by the fetch
+                if (PocEdgesOf(full->GetXaxis()) != PocEdgesOf(part->GetXaxis())) {
+                    WarnSkip("SubsampleComparison, " + observable.path, "the two samples have different binnings", fam.familyName);
+                    continue;
+                }
+                double chi2 = 0., pull = 0.;
+                int nBins = 0;
+                for (int b = 1; b <= full->GetNbinsX(); ++b)
+                    if (SubsetPull(full.get(), part.get(), b, pull)) { chi2 += pull * pull; ++nBins; }
+                if (nBins == 0) continue;
+                const std::string name = ObservableDisplayName(observable);
+                DrawComparisonCanvas({{full.get(), {"", fullLabel, kBlack, 1, 20, true}}, {part.get(), {"", subLabel, kRed + 1, 1, 24, false}}},
+                                     "Canvas_" + name, speciesText(fam.familyName) + ", Data: " + subLabel + " against " + fullLabel,
+                                     EnsureDir(fileRoot, SUBSAMPLE_COMPARISON_DIR + "/Overlays/" + fam.familyName + "/" + group.groupName), observable,
+                                     std::string(full->GetXaxis()->GetTitle()) + observable.xTitleSuffix,
+                                     WithProxySubscript(full->GetYaxis()->GetTitle(), ProxyOfPath(observable.path)), kSubsetPull, false, false, {}, {}, {},
+                                     Form("#chi^{2}/ndf = %.1f/%d, p = %.2f", chi2, nBins, TMath::Prob(chi2, nBins)));
+            }
+    }
+}
+
 // ---------------------------------------------------------
 // Main Macro
 // ---------------------------------------------------------
@@ -15184,6 +15571,14 @@ void DrawSineFitCorrection(FileCache& cache, TDirectory* fileRoot, const std::st
  *                     signal-extracted block.
  * @param massWindowSigma The sigma (GeV/c^2) of the consumer's mass windows, run_all_wagons.sh's SIGMA: it only names
  *                     the windows in StreamlinedStory/'s keys. 0 (or absent) leaves them InPeak and OutOfPeak.
+ * @param system       The wagon's system: "OO", "pp", "PbPb". It decides which column of the OO-against-pp blocks the wagon
+ *                     fills, its own system's, and the reference fills the other one (README, "Which wagon fills which column").
+ * @param ooRefDir     Directory holding the OO reference's ConsumerResults files. Read only for a pp wagon, where it takes the
+ *                     place of the pp reference. Empty disables it.
+ * @param subsampleDir Directory holding the ConsumerResults files of a part of the pp column's data, analysed on its own.
+ *                     Its points join those of pp in StatisticsQA/ (TemplateCorrection/NoSubtraction/), and the summary
+ *                     of the pp wagon itself also gets SubsampleComparison/. Empty: none of the two.
+ * @param subsampleLabel, fullLabel The names of that part and of the whole pp sample on those plots.
  */
 void auxiliarySummaryPlots(const std::string& consumerDir,
                            const std::string& mcRefDir = "",
@@ -15191,7 +15586,21 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
                            const std::string& toyModelPath = "",
                            bool doIndividualComparisons = false,
                            const std::string& sigExtractDir = "",
-                           double massWindowSigma = 0.) {
+                           double massWindowSigma = 0.,
+                           const std::string& system = "OO",
+                           const std::string& ooRefDir = "",
+                           const std::string& subsampleDir = "",
+                           const std::string& subsampleLabel = "Subsample",
+                           const std::string& fullLabel = "Full sample") {
+    // The OO-against-pp blocks: the wagon fills its own system's column, the reference the other one
+    const bool isPpWagon = (system == "pp");
+    STORY_SYSTEM[0] = isPpWagon ? "OO" : system;
+    const std::string& storyDir   = isPpWagon ? ooRefDir : consumerDir;
+    const std::string& storyPpDir = isPpWagon ? consumerDir : ppRefDir;
+    // The wagon's own curves name their system, except in an OO wagon: the labels are part of many canvas names, and those
+    // of the OO wagons stay as they have always been
+    const std::string dataLabel = (system == "OO") ? "Data" : system + " Data";
+
     // Every fit of this macro goes through Minuit2, silenced. The old TMinuit prints MINOS and IMPROVE banners ("NEW
     // MINIMUM FOUND. GO BACK TO MINIMIZATION STEP.") whatever the "Q" option says. Strategy 2 buys the more careful
     // Hessian that the curved p1/p2 valley of the constant-plus-odd fits needs (see OddPlusConstantFitter).
@@ -15218,7 +15627,7 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
         {"_forcePreviousJet",               "Prev Jet",                  kOrange+1, 1, 34, false, false, false, false}, // Full cross (bold "+")
         {"_MixedEventProxies",              "MixedEv Jet",               kRed,      1, 20, false, true,  false, false}, // Open circle
         {"_MixedEventProxies_10ColGap",     "MixedEv Jet (10coll gap)",  kRed+1,    2, 25, false, false, false, false}, // Open circle, dashed line
-        {"_analysisCuts",                   "Data (AN-Cuts)",            kBlack,    2, 24, false, true,  false, false}, // Open circle, dashed line
+        {"_analysisCuts",                   dataLabel + " (AN-Cuts)",    kBlack,    2, 24, false, true,  false, false}, // Open circle, dashed line
         {"_MixedEventProxies_analysisCuts", "MixedEv Jet (AN-Cuts)",     kRed,      2, 20, false, true,  false, false}, // Open circle
         // The same mixed events, each target now borrowing nProxyResamples distinct jets: darker grey and an open
         // diamond, solid or dashed exactly as its single-borrow parent (off the reduced canvases)
@@ -15245,7 +15654,7 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
         {"_forcePerpToJet_noGateEtaOnProxy", "Perp to Jet (no #eta gate)", kGreen+2, 3, 28, false, false, false, true}, // Open cross
 
         // Tighter primary-vertex selection. Unrelated to the proxy machinery, so it gets its own colour.
-        {"_5cmZvtx",                      "Data, |Zvtx| < 5 cm",         kBlack,    1, 24, false, true,  false, false} // Open circle, similar to dataConfig, as this is also data.
+        {"_5cmZvtx",                      dataLabel + ", |Zvtx| < 5 cm", kBlack,    1, 24, false, true,  false, false} // Open circle, similar to dataConfig, as this is also data.
 
         // Kept for reference: the resampled variations were superseded by the gated ones above.
         // Uncomment (and re-run the corresponding consumer configs) if they are ever needed again.
@@ -15253,10 +15662,12 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
         // {"_forcePerpToJet_10resamples",   "Perp to Jet (10 resam.)",   kGreen+2, 2, 26, false}  // Open triangle up
     };
 
-    VariationConfig dataConfig = {"", "Data", kBlack,  1, 8, true}; // Thick black line. Thickness is controlled by the flag turned "true", essentially
+    VariationConfig dataConfig = {"", dataLabel, kBlack,  1, 8, true}; // Thick black line. Thickness is controlled by the flag turned "true", essentially
     VariationConfig mcConfig   = {"", "OO MC Base", kCyan+1, 2, 29, false}; // Full stars for MC, with a darker cyan type of color (see TColor and TAttMarker)
                                                                              // Kept line as dashed because MC error bars are (VERY!) large with current statistics
     VariationConfig ppConfig   = {"", "pp Data", kAzure+2, 2, 47, false}; // X shape, something between blue and cyan
+    VariationConfig ooConfig   = ppConfig; // The other system of a pp wagon, in the look that pp has in the other wagons
+    ooConfig.legendLabel = "OO Data";
     VariationConfig toyConfig  = {"", "Toy Model", kViolet+1, 2, 33, false}; // Diamond shape, purple-ish
 
     // External reference datasets, in the order they should appear on the categorical axes.
@@ -15264,7 +15675,7 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
     // Each family reads them through its own list (see externalsNoToy), so they are "All" here.
     std::vector<ExternalRef> externalsAll = {
         {mcConfig,  mcRefDir,      ExternalRef::kConsumerDir},
-        {ppConfig,  ppRefDir,      ExternalRef::kConsumerDir},
+        isPpWagon ? ExternalRef{ooConfig, ooRefDir, ExternalRef::kConsumerDir} : ExternalRef{ppConfig, ppRefDir, ExternalRef::kConsumerDir},
         {toyConfig, toyModelPath,  ExternalRef::kToyModel}
     };
 
@@ -15503,6 +15914,7 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
     std::cout << "========================================================\n";
     std::cout << " Generating Auxiliary Plots\n";
     std::cout << " Output:            " << outFilePath << "\n";
+    std::cout << " Wagon:             " << system << "\n";
     // The references and the signal extraction are choices of the run: an absent one is stated here, once
     for (const auto& ext : externalsAll)
         std::cout << " " << ext.config.legendLabel << ": " << std::string(std::max(0, 17 - static_cast<int>(ext.config.legendLabel.size())), ' ')
@@ -18364,8 +18776,9 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
     } else {
         PocStyles pocStyles;
         pocStyles.data     = dataConfig;
-        pocStyles.dataIn   = PocRelabel(massVariations[0], dataConfig.legendLabel + " InPeak");
-        pocStyles.dataOut  = PocRelabel(massVariations[1], dataConfig.legendLabel + " OutOfPeak");
+        if (isPpWagon) pocStyles.data.legendLabel = ooConfig.legendLabel; // This column is the OO reference's
+        pocStyles.dataIn   = PocRelabel(massVariations[0], pocStyles.data.legendLabel + " InPeak");
+        pocStyles.dataOut  = PocRelabel(massVariations[1], pocStyles.data.legendLabel + " OutOfPeak");
         pocStyles.mixed    = PocRelabel(*itMixed, itMixed->legendLabel);
         pocStyles.mixedIn  = PocRelabel(*itMixed, itMixed->legendLabel + " InPeak");
         pocStyles.mixedOut = PocRelabel(*itMixed, itMixed->legendLabel + " OutOfPeak");
@@ -18376,7 +18789,7 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
         pocStyles.dataInRef = pocStyles.dataIn;
         pocStyles.dataInRef.isData = true;
         pocStyles.ppIn = PocRelabel(ppConfig, ppConfig.legendLabel + " (MB) InPeak");
-        DrawProofOfConcept(cache, fOut, consumerDir, ppRefDir, fullFamilies, pocStyles);
+        DrawProofOfConcept(cache, fOut, storyDir, storyPpDir, fullFamilies, pocStyles);
 
         // StreamlinedStory: the same files, the full ring against R_z. Each column takes its system's colour (the data's,
         // the mixed events', pp's) and each mass region its massVariations marker, so the key reads the same in every
@@ -18391,8 +18804,8 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
         StoryStyles storyStyles;
         const VariationConfig* columnColour[4] = {&dataConfig, &*itMixed, &ppConfig, &*itMixed};
         for (int col = 0; col < 4; ++col) {
-            const std::string& system = STORY_SYSTEM[col / 2];
-            storyStyles.column[col] = (col % 2) ? STORY_MIXED_LABEL + " " + system : system + " " + dataConfig.legendLabel;
+            const std::string& columnSystem = STORY_SYSTEM[col / 2];
+            storyStyles.column[col] = (col % 2) ? STORY_MIXED_LABEL + " " + columnSystem : columnSystem + " Data";
             storyStyles.in[col]  = PocMethodStyle(*columnColour[col], massVariations[0].markerStyle);
             storyStyles.out[col] = PocMethodStyle(*columnColour[col], massVariations[1].markerStyle);
             storyStyles.in[col].legendLabel  = storyStyles.column[col] + " InPeak";
@@ -18440,17 +18853,26 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
             }
             stylesByControl.insert({POC_RANDJET_TAG, randomStyles});
         }
-        DrawStreamlinedStory(cache, fOut, consumerDir, ppRefDir, fullFamilies, stylesByControl);
+        DrawStreamlinedStory(cache, fOut, storyDir, storyPpDir, fullFamilies, stylesByControl);
 
         // SineFitCorrection/DifferentialR: the story's sine fits again, bin by bin in a pair variable (see its block
         // comment), in the story's single-borrow looks
-        std::cout << " -> SineFitCorrection/DifferentialR (the story's sine fits per Delta R bin, OO and pp)...\n";
-        DrawSineFitCorrection(cache, fOut, consumerDir, ppRefDir, fullFamilies, storyStyles);
+        std::cout << " -> SineFitCorrection/DifferentialR (the story's sine fits per Delta R bin, " + STORY_SYSTEM[0] + " and pp)...\n";
+        DrawSineFitCorrection(cache, fOut, storyDir, storyPpDir, fullFamilies, storyStyles);
+
+        // SubsampleComparison: this wagon against an earlier analysis of a part of its data (see its block comment)
+        if (isPpWagon && !subsampleDir.empty()) {
+            std::cout << " -> SubsampleComparison (" << subsampleLabel << " against " << fullLabel << ")...\n";
+            DrawSubsampleComparison(cache, fOut, consumerDir, subsampleDir, fullLabel, subsampleLabel, fullFamilies, observableGroups, storyStyles);
+        }
     }
 
     // TemplateCorrection: note 29's template correction, from the consumer's TemplateInputs/ (see its block comment)
-    std::cout << " -> TemplateCorrection (note 29's template, per species, and its gradation for OO and pp)...\n";
-    DrawTemplateCorrection(cache, fOut, consumerDir, ppRefDir, fullFamilies, TemplateStylesOf(dataConfig, ppConfig, sysVariations));
+    std::cout << " -> TemplateCorrection (note 29's template, per species, and its gradation for " + STORY_SYSTEM[0] + " and pp)...\n";
+    VariationConfig templateData = dataConfig;
+    templateData.legendLabel = "Data"; // Its labels and titles add the system themselves
+    DrawTemplateCorrection(cache, fOut, storyDir, storyPpDir, fullFamilies, TemplateStylesOf(templateData, ppConfig, sysVariations),
+                           {subsampleDir, subsampleLabel});
 
     cache.CloseAll(); // Release every input file before closing the output
 
@@ -18466,11 +18888,16 @@ int main(int argc, char** argv) {
     if (argc < 2) { // Check is argc < 2 because this is the bare minimum. Everything after consumerDir is optional
         std::cerr << "Usage: " << argv[0]
                   << " <consumerDir> [mcRefDir] [ppRefDir] [toyModelPath]"
-                     " [doIndividualComparisons] [sigExtractDir] [massWindowSigma]\n"
+                     " [doIndividualComparisons] [sigExtractDir] [massWindowSigma] [system] [ooRefDir]"
+                     " [subsampleDir] [subsampleLabel] [fullLabel]\n"
                      "  sigExtractDir defaults to <consumerDir>/../results_SigExtract;"
                      " pass \"none\" to skip the signal-extraction plots.\n"
                      "  massWindowSigma (GeV/c^2) names the consumer's mass windows in the story's keys"
                      " (run_all_wagons.sh passes its SIGMA); absent, they are InPeak and OutOfPeak.\n"
+                     "  system is OO (default), pp or PbPb: the column of the OO-against-pp blocks that <consumerDir> fills. For pp,"
+                     " ooRefDir fills the other one, and ppRefDir is not read.\n"
+                     "  subsampleDir holds the results of a part of the pp column's data: its points beside those of pp in"
+                     " TemplateCorrection/NoSubtraction/*/*/StatisticsQA/ and, in the pp wagon, SubsampleComparison/.\n"
                      "  Longitudinal-ring outputs (_useRingZ, _useRingZT) in <consumerDir> are detected by name and"
                      " summarised as <family>_RingZ and <family>_RingZT.\n";
         return 1;
@@ -18502,8 +18929,14 @@ int main(int argc, char** argv) {
         else std::cerr << "  [Warning] massWindowSigma \"" << argv[7] << "\" is not a positive number: ignored\n";
     }
 
+    const std::string system = (argc > 8) ? argv[8] : "OO";
+    const std::string ooRefDir = (argc > 9) ? argv[9] : "";
+    const std::string subsampleDir = (argc > 10) ? argv[10] : "";
+    const std::string subsampleLabel = (argc > 11) ? argv[11] : "Subsample";
+    const std::string fullLabel = (argc > 12) ? argv[12] : "Full sample";
+
     auxiliarySummaryPlots(consumerDir, mcRefDir, ppRefDir, toyModelPath, doIndividual,
-                          sigExtractDir, massWindowSigma);
+                          sigExtractDir, massWindowSigma, system, ooRefDir, subsampleDir, subsampleLabel, fullLabel);
     return 0;
 }
 #endif

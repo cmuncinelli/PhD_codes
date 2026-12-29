@@ -10,6 +10,9 @@ It contains every script needed to go from a finished Hyperloop train run all th
 way to a `ConsumerResults_*.root` file ready for plotting -- plus a manual registry
 that gives each train run a human-readable name and a stable storage path.
 
+> For trains whose consumers already ran on Hyperloop, there are no AO2Ds to download: see
+> [`ConsumerResultsHY/`](../ConsumerResultsHY/README.md).
+
 ---
 
 ## Prerequisites -- O2 environment
@@ -66,13 +69,18 @@ DerivedDataHY/
 |-- train_registry.conf                    # Manual registry: maps train run IDs to folder names
 |-- init_wagon_structure.sh                # Creates the storage folder tree for all registered runs
 |-- download_hyperloop.sh                  # Main download orchestrator (call this one)
-|-- convert_alien_paths.sh                 # Adds the output folders of alien_paths.txt to the ledger, via alien_ls
-|-- download_files.sh                      # Generic parallel AliEN downloader (AO2D and AnalysisResults)
-|-- merge_analysis_results.sh              # hadd-merges the AnalysisResults files once all are downloaded
 |-- gen_input_paths.sh                     # Generates the O2 input file list (input_data_storage.txt)
 |-- runDerivedDataConsumer_HY.sh           # Runs the O2 consumer task on the downloaded AODs (batched)
 |-- run_all_wagons.sh                      # Optional: runs the full analysis chain for all wagons
-+-- convert_list_of_paths_XML_legacy.sh    # Legacy: extracts LFNs from MonALISA XML collections
++-- _legacy/                               # Old XML-based workflow
+
+common/                                    # Shared with ConsumerResultsHY/
+|-- train_registry.sh                      # Reads the registries (sourced by the other scripts)
+|-- align_registry.sh                      # Lines up the columns of the registries. Call it after editing them
+|-- download_helpers.sh                    # Lock, counts and summary of the downloads (sourced)
+|-- convert_alien_paths.sh                 # Adds the output folders of alien_paths.txt to the ledger, via alien_ls
+|-- download_files.sh                      # Generic parallel AliEN downloader (AO2D and AnalysisResults)
++-- merge_analysis_results.sh              # hadd-merges the AnalysisResults files once all are downloaded
 ```
 
 ---
@@ -87,7 +95,7 @@ the registry: one folder per dataset, one subfolder per wagon configuration.
 |-- consumer_configs/                       # dpl-config-DerivedConsumer-*.json used by run_all_wagons.sh
 |-- coordinator_logs/                       # run_all_wagons.sh logs, one per run, + logBashCoordinator_latest.log
 |-- LHC25ae_pass2/
-|   +-- ITSandTPC_min3ITS/                  # train run 634083
+|   +-- ITSandTPC_min3ITS/                  # train run 794736
 |       |-- alien_paths.txt                 # <- you fill this in (paste from HY)
 |       |-- aod_collections/                # <- legacy XML workflow only
 |       |-- download_ledger.txt             # auto-generated: index <-> grid folder of every file
@@ -130,13 +138,13 @@ the registry: one folder per dataset, one subfolder per wagon configuration.
 | [`train_registry.conf`](train_registry.conf) | Edit manually | Maps train run IDs --> dataset name, wagon shortname, storage path |
 | [`init_wagon_structure.sh`](init_wagon_structure.sh) | Yes | Scaffolds the full folder tree for every entry in the registry |
 | [`download_hyperloop.sh`](download_hyperloop.sh) | Yes | Orchestrates the full download pipeline for one train run |
-| [`convert_alien_paths.sh`](convert_alien_paths.sh) | Called by orchestrator | Reads `alien_paths.txt`, runs `alien_ls`, adds the new grid folders to `download_ledger.txt` |
-| [`download_files.sh`](download_files.sh) | Called by orchestrator | Generic parallel `alien_cp` downloader; skips already-present files, drops slow transfers, retries failed ones |
-| [`merge_analysis_results.sh`](merge_analysis_results.sh) | Called by orchestrator | Runs `hadd` on `AnalysisResults/`, only if no file is missing; keeps the individual files unless told otherwise |
+| [`convert_alien_paths.sh`](../common/convert_alien_paths.sh) | Called by orchestrator | Reads `alien_paths.txt`, runs `alien_ls`, adds the new grid folders to `download_ledger.txt` |
+| [`download_files.sh`](../common/download_files.sh) | Called by orchestrator | Generic parallel `alien_cp` downloader; skips already-present files, drops slow transfers, retries failed ones |
+| [`merge_analysis_results.sh`](../common/merge_analysis_results.sh) | Called by orchestrator | Runs `hadd` on `AnalysisResults/`, only if no file is missing; keeps the individual files unless told otherwise |
 | [`gen_input_paths.sh`](gen_input_paths.sh) | Called by orchestrator | Writes `input_data_storage.txt` with `file:` prefixed paths for O2 |
 | [`runDerivedDataConsumer_HY.sh`](runDerivedDataConsumer_HY.sh) | Yes | Runs the O2 consumer task; stages output into `results_consumer/`. Optionally pins the whole workflow to one NUMA node |
 | [`run_all_wagons.sh`](run_all_wagons.sh) | Optional | Runs consumer + ROOT macros for every wagon x config combination, `NUM_SLOTS` of them at a time from one job queue, plus per-wagon summary and AO2D QA passes |
-| [`convert_list_of_paths_XML_legacy.sh`](convert_list_of_paths_XML_legacy.sh) | Legacy | Extracts LFNs from MonALISA XML files (old XML-based workflow) |
+| [`convert_list_of_paths_XML_legacy.sh`](_legacy/convert_list_of_paths_XML_legacy.sh) | Legacy | Extracts LFNs from MonALISA XML files (old XML-based workflow) |
 
 ---
 
@@ -151,25 +159,28 @@ Follow these steps **in order** every time you register a brand-new train run.
 Open [`train_registry.conf`](train_registry.conf) and add one line:
 
 ```
-# TRAIN_RUN_ID  DATASET_NAME          WAGON_SHORTNAME    STORAGE_BASE
-634083          LHC25ae_pass2         ITSandTPC_min3ITS  /home/users/cicerodm/RingPol
+# TRAIN_RUN_ID  DATASET_NAME          WAGON_SHORTNAME    STORAGE_BASE                  HOST      SYSTEM  ENABLED  OBSERVATIONS
+794736          LHC25ae_pass2         ITSandTPC_min3ITS  /home/users/cicerodm/RingPol  jarvis15  OO      true
 ```
 
 Fields are whitespace-separated. Lines starting with `#` are ignored.
 Choose a `WAGON_SHORTNAME` that is short and unambiguous
-(e.g. `ITSandTPC_min3ITS`, `UsingTOF`).
+(e.g. `ITSandTPC_min3ITS`, `UsingTOF`). `HOST` is the machine that will store the
+AO2Ds: Steps 2 to 4 run there. See the
+[script reference](#train_registryconf) for every column.
 
 ---
 
 ### Step 2 -- Scaffold the folder structure
 
 ```bash
-./init_wagon_structure.sh
+./init_wagon_structure.sh           # every enabled wagon stored on this machine
+./init_wagon_structure.sh 830776    # or one train, enabled or not
 ```
 
-Reads the registry and creates every required subdirectory for **all**
-registered runs. Also creates a blank `alien_paths.txt` in each new wagon
-folder. Safe to re-run -- existing folders and files are never overwritten.
+Reads the registry and creates every required subdirectory. Also creates a blank
+`alien_paths.txt` in each new wagon folder. Safe to re-run -- existing folders and
+files are never overwritten.
 
 ---
 
@@ -197,16 +208,16 @@ handles all formats.
 > has been run in the current terminal before proceeding.
 
 ```bash
-./download_hyperloop.sh 634083
+./download_hyperloop.sh 794736
 ```
 
 This calls the helper scripts in sequence:
 
-1. [`convert_alien_paths.sh`](convert_alien_paths.sh) -- `alien_ls` each path --> adds the new grid folders to `download_ledger.txt`
-2. [`download_files.sh`](download_files.sh) -- downloads `AO2D_*.root` into `AO2Ds/`
-3. [`download_files.sh`](download_files.sh) -- downloads `AnalysisResults_*.root` into `AnalysisResults/`
+1. [`convert_alien_paths.sh`](../common/convert_alien_paths.sh) -- `alien_ls` each path --> adds the new grid folders to `download_ledger.txt`
+2. [`download_files.sh`](../common/download_files.sh) -- downloads `AO2D_*.root` into `AO2Ds/`
+3. [`download_files.sh`](../common/download_files.sh) -- downloads `AnalysisResults_*.root` into `AnalysisResults/`
 4. [`gen_input_paths.sh`](gen_input_paths.sh) -- writes `input_data_storage.txt`
-5. [`merge_analysis_results.sh`](merge_analysis_results.sh) -- `hadd`s all `AnalysisResults_*.root` --> `AnalysisResults_merged.root`, if none is missing
+5. [`merge_analysis_results.sh`](../common/merge_analysis_results.sh) -- `hadd`s all `AnalysisResults_*.root` --> `AnalysisResults_merged.root`, if none is missing
 
 It ends with a summary, whose `Status` line says either `ALL FILES COMPLETE` or
 `INCOMPLETE`. In the second case, run the same command again: only the files that
@@ -255,7 +266,7 @@ outputs with `hadd`. Output lands in:
 
 ### Step 7 -- (Optional) Run the full chain for all wagons at once
 
-If you want to process every registered wagon against every consumer config
+If you want to process every enabled wagon against every consumer config
 in a single unattended run, use:
 
 ```bash
@@ -267,7 +278,7 @@ in a single unattended run, use:
 - `--skip-forensics` (`-f`) skips Step 7. Useful when the AO2Ds have already
   been checked, or when they are no longer on disk.
 
-> **Important:** To overlay Monte Carlo, pp and/or Toy Model data on your final plots, ensure you update (if needed) the `MC_REF_DIR`, `PP_REF_DIR` and `TOY_MODEL_PATH` variables hardcoded at the top of the `run_all_wagons.sh` script.
+> **Important:** To overlay Monte Carlo, pp and/or Toy Model data on your final plots, ensure you update (if needed) the `MC_REF_DIR`, `PP_REF_DIR`, `OO_REF_DIR` and `TOY_MODEL_PATH` variables hardcoded at the top of the `run_all_wagons.sh` script.
 
 **Examples**
 ```
@@ -354,7 +365,7 @@ them are downloaded again, since the merged file cannot be extended reliably.
 ### B4 -- Running the full chain unattended
 
 Once all wagons are downloaded and configs are in place, `run_all_wagons.sh`
-iterates over every registry entry and every config file automatically:
+iterates over every enabled registry entry and every config file automatically:
 
 ```bash
 ./run_all_wagons.sh
@@ -398,16 +409,17 @@ if the repository moves. The other absolute paths at its top (default configs
 folder, coordinator log folder, MC, pp and Toy Model references) point at the
 data, not at the repository, so a repo move leaves them alone.
 
-To download straight to a storage machine, give both scripts a registry of its own,
-whose `STORAGE_BASE` is a path on that machine:
+To download straight to a storage machine, register the train with that machine as its
+`HOST` and a `STORAGE_BASE` that exists there, then run both scripts on it:
 
 ```bash
-./init_wagon_structure.sh /path/to/storage_registry.conf
-./download_hyperloop.sh <TRAIN_RUN_ID> /path/to/storage_registry.conf
+./init_wagon_structure.sh 830776    # on hadrex2
+./download_hyperloop.sh 830776
 ```
 
-A separate registry is needed because `init_wagon_structure.sh` creates the folders of
-**every** entry it reads.
+One registry serves every machine. `download_hyperloop.sh` refuses a train stored
+elsewhere, and `run_all_wagons.sh` runs only on `PROCESSING_HOST` (jarvis15).
+It does not process wagons stored on another machine yet: they are listed as skipped.
 
 ---
 
@@ -415,26 +427,50 @@ A separate registry is needed because `init_wagon_structure.sh` creates the fold
 
 ### [`train_registry.conf`](train_registry.conf)
 
-The single source of truth for all registered train runs. Maintained manually.
+The single source of truth for all registered train runs, on every machine. Maintained manually.
 
 ```
-# TRAIN_RUN_ID  DATASET_NAME          WAGON_SHORTNAME      STORAGE_BASE
-634083          LHC25ae_pass2         ITSandTPC_min3ITS    /home/users/cicerodm/RingPol
-634033          LHC25ae_pass2_small   ITSandTPC_min3ITS    /home/users/cicerodm/RingPol
-634032          LHC25ae_pass2_small   UsingTOF             /home/users/cicerodm/RingPol
-634031          LHC25ae_pass2_small   UsingTOF_min3ITS     /home/users/cicerodm/RingPol
-634030          LHC25ae_pass2_small   ITSandTPC            /home/users/cicerodm/RingPol
+# TRAIN_RUN_ID  DATASET_NAME       WAGON_SHORTNAME    STORAGE_BASE                  HOST      SYSTEM  ENABLED  OBSERVATIONS
+634083          LHC25ae_pass2      ITSandTPC_min3ITS  /home/users/cicerodm/RingPol  jarvis15  OO      false    Superseded by 794736
+794736          LHC25ae_pass2      ITSandTPC_min3ITS  /home/users/cicerodm/RingPol  jarvis15  OO      true
+830776          LHC26_pass1_Thin   ITSandTPC-pp25     /storage/ALICE                hadrex2   pp      false    Full pp 2026 dataset
 ```
+
+| Column | Meaning |
+|---|---|
+| `TRAIN_RUN_ID` | Hyperloop train run number |
+| `DATASET_NAME`, `WAGON_SHORTNAME` | Folder and subfolder of the wagon. `-` as the wagon means no subfolder |
+| `STORAGE_BASE` | Root of the RingPol data on the machine that stores the wagon |
+| `HOST` | That machine, as `hostname -s` prints it. Only it downloads the wagon |
+| `SYSTEM` | `OO`, `pp` or `PbPb`, also for simulations. `auxiliarySummaryPlots` names the wagon after it, and picks its [column](../README.md#which-wagon-fills-which-column) in the OO-against-pp plots |
+| `ENABLED` | `true` or `false`: whether `run_all_wagons.sh` processes the wagon. Trains are switched off here, never commented out |
+| `OBSERVATIONS` | Free text up to the end of the line, optional. No script reads it |
+
+On `HOST`, the wagon folder is `<STORAGE_BASE>/<DATASET_NAME>/<WAGON_SHORTNAME>`. The other
+machines reach it over NFS, with `/<HOST>` in front:
+`/hadrex2/storage/ALICE/LHC26_pass1_Thin/ITSandTPC-pp25`.
+
+All scripts read it through [`common/train_registry.sh`](../common/train_registry.sh), which stops on:
+
+- a row that is not in one of the two valid forms (all seven columns, or only the first four,
+  which mean "this machine, OO, enabled"), so a typo cannot silently disable a wagon;
+- two **enabled** trains with the same folder, which would overwrite each other's results.
+
+Type new rows with single spaces if you like: `../common/align_registry.sh` lines up the columns of
+both registries, and changes nothing else.
+
+If `hostname -s` does not give the name used in `HOST`, set `RINGPOL_HOST` to that name.
 
 ---
 
 ### [`init_wagon_structure.sh`](init_wagon_structure.sh)
 
 ```bash
-./init_wagon_structure.sh
+./init_wagon_structure.sh [REGISTRY] [TRAIN_RUN_ID ...]
 ```
 
-Reads the registry and creates the following tree for every entry:
+Creates the following tree for the given trains or, without train IDs, for every enabled
+wagon stored on this machine:
 ```
 <WAGON>/
   alien_paths.txt          <- blank; fill with AliEN paths from HY
@@ -444,8 +480,9 @@ Reads the registry and creates the following tree for every entry:
   results_consumer/logs/
   results_consumer/used_configs/
 ```
-Safe to re-run at any time. A hidden `.initialized` sentinel records the
-creation timestamp; subsequent runs skip already-initialized wagons.
+Safe to re-run at any time. A hidden `.initialized_consumer` sentinel records the
+train and the creation timestamp; subsequent runs skip already-initialized wagons, and
+`download_hyperloop.sh` refuses to download another train into that folder.
 
 > **Note:** `results_SigExtract/`, `results_DeltaErr/`, `results_CumulativePlots/`,
 > and `results_AuxPerConfig/` are *not* scaffolded by this script. Each is created
@@ -464,10 +501,12 @@ creation timestamp; subsequent runs skip already-initialized wagons.
 | --- | --- |
 | `-h`, `--help` | Show usage |
 | `-j N`, `--jobs N` | Download `N` files at once instead of `PARALLEL_FILES` (set in `download_files.sh`) |
+| `--slow-download` | No lower limit on the speed of a download, for files on slow storage |
 | `--purge` | Delete the individual `AnalysisResults_*.root` files once all of them are downloaded and merged |
 
 Main entry point. Looks up the train run in the registry (default:
-`train_registry.conf`), verifies `alien_paths.txt` is non-empty, then calls the helper
+`train_registry.conf`), whether it is enabled or not, and checks that this machine is the
+one that stores it. Then verifies `alien_paths.txt` is non-empty, and calls the helper
 scripts in order. No assumption is made about the current working directory. Only one
 instance can run per wagon.
 
@@ -478,10 +517,10 @@ every file of the ledger is on disk and the merge succeeded.
 
 ---
 
-### [`convert_alien_paths.sh`](convert_alien_paths.sh)
+### [`convert_alien_paths.sh`](../common/convert_alien_paths.sh)
 
 ```bash
-./convert_alien_paths.sh <WORK_DIR>
+../common/convert_alien_paths.sh <WORK_DIR> [--flat]
 ```
 
 Called automatically by the orchestrator. Reads `<WORK_DIR>/alien_paths.txt`
@@ -495,6 +534,9 @@ Expected grid structure (confirmed, one level deep):
 <alien_path>/002/AO2D.root
 ...
 ```
+
+`--flat` is for the trains of [`ConsumerResultsHY/`](../ConsumerResultsHY/README.md), whose `AnalysisResults.root` is
+directly in each path: the path itself goes to the ledger, and its numbered subdirectories are ignored.
 
 #### The ledger
 
@@ -527,10 +569,10 @@ nothing says which grid files those are.
 
 ---
 
-### [`download_files.sh`](download_files.sh)
+### [`download_files.sh`](../common/download_files.sh)
 
 ```bash
-./download_files.sh <LEDGER_FILE> <OUTPUT_DIR> <FILE_PREFIX> [PARALLEL_FILES]
+../common/download_files.sh <LEDGER_FILE> <OUTPUT_DIR> <FILE_PREFIX> [PARALLEL_FILES] [--slow-download]
 ```
 
 Called twice by the orchestrator -- once for AO2Ds and once for AnalysisResults.
@@ -544,7 +586,10 @@ recover a truncated file, which then merges without an error but with part of it
 gone. Whatever is in `.staging/` is partial, and is deleted on Ctrl+C and at the next start.
 
 **Slow or stuck transfers** are dropped when a file grows by less than `MIN_RATE` on
-average over `RATE_WINDOW` seconds. Files that failed are tried again after all the
+average over `RATE_WINDOW` seconds. The last few files may sit on a slow storage element, where
+no attempt will ever reach that rate, so the limit is lifted from the second pass on, once at most
+`SLOW_PASS_PERCENT` of the ledger is missing. `--slow-download` lifts it from the start. A transfer
+is then dropped only if nothing arrives for `STALL_WINDOW` seconds. Files that failed are tried again after all the
 others, since a storage element that is in trouble now is likely still in trouble a second
 later. The options of `alien_cp` do not do this job:
 
@@ -560,7 +605,9 @@ later. The options of `alien_cp` do not do this job:
 | `PARALLEL_FILES` | 4 | Files downloaded at once. The last lines of the output give the total rate, which tells whether more would help |
 | `MIN_RATE` | 500 kB/s | Slowest acceptable transfer |
 | `RATE_WINDOW` | 300 s | Time over which that rate is averaged |
-| `MAX_PASSES` | 3 | How many times the missing files are gone through |
+| `STALL_WINDOW` | 1800 s | Without that limit, how long a transfer may stay without any new data |
+| `MAX_PASSES` | 2 | How many times the missing files are gone through |
+| `SLOW_PASS_PERCENT` | 10% | From the second pass on, the limit is lifted if at most this share of the ledger is missing |
 | `MAX_FAILURES_IN_A_ROW` | 20 | Stop after this many: the grid token, the network or the disk is then the likely problem |
 | `MIN_FREE_GB` | 100 GB | Start no new download with less free disk space |
 
@@ -568,10 +615,10 @@ What `alien_cp` said about each failure is in `<OUTPUT_DIR>/download_failures.lo
 
 ---
 
-### [`merge_analysis_results.sh`](merge_analysis_results.sh)
+### [`merge_analysis_results.sh`](../common/merge_analysis_results.sh)
 
 ```bash
-./merge_analysis_results.sh <WORK_DIR> [--purge] [--allow-missing]
+../common/merge_analysis_results.sh <WORK_DIR> [--purge] [--allow-missing] [--output NAME] [--jobs N]
 ```
 
 Called automatically by the orchestrator. Runs `hadd -f` on the
@@ -584,6 +631,10 @@ file is left untouched, and the script exits non-zero.
   are lost on the grid.
 - The individual files are kept, unless `--purge` is given. `--purge` only deletes
   them once all of them are merged, and cannot be combined with `--allow-missing`.
+- Files whose ledger index is in `<WORK_DIR>/excluded_files.txt` (one per line) are left out on purpose.
+- The output of `hadd` goes to `<WORK_DIR>/hadd.log`, overwritten at every merge.
+- `--jobs N` merges with `N` processes, and `--output NAME` renames the merged file. The orchestrator
+  uses neither.
 
 ---
 
@@ -734,6 +785,7 @@ splits, merge lists and per-batch results.
 | --- | --- |
 | `-h`, `--help` | Show usage |
 | `-p`, `--post-process-only` | Skip Step 1 and run only the ROOT macros on existing output |
+| `-r`, `--hy-results` | Post-process the trains of [`ConsumerResultsHY/`](../ConsumerResultsHY/README.md): Steps 2 to 6 on the `ConsumerResults` files found in each wagon, whatever is in `CONSUMER_CONFIGS_DIR`. Implies `-p` and `-f`, and changes the default registry |
 | `-s`, `--skip-sig-extract` | Skip Step 3 (signal extraction) |
 | `-f`, `--skip-forensics` | Skip Step 7 (AO2D forensics) |
 | `-j N`, `--slots N` | Run `N` (wagon, config) jobs at once instead of `NUM_SLOTS` |
@@ -742,8 +794,8 @@ splits, merge lists and per-batch results.
 | `--cleanup` | Remove the compiled macro executables and exit immediately |
 | `--compile` | Compile the macro executables and exit, without running anything (with `--debug` for the debug build) |
 
-The master script for full local chain execution. Reads `train_registry.conf` to enumerate all
-wagons, then for every `dpl-config-DerivedConsumer-*.json` found in
+The master script for full local chain execution. Reads `train_registry.conf` to enumerate the
+enabled wagons, then for every `dpl-config-DerivedConsumer-*.json` found in
 `CONSUMER_CONFIGS_DIR` (default: `/home/users/cicerodm/RingPol/consumer_configs`)
 runs the following steps:
 
@@ -991,7 +1043,7 @@ The common source of skips is running with `-p` against a wagon whose consumer h
 
 ---
 
-### [`convert_list_of_paths_XML_legacy.sh`](convert_list_of_paths_XML_legacy.sh)
+### [`convert_list_of_paths_XML_legacy.sh`](_legacy/convert_list_of_paths_XML_legacy.sh)
 
 ```bash
 ./convert_list_of_paths_XML_legacy.sh <WORK_DIR>

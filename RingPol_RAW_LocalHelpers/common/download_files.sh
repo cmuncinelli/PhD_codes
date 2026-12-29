@@ -17,6 +17,10 @@
 #   command again: files already in place are skipped.
 #
 #   Failed files are tried again after all the others, up to MAX_PASSES times.
+#   A transfer slower than MIN_RATE counts as failed, since another attempt is often
+#   faster. That lower limit is lifted, and only a transfer that stopped is dropped:
+#     - from the second pass on, once few files are left (SLOW_PASS_PERCENT);
+#     - in every pass, with --slow-download.
 #   What alien_cp said about each failure goes to:
 #
 #     <OUTPUT_DIR>/download_failures.log
@@ -27,6 +31,7 @@
 #   $3 : FILE_PREFIX    -- file name on the grid without ".root", also used as
 #                          the output prefix ("AO2D" or "AnalysisResults")
 #   $4 : PARALLEL_FILES -- (optional) number of files downloaded at once
+#   --slow-download     -- (optional, anywhere) no lower limit on the speed
 #
 # Exit codes:
 #   0   : every file of the ledger is on disk
@@ -41,20 +46,30 @@
 PARALLEL_FILES=4            # Files downloaded at once (each one is a separate alien_cp)
 MIN_RATE=500000             # Slowest acceptable download, in bytes/s...
 RATE_WINDOW=300             # ...averaged over this many seconds
-MAX_PASSES=3                # Times the list of missing files is gone through
+STALL_WINDOW=1800           # Without that lower limit, drop a transfer only after this many seconds with nothing new
+MAX_PASSES=2                # Times the list of missing files is gone through
+SLOW_PASS_PERCENT=10        # From the second pass on, no lower limit if at most this % of the ledger is missing
 MAX_FAILURES_IN_A_ROW=20    # Stop there: the token, the network or the disk is the problem, not the files
 MIN_FREE_GB=100             # Start no new download with less free disk space than this
 
 ###############################################################################
 # Read and validate arguments
 ###############################################################################
+SLOW_DOWNLOAD=0
+ARGUMENTS=()
+for ARG in "$@"; do
+  if [ "$ARG" = "--slow-download" ]; then SLOW_DOWNLOAD=1; else ARGUMENTS+=("$ARG"); fi
+done
+set -- "${ARGUMENTS[@]}"
+
 if [ -z "$1" ] || [ -z "$2" ] || [ -z "$3" ]; then
-  echo "Usage: $0 <LEDGER_FILE> <OUTPUT_DIR> <FILE_PREFIX> [PARALLEL_FILES]"
+  echo "Usage: $0 <LEDGER_FILE> <OUTPUT_DIR> <FILE_PREFIX> [PARALLEL_FILES] [--slow-download]"
   echo ""
   echo "  LEDGER_FILE    : full path to download_ledger.txt"
   echo "  OUTPUT_DIR     : full path to the destination directory"
   echo "  FILE_PREFIX    : AO2D or AnalysisResults"
   echo "  PARALLEL_FILES : (optional) files downloaded at once (default: ${PARALLEL_FILES})"
+  echo "  --slow-download: (optional) no lower limit on the speed"
   exit 1
 fi
 
@@ -113,16 +128,17 @@ download_one_file() {
   setsid alien_cp "alien:${LFN}" "file:${STAGED}" > "$CP_LOG" 2>&1 < /dev/null &
   CP_PID=$!
 
-  # Minimum rate: every RATE_WINDOW seconds, the staged file must have grown enough. This also catches a stuck transfer.
-  # RATE_WINDOW has to be long: alien_cp writes in blocks of 4 MiB, and the first window includes its start-up.
+  # Minimum rate: every WINDOW seconds, the staged file must have grown by MIN_GROWTH (see the main loop). This also
+  # catches a stuck transfer, which is all it does without a lower limit on the speed.
+  # WINDOW has to be long: alien_cp writes in blocks of 4 MiB, and the first window includes its start-up.
   # Not done with alien_cp's own options: "-ratethreshold" sets a MAXIMUM rate (XRootD 5.9.8 mixes up its arguments), and
   # "-timeout" is for the whole file, whatever its size.
   while true; do
-    timeout "$RATE_WINDOW" tail --pid="$CP_PID" -s 0.2 -f /dev/null & # Ends with alien_cp, or after RATE_WINDOW
+    timeout "$WINDOW" tail --pid="$CP_PID" -s 0.2 -f /dev/null & # Ends with alien_cp, or after WINDOW
     wait $! && break
     SIZE=$(stat -c %s "$STAGED" 2>/dev/null || echo 0)
-    if (( SIZE - LAST_SIZE < MIN_RATE * RATE_WINDOW )); then
-      REASON="too slow: $(( (SIZE - LAST_SIZE) / RATE_WINDOW / 1000 )) kB/s in the last ${RATE_WINDOW} s"
+    if (( SIZE - LAST_SIZE < MIN_GROWTH )); then
+      REASON="too slow: $(( (SIZE - LAST_SIZE) / WINDOW / 1000 )) kB/s in the last ${WINDOW} s"
       kill -- "-$CP_PID" 2>/dev/null
       break
     fi
@@ -200,13 +216,25 @@ find_missing_files() {
 # Main download loop
 ###############################################################################
 STOP_REASON=""
+LEDGER_ROWS=$(grep -vc '^#' "$LEDGER_FILE")
 BYTES_BEFORE=$(du -sb "$OUTPUT_DIR" | cut -f1)
 
 for (( PASS = 1; PASS <= MAX_PASSES; PASS++ )); do
 
   find_missing_files
   [ ${#MISSING[@]} -eq 0 ] && break
-  echo "  Pass ${PASS}/${MAX_PASSES}: ${#MISSING[@]} ${FILE_PREFIX} file(s) to download, ${PARALLEL_FILES} at a time"
+
+  # What download_one_file asks of a transfer in this pass
+  if (( SLOW_DOWNLOAD == 1 || (PASS > 1 && ${#MISSING[@]} * 100 <= SLOW_PASS_PERCENT * LEDGER_ROWS) )); then
+    WINDOW=$STALL_WINDOW
+    MIN_GROWTH=1
+    SPEED_LIMIT="any speed"
+  else
+    WINDOW=$RATE_WINDOW
+    MIN_GROWTH=$(( MIN_RATE * RATE_WINDOW ))
+    SPEED_LIMIT="at least $(( MIN_RATE / 1000 )) kB/s each"
+  fi
+  echo "  Pass ${PASS}/${MAX_PASSES}: ${#MISSING[@]} ${FILE_PREFIX} file(s) to download, ${PARALLEL_FILES} at a time, ${SPEED_LIMIT}"
 
   POSITION=0
   for ROW in "${MISSING[@]}"; do
@@ -249,6 +277,9 @@ if [ -n "$STOP_REASON" ]; then
 fi
 echo "  Downloaded ${FETCHED} file(s), $(( BYTES_FETCHED / 1000000000 )) GB, in $(( SECONDS / 60 )) min ($(( BYTES_FETCHED / 1000000 / (SECONDS > 0 ? SECONDS : 1) )) MB/s in total)"
 echo "  Still missing: ${#MISSING[@]} file(s)"
+if [ ${#MISSING[@]} -gt 0 ] && [ $SLOW_DOWNLOAD -eq 0 ]; then
+  echo "  If they were only too slow (see ${FAILURES_LOG}), run again with --slow-download"
+fi
 echo "  Files are in: ${OUTPUT_DIR}"
 
 [ ${#MISSING[@]} -eq 0 ]
