@@ -143,6 +143,14 @@ MC_REF_DIR="/home/users/cicerodm/RingPol/LHC25h3c/ITSandTPC_min3ITS/results_cons
 # resampling or analysis-level cuts. The pp curves that need the others are absent from the summary (and listed in its log).
 PP_REF_DIR="/home/users/cicerodm/RingPol/LF_LHC26_pass1_LambdaJetPol/results_consumer"
 
+# A part of the PP_REF_DIR data that was analysed first, on its own: did its results survive the full statistics? Wherever
+# the pp column of the summary is PP_REF_DIR, it adds one point to pp in TemplateCorrection/NoSubtraction/'s StatisticsQA/,
+# and the summary of the PP_REF_DIR wagon also gets SubsampleComparison/. Leave PP_SUBSAMPLE_DIR empty to skip both. The
+# labels are how the plots call the two samples.
+PP_SUBSAMPLE_DIR="/home/users/cicerodm/RingPol/LHC26ac_pass1_Thin_medium/ITSandTPC-pp25/results_consumer"
+PP_SUBSAMPLE_LABEL="pp 2026 (medium dataset)"
+PP_REF_LABEL="pp 2026 (full dataset)"
+
 # And the latest OO dataset. The summary of a pp wagon (SYSTEM column of the registry) takes it as its reference instead of
 # PP_REF_DIR: in the plots that set OO against pp, the wagon is then the pp column, and this the OO one.
 OO_REF_DIR="/home/users/cicerodm/RingPol/LHC25ae_pass2/ITSandTPC/results_consumer"
@@ -1162,6 +1170,10 @@ for (( WAGON_IDX = 0; WAGON_IDX < ${#WAGON_DIRS[@]}; WAGON_IDX++ )); do
     # wagon's system and the OO reference: the macro uses the pp reference or the OO one, depending on the system.
     AUX_ARGS=("${WORK_DIR}/results_consumer" "${MC_REF_DIR}" "${PP_REF_DIR}" "${TOY_MODEL_PATH}" "${AUX_DO_INDIVIDUAL_COMPARISONS}"
               "${WORK_DIR}/results_SigExtract" "${SIGMA}" "${WAGON_SYSTEMS[$WAGON_IDX]}" "${OO_REF_DIR}")
+    # The pp column is PP_REF_DIR in every wagon but the other pp ones, which fill it themselves
+    if [ "${WAGON_SYSTEMS[$WAGON_IDX]}" != "pp" ] || [ "${WORK_DIR}/results_consumer" = "$PP_REF_DIR" ]; then
+      AUX_ARGS+=("${PP_SUBSAMPLE_DIR}" "${PP_SUBSAMPLE_LABEL}" "${PP_REF_LABEL}")
+    fi
     if [ $DEBUG_BUILD -eq 1 ]; then
       ## Earlier debug tests - Trying to catch a problem with RelabelRingDirectory()//TCollection::GarbageCollect//TList::Clear//TPad::Close (the destructor caller):
       # MALLOC_PERTURB_=204 "$AUXILIARY_PLOTS_EXE" "${WORK_DIR}/results_consumer" "${MC_REF_DIR}" "${PP_REF_DIR}" "${TOY_MODEL_PATH}" "${AUX_DO_INDIVIDUAL_COMPARISONS}" > "$AUX_LOG" 2>&1 < /dev/null
