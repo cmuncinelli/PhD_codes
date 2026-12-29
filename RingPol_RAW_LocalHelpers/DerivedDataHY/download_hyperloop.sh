@@ -62,13 +62,15 @@ FRAMEWORK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ###############################################################################
 # Paths to helper scripts and registry (all absolute)
 ###############################################################################
-CONVERT_ALIEN_SCRIPT="${FRAMEWORK_DIR}/convert_alien_paths.sh"
+COMMON_DIR="${FRAMEWORK_DIR}/../common"
+CONVERT_ALIEN_SCRIPT="${COMMON_DIR}/convert_alien_paths.sh"
 GEN_PATHS_SCRIPT="${FRAMEWORK_DIR}/gen_input_paths.sh"
-DOWNLOAD_SCRIPT="${FRAMEWORK_DIR}/download_files.sh"
-MERGE_SCRIPT="${FRAMEWORK_DIR}/merge_analysis_results.sh"
+DOWNLOAD_SCRIPT="${COMMON_DIR}/download_files.sh"
+MERGE_SCRIPT="${COMMON_DIR}/merge_analysis_results.sh"
 DEFAULT_REGISTRY="${FRAMEWORK_DIR}/train_registry.conf"
 
-source "${FRAMEWORK_DIR}/../common/train_registry.sh"
+source "${COMMON_DIR}/train_registry.sh"
+source "${COMMON_DIR}/download_helpers.sh"
 
 ###############################################################################
 # Read arguments
@@ -149,22 +151,8 @@ fi
 
 check_folder_train "${WORK_DIR}/.initialized_consumer" "$TRAIN_RUN_ID" || exit 1
 
-if ! grep -qE '[^[:space:]]' "${WORK_DIR}/alien_paths.txt"; then
-  echo "Error: alien_paths.txt exists but appears to be empty."
-  exit 1
-fi
-
-###############################################################################
-# One download at a time per wagon
-#
-# A second instance would empty the staging folder of the first one. The lock is
-# released by the system when the script ends, however it ends.
-###############################################################################
-exec 9> "${WORK_DIR}/.download.lock"
-if ! flock -n 9; then
-  echo "Error: another download is already running for: ${WORK_DIR}"
-  exit 1
-fi
+require_alien_paths "$WORK_DIR" || exit 1
+lock_downloads "$WORK_DIR" || exit 1
 
 # Ctrl+C: download_files.sh cleans up after itself, then this script stops too
 trap 'echo "Interrupted."; exit 130' INT TERM HUP
@@ -184,12 +172,6 @@ LISTING_STATUS="OK"
 }
 
 LEDGER_ROWS=$(grep -vc '^#' "$LEDGER_FILE" || true)
-
-# Count the files of one type on disk: count_files <DIR> <FILE_PREFIX>
-# Only complete files have their final name (see download_files.sh)
-count_files() {
-  find "$1" -maxdepth 1 -name "$2_*.root" 2>/dev/null | wc -l
-}
 
 AOD_BEFORE=$(count_files "${WORK_DIR}/AO2Ds" "AO2D")
 AR_BEFORE=$(count_files "${WORK_DIR}/AnalysisResults" "AnalysisResults")
@@ -248,40 +230,11 @@ fi
 #
 # Writes a human-readable report to a timestamped log file in WORK_DIR, from
 # the files on disk before and after the downloads.
-#
-# Metrics reported per file type:
-#   Total listed  : rows of the ledger
-#   Already had   : files that were on disk before this run
-#   Newly fetched : files downloaded in this run
-#   Remaining     : files that still need to be downloaded
 ###############################################################################
 echo ""
 echo "[Step 6] Writing download summary log..."
 
 AOD_AFTER=$(count_files "${WORK_DIR}/AO2Ds" "AO2D")
-
-# Helper: format a count and its percentage of total as "NNN (PP.PP%)"
-pct() {
-  local COUNT="$1"
-  local TOTAL="$2"
-  if [ "$TOTAL" -eq 0 ]; then
-    echo "${COUNT} (N/A)"
-  else
-    LC_NUMERIC=C awk -v count="$COUNT" -v total="$TOTAL" 'BEGIN { printf "%d (%.2f%%)", count, count * 100 / total }'
-  fi
-}
-
-# Helper: print the metrics of one file type
-#   print_metrics <NAME> <COUNT_BEFORE> <COUNT_AFTER>
-print_metrics() {
-  echo "  $1 files"
-  echo "  ---------------------"
-  printf "  %-20s : %s\n" "Total listed"   "$(pct "$LEDGER_ROWS"             "$LEDGER_ROWS")"
-  printf "  %-20s : %s\n" "Already had"    "$(pct "$2"                       "$LEDGER_ROWS")"
-  printf "  %-20s : %s\n" "Newly fetched"  "$(pct "$(( $3 - $2 ))"           "$LEDGER_ROWS")"
-  printf "  %-20s : %s\n" "Remaining"      "$(pct "$(( LEDGER_ROWS - $3 ))"  "$LEDGER_ROWS")"
-  echo ""
-}
 
 TIMESTAMP="$(date '+%Y-%m-%d %H:%M:%S')"
 TIMESTAMP_FILE="$(date '+%Y%m%d_%H%M%S')"
@@ -303,8 +256,8 @@ fi
   echo "  Timestamp    : ${TIMESTAMP}"
   echo "============================================================"
   echo ""
-  print_metrics "AO2D"            "$AOD_BEFORE" "$AOD_AFTER"
-  print_metrics "AnalysisResults" "$AR_BEFORE"  "$AR_AFTER"
+  print_metrics "AO2D"            "$LEDGER_ROWS" "$AOD_BEFORE" "$AOD_AFTER"
+  print_metrics "AnalysisResults" "$LEDGER_ROWS" "$AR_BEFORE"  "$AR_AFTER"
   echo "  Listing : ${LISTING_STATUS}"
   echo "  Merge   : ${MERGE_STATUS}"
   if [ $ALL_COMPLETE -eq 1 ]; then

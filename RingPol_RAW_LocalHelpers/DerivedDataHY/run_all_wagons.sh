@@ -36,6 +36,11 @@
 #   -h, --help                 Show this help message.
 #   -p, --post-process-only    Skip Step 1 (consumer) and run only the ROOT
 #                              macros (Steps 2, 3, 4, 5) on existing output.
+#   -r, --hy-results           Post-process the trains whose consumers already ran on
+#                              Hyperloop (ConsumerResultsHY/): Steps 2 to 6 on the
+#                              ConsumerResults files found in each wagon, whatever is in
+#                              CONSUMER_CONFIGS_DIR. Implies -p and -f, and the default
+#                              registry becomes ConsumerResultsHY/consumer_registry.conf.
 #   -s, --skip-sig-extract     Skip Step 3 (signal extraction) during execution.
 #   -f, --skip-forensics       Skip Step 7 (AO2D bit forensics). Useful when the
 #                              AO2Ds have already been checked or deleted.
@@ -112,6 +117,7 @@ FORENSICS_MACRO="${REPO_DIR}/RingPol_RAW_LocalHelpers/zvtxBitForensics.cxx"
 FRAMEWORK_DIR="${REPO_DIR}/RingPol_RAW_LocalHelpers/DerivedDataHY"
 CONSUMER_SCRIPT="${FRAMEWORK_DIR}/runDerivedDataConsumer_HY.sh"
 DEFAULT_REGISTRY="${FRAMEWORK_DIR}/train_registry.conf"
+HY_RESULTS_REGISTRY="${REPO_DIR}/RingPol_RAW_LocalHelpers/ConsumerResultsHY/consumer_registry.conf" # Default with --hy-results
 source "${REPO_DIR}/RingPol_RAW_LocalHelpers/common/train_registry.sh" || exit 1
 # Directory containing dpl-config-DerivedConsumer-*.json files.
 # Can be overridden by passing a path as $2.
@@ -224,6 +230,7 @@ UNCLASSIFIED_TAG="Unclassified"
 # ARGUMENT PARSING
 # ==============================================================================
 POST_PROCESS_ONLY=0
+HY_RESULTS=0
 SKIP_SIG_EXTRACT=0
 SKIP_FORENSICS=0
 DEBUG_BUILD=0
@@ -244,6 +251,13 @@ while [[ $# -gt 0 ]]; do
             ;;
         --post-process-only|-p)
             POST_PROCESS_ONLY=1
+            shift
+            ;;
+        --hy-results|-r)
+            HY_RESULTS=1
+            POST_PROCESS_ONLY=1
+            SKIP_FORENSICS=1
+            DEFAULT_REGISTRY="$HY_RESULTS_REGISTRY"
             shift
             ;;
         --skip-sig-extract|-s)
@@ -514,7 +528,7 @@ for REQUIRED in "$REGISTRY" "$CONSUMER_SCRIPT" \
   fi
 done
 
-if [ ! -d "$CONSUMER_CONFIGS_DIR" ]; then
+if [ $HY_RESULTS -eq 0 ] && [ ! -d "$CONSUMER_CONFIGS_DIR" ]; then
   echo "Error: CONSUMER_CONFIGS_DIR not found: ${CONSUMER_CONFIGS_DIR}"
   exit 1
 fi
@@ -536,10 +550,43 @@ if command -v parallel >/dev/null 2>&1; then
   USE_PARALLEL=1
 fi
 
+# Collect the enabled wagons of the registry, in its order
+read_registry "$REGISTRY" || exit 1
+WAGON_LABELS=()
+WAGON_DIRS=()
+for ROW in "${!REG_IDS[@]}"; do
+  [ "${REG_ENABLED[$ROW]}" -eq 1 ] || continue
+  # AO2Ds stored on another machine have to be staged on this one first, which is not implemented yet
+  if [ "${REG_HOSTS[$ROW]}" != "$THIS_HOST" ]; then
+    say "[main] ${REG_LABELS[$ROW]} SKIPPED: stored on ${REG_HOSTS[$ROW]}, and there is no staging to ${THIS_HOST} yet"
+    record_skip "${REG_LABELS[$ROW]} | ALL_CONFIGS | stored on ${REG_HOSTS[$ROW]}"
+    continue
+  fi
+  WAGON_LABELS+=("${REG_LABELS[$ROW]}")
+  WAGON_DIRS+=("${REG_DIRS[$ROW]}")
+done
+
+if [ ${#WAGON_DIRS[@]} -eq 0 ]; then
+  echo "Error: no enabled wagon stored on ${THIS_HOST} in registry: ${REGISTRY}"
+  exit 1
+fi
+
 # Collect consumer config files
 shopt -s nullglob
 CONFIG_FILES=("${CONSUMER_CONFIGS_DIR}"/dpl-config-DerivedConsumer-*.json)
+if [ $HY_RESULTS -eq 1 ]; then
+  # These consumers ran on Hyperloop, so we have no JSON of theirs: the configs are the ConsumerResults files of the
+  # wagons. They are listed as the JSON names they would have, since from here on only the names are used
+  CONSUMER_CONFIGS_DIR="none (the ConsumerResults files of each wagon)"
+  mapfile -t CONFIG_FILES < <(for WORK_DIR in "${WAGON_DIRS[@]}"; do printf '%s\n' "${WORK_DIR}/results_consumer"/ConsumerResults_*.root; done \
+    | sed -nE 's#.*/ConsumerResults_(.*)\.root$#dpl-config-DerivedConsumer-\1.json#p' | sort -u)
+fi
 shopt -u nullglob
+
+if [ $HY_RESULTS -eq 1 ] && [ ${#CONFIG_FILES[@]} -eq 0 ]; then
+  echo "Error: no ConsumerResults_*.root in any enabled wagon. Run ConsumerResultsHY/download_consumer_results.sh first."
+  exit 1
+fi
 
 if [ ${#CONFIG_FILES[@]} -eq 0 ]; then
   echo "Error: no dpl-config-DerivedConsumer-*.json files found in: ${CONSUMER_CONFIGS_DIR}"
@@ -625,27 +672,6 @@ for (( SLOT_IDX = 0; SLOT_IDX < NUM_SLOTS; SLOT_IDX++ )); do
   SLOT_REPORT+="${SLOT_REPORT:+, }S$((SLOT_IDX + 1)) $( [ -n "${SLOT_NODES[SLOT_IDX]}" ] && echo "node ${SLOT_NODES[SLOT_IDX]}" || echo "unbound" )"
 done
 
-# Collect the enabled wagons of the registry, in its order
-read_registry "$REGISTRY" || exit 1
-WAGON_LABELS=()
-WAGON_DIRS=()
-for ROW in "${!REG_IDS[@]}"; do
-  [ "${REG_ENABLED[$ROW]}" -eq 1 ] || continue
-  # AO2Ds stored on another machine have to be staged on this one first, which is not implemented yet
-  if [ "${REG_HOSTS[$ROW]}" != "$THIS_HOST" ]; then
-    say "[main] ${REG_LABELS[$ROW]} SKIPPED: stored on ${REG_HOSTS[$ROW]}, and there is no staging to ${THIS_HOST} yet"
-    record_skip "${REG_LABELS[$ROW]} | ALL_CONFIGS | stored on ${REG_HOSTS[$ROW]}"
-    continue
-  fi
-  WAGON_LABELS+=("${REG_LABELS[$ROW]}")
-  WAGON_DIRS+=("${REG_DIRS[$ROW]}")
-done
-
-if [ ${#WAGON_DIRS[@]} -eq 0 ]; then
-  echo "Error: no enabled wagon stored on ${THIS_HOST} in registry: ${REGISTRY}"
-  exit 1
-fi
-
 # ==============================================================================
 # JOB QUEUE
 # ==============================================================================
@@ -677,11 +703,17 @@ for (( WAGON_IDX = 0; WAGON_IDX < ${#WAGON_DIRS[@]}; WAGON_IDX++ )); do
     continue
   fi
   WAGON_NOT_PROCESSED+=(0)
+  NUM_JOBS_BEFORE=${#JOB_CONFIGS[@]}
   for CONFIG_FILE in "${ORDERED_CONFIGS[@]}"; do
+    # The Hyperloop wagons need not have the same configs: each one queues its own
+    if [ $HY_RESULTS -eq 1 ]; then
+      CFG_BASENAME=$(basename "$CONFIG_FILE" .json)
+      [ -f "${WAGON_DIRS[$WAGON_IDX]}/results_consumer/ConsumerResults_${CFG_BASENAME#dpl-config-DerivedConsumer-}.root" ] || continue
+    fi
     JOB_WAGONS+=("$WAGON_IDX")
     JOB_CONFIGS+=("$CONFIG_FILE")
   done
-  WAGON_NUM_JOBS+=("${#ORDERED_CONFIGS[@]}")
+  WAGON_NUM_JOBS+=($(( ${#JOB_CONFIGS[@]} - NUM_JOBS_BEFORE )))
 done
 
 # ==============================================================================
@@ -702,7 +734,7 @@ echo "  Slots        : ${NUM_SLOTS} (${SLOT_REPORT})"
 echo "  Configs Dir  : ${CONSUMER_CONFIGS_DIR}"
 echo "  Toy Model    : ${TOY_MODEL_PATH:-None}"
 echo "  Aux 1-vs-1   : $( [ "${AUX_DO_INDIVIDUAL_COMPARISONS}" = "1" ] && echo "ON" || echo "OFF (default)" )"
-echo "  Mode         : $( [ $POST_PROCESS_ONLY -eq 1 ] && echo 'POST-PROCESS ONLY' || echo 'FULL CHAIN' )$( [ $SKIP_SIG_EXTRACT -eq 1 ] && echo ' [SKIP SIG EXTRACT]' )$( [ $SKIP_FORENSICS -eq 1 ] && echo ' [SKIP FORENSICS]' )"
+echo "  Mode         : $( [ $POST_PROCESS_ONLY -eq 1 ] && echo 'POST-PROCESS ONLY' || echo 'FULL CHAIN' )$( [ $HY_RESULTS -eq 1 ] && echo ' [HY RESULTS]' )$( [ $SKIP_SIG_EXTRACT -eq 1 ] && echo ' [SKIP SIG EXTRACT]' )$( [ $SKIP_FORENSICS -eq 1 ] && echo ' [SKIP FORENSICS]' )"
 echo "  Fraction     : ${STAT_FRACTION} of each wagon's AO2Ds"
 echo "  Build        : $( [ $DEBUG_BUILD -eq 1 ] && echo 'DEBUG (-O0 -g, Step 6 under gdb)' || echo 'optimised' )"
 echo "  Forensics    : $( [ $SKIP_FORENSICS -eq 1 ] && echo 'skipped' || echo "${FORENSICS_JOBS} workers$( [ $USE_PARALLEL -eq 1 ] && echo ' (GNU parallel)' || echo ' (bash fallback)' )" )"
