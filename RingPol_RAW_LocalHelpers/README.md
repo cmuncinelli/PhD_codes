@@ -1870,8 +1870,8 @@ The pp 2026 data were first analysed on a medium sample (LHC26ac, `PP_SUBSAMPLE_
 medium sample is **contained** in the full one, about 1/30 of it, so the two are not independent measurements.
 
 `TemplateCorrection/NoSubtraction/<Species>/<Proxy>/StatisticsQA/` repeats the canvases of the folder above it that have a pp
-column (OO against pp, and pp alone), with the medium sample as one more point there, a green diamond. The final canvases
-themselves do not change. It is in the summary of every wagon whose pp column is `PP_REF_DIR`.
+column (OO against pp, and pp alone), with the medium sample's data and baseline there too, as green diamonds. The order is
+always full data, medium data, full baseline, medium baseline. The final canvases themselves do not change. It is in the summary of every wagon whose pp column is `PP_REF_DIR`.
 
 `SubsampleComparison/` is in the summary of the full pp wagon only, and sets the two samples side by side:
 

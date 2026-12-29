@@ -14115,9 +14115,9 @@ void TemplateRingZOf(FileCache& cache, const std::string& file, const std::strin
 //   with n = 1 for MixedJet and 5 for Template. Mix. Jet removes the event class's share alone (note 29, tab. keeps), so
 //   its set bounds that share; the template's set bounds all three.
 //   StatisticsQA/, where the pp data hold a part that was also analysed on its own (TemplateSubsample): the same plots n,
-//   n+1 and n+3, with that part as one more point in the pp columns, a diamond in its own colour: its data in plot n+1,
-//   its data and its baseline in the others. Did the result survive the full statistics? The two are not independent
-//   samples: SubsampleComparison/ has the errors of their differences.
+//   n+1 and n+3, with that part's data and baseline in the pp columns too, as diamonds in a colour of their own. In every
+//   plot the order is the full data, the part's data, the full baseline, the part's baseline. Did the result survive the
+//   full statistics? The two are not independent samples: SubsampleComparison/ has the errors of their differences.
 
 /// @brief The gradation's columns, in order: each removes one more share of the even fake (see the block comment above).
 enum TemplateGradationColumn { kGradData, kGradRandom, kGradMixed, kGradRotated, kGradRotatedAnalytic, kGradTemplate, kGradN };
@@ -14440,14 +14440,21 @@ void DrawTemplateRedux(const TemplateSystems& systems, const std::string& titleH
     }
 }
 
-/// @brief One more sample in a column of a Redux/ panel: values[slot] beside the two that are there, as filled and open
-///        diamonds, with its own entry in the key. An empty label leaves the key as it is.
-void AddSampleToColumn(PocPanel& pn, int column, const std::vector<ValErr>& values, const std::string& label) {
+/// @brief One more sample in a column of a Redux/ panel: its values[slot], as filled and open diamonds, with an entry in
+///        the key. An empty label leaves the key as it is.
+/// @param besideEach False: after the two points that are there. True: each value right after the point of the same slot,
+///                   and with its line style, for the columns whose two slots are two samples (the data and a baseline).
+void AddSampleToColumn(PocPanel& pn, int column, const std::vector<ValErr>& values, const std::string& label, bool besideEach = false) {
     const int colour = kGreen + 2, marker[2] = {33, 27}; // No other sample of these panels has the colour or the shape
+    // A column draws its points in the order in which the panel holds them
+    size_t at = std::find(pn.columnOf.begin(), pn.columnOf.end(), column) - pn.columnOf.begin();
     for (size_t slot = 0; slot < values.size(); ++slot) {
-        pn.columnOf.push_back(column);
-        pn.cfgs.push_back({"", label, colour, 1, marker[slot], false});
-        pn.vals.push_back(values[slot]);
+        const int lineStyle = besideEach ? pn.cfgs[at].lineStyle : 1;
+        at = besideEach ? at + 1 : pn.vals.size();
+        pn.columnOf.insert(pn.columnOf.begin() + at, column);
+        pn.cfgs.insert(pn.cfgs.begin() + at, VariationConfig{"", label, colour, lineStyle, marker[slot], false});
+        pn.vals.insert(pn.vals.begin() + at, values[slot]);
+        ++at; // The next slot's point of the panel
     }
     if (!label.empty()) pn.markerLegend.push_back({label, marker[0]});
 }
@@ -14522,7 +14529,7 @@ void DrawTemplateNoSubtraction(const TemplateSystems& systems, const std::string
         const std::string inPeakTitle = titleHead + ": " + pairText + ", " + regionKeys[0];
         DrawPocPanels({inPeak}, inPeakName, inPeakTitle, fileRoot, dirPath, false, true);
         if (part) {
-            AddSampleToColumn(inPeak, 1, {partValues[0].front()}, partLabel); // The data alone: plot n has its baseline
+            AddSampleToColumn(inPeak, 1, {partValues[0].front(), partValues[1].front()}, partLabel, true);
             DrawPocPanels({inPeak}, inPeakName, inPeakTitle, fileRoot, qaDir, false, true);
         }
         // Plots n+2 and n+3: one system each, the data and its baseline, InPeak and OutOfPeak side by side
@@ -18889,7 +18896,7 @@ int main(int argc, char** argv) {
                      " (run_all_wagons.sh passes its SIGMA); absent, they are InPeak and OutOfPeak.\n"
                      "  system is OO (default), pp or PbPb: the column of the OO-against-pp blocks that <consumerDir> fills. For pp,"
                      " ooRefDir fills the other one, and ppRefDir is not read.\n"
-                     "  subsampleDir holds the results of a part of the pp column's data: one more point for pp in"
+                     "  subsampleDir holds the results of a part of the pp column's data: its points beside those of pp in"
                      " TemplateCorrection/NoSubtraction/*/*/StatisticsQA/ and, in the pp wagon, SubsampleComparison/.\n"
                      "  Longitudinal-ring outputs (_useRingZ, _useRingZT) in <consumerDir> are detected by name and"
                      " summarised as <family>_RingZ and <family>_RingZT.\n";

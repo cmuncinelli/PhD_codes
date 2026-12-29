@@ -144,9 +144,9 @@ MC_REF_DIR="/home/users/cicerodm/RingPol/LHC25h3c/ITSandTPC_min3ITS/results_cons
 PP_REF_DIR="/home/users/cicerodm/RingPol/LF_LHC26_pass1_LambdaJetPol/results_consumer"
 
 # A part of the PP_REF_DIR data that was analysed first, on its own: did its results survive the full statistics? Wherever
-# the pp column of the summary is PP_REF_DIR, it adds one point to pp in TemplateCorrection/NoSubtraction/'s StatisticsQA/,
-# and the summary of the PP_REF_DIR wagon also gets SubsampleComparison/. Leave PP_SUBSAMPLE_DIR empty to skip both. The
-# labels are how the plots call the two samples.
+# the pp column of the summary is PP_REF_DIR, its points join those of pp in StatisticsQA/ (inside
+# TemplateCorrection/NoSubtraction/), and the summary of the PP_REF_DIR wagon also gets SubsampleComparison/. Leave
+# PP_SUBSAMPLE_DIR empty to skip both. The labels are how the plots call the two samples.
 PP_SUBSAMPLE_DIR="/home/users/cicerodm/RingPol/LHC26ac_pass1_Thin_medium/ITSandTPC-pp25/results_consumer"
 PP_SUBSAMPLE_LABEL="pp 2026 (medium dataset)"
 PP_REF_LABEL="pp 2026 (full dataset)"
