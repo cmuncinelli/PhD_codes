@@ -25,11 +25,14 @@
 * Exit code: 0 if there is nothing in the last three, 1 if there is, 2 if the comparison could not be made.
 *
 * The map has one "<old> <new>" pair per line, and "#" starts a comment. An address is <file>:<path in the file>, or only the
-* path when two files are compared. One that ends in "/" or ":" stands for everything below it:
+* path when two files are compared. One that ends in "/" or ":" stands for everything below it, and one that starts with the
+* two characters of "any folder", an asterisk and a slash, for the same address in every wagon:
 *
-*   results_consumer/auxiliarySummaryPlots.root:EQD/   results_consumer/story.root:EQD/   # Moved to another file
-*   results_consumer/auxiliarySummaryPlots.root:Old/   -                                  # Removed on purpose
-*   -   results_consumer/auxiliarySummaryPlots.root:Extra/                                # New on purpose
+*   PP/Synthetic/results_consumer/auxiliarySummaryPlots.root:EQD/   PP/Synthetic/results_consumer/story.root:EQD/   # Moved
+*   PP/Synthetic/results_consumer/auxiliarySummaryPlots.root:Old/   -                                              # Removed
+*   -   PP/Synthetic/results_consumer/auxiliarySummaryPlots.root:Extra/                                            # New
+*
+* (README.md has these examples for every wagon. Here, that asterisk and slash would end this comment)
 *
 * Two runs of the same code must give "identical" for everything. If they do not, something in it is random.
 * ============================================================
@@ -181,6 +184,11 @@ bool ReadAll(const std::map<std::string, std::string> (&files)[2], ObjectMap (&o
 
 struct MapRule { std::string from, to; int nUsed = 0; };
 
+const std::string ANY_FOLDER = "*/"; // At the start of an address
+
+bool IsFolder(const std::string& pattern) { return pattern.back() == '/' || pattern.back() == ':'; }
+bool IsAnywhere(const std::string& pattern) { return pattern.compare(0, ANY_FOLDER.size(), ANY_FOLDER) == 0; }
+
 bool ReadMap(const std::string& fileName, std::vector<MapRule>& rules) {
     std::ifstream in(fileName);
     if (!in) {
@@ -189,7 +197,6 @@ bool ReadMap(const std::string& fileName, std::vector<MapRule>& rules) {
     }
     int lineNumber = 0;
     bool ok = true;
-    auto isFolder = [](const std::string& address) { return address.back() == '/' || address.back() == ':'; };
     for (std::string line; std::getline(in, line);) {
         ++lineNumber;
         std::stringstream fields(line.substr(0, line.find('#')));
@@ -197,8 +204,8 @@ bool ReadMap(const std::string& fileName, std::vector<MapRule>& rules) {
         std::string extra;
         if (!(fields >> rule.from)) continue;
         if (!(fields >> rule.to) || (fields >> extra) || (rule.from == "-" && rule.to == "-") ||
-            (rule.from != "-" && rule.to != "-" && isFolder(rule.from) != isFolder(rule.to))) {
-            std::cerr << "Error: " << fileName << ", line " << lineNumber << " is not \"<old> <new>\", two objects or two folders: " << line << "\n";
+            (rule.from != "-" && rule.to != "-" && (IsFolder(rule.from) != IsFolder(rule.to) || IsAnywhere(rule.from) != IsAnywhere(rule.to)))) {
+            std::cerr << "Error: " << fileName << ", line " << lineNumber << " is not \"<old> <new>\", of the same kind (objects or folders, with or without \"*/\"): " << line << "\n";
             ok = false;
             continue;
         }
@@ -207,21 +214,42 @@ bool ReadMap(const std::string& fileName, std::vector<MapRule>& rules) {
     return ok;
 }
 
-/// @brief The most specific rule for an address, or nullptr. fromSide: match the old addresses, or the new ones.
-MapRule* FindRule(std::vector<MapRule>& rules, const std::string& address, bool fromSide) {
+/// @brief Whether an address is in a pattern of the map. For one that starts with "*/", before is set to what the asterisk stands for.
+bool Matches(const std::string& address, const std::string& pattern, std::string& before) {
+    auto matchesAt = [&](size_t start, const std::string& rest) {
+        return IsFolder(rest) ? address.compare(start, rest.size(), rest) == 0 : address.compare(start, std::string::npos, rest) == 0;
+    };
+    before.clear();
+    if (!IsAnywhere(pattern)) return matchesAt(0, pattern);
+    const std::string rest = pattern.substr(ANY_FOLDER.size());
+    for (size_t start = 0; start != std::string::npos; start = address.find('/', start), start += (start != std::string::npos)) {
+        if (!matchesAt(start, rest)) continue;
+        before = address.substr(0, start);
+        return true;
+    }
+    return false;
+}
+
+/// @brief The most specific rule for an address of "before", or nullptr. target is set to the address that it has in "after".
+MapRule* FindRule(std::vector<MapRule>& rules, const std::string& address, std::string& target) {
     MapRule* best = nullptr;
-    size_t bestLength = 0;
     for (MapRule& rule : rules) {
-        const std::string& pattern = fromSide ? rule.from : rule.to;
-        if (!fromSide && rule.from != "-") continue; // The new side only matters for what is new on purpose
-        if (pattern == "-" || pattern.size() < bestLength) continue;
-        const bool isFolder = pattern.back() == '/' || pattern.back() == ':';
-        if (isFolder ? address.compare(0, pattern.size(), pattern) == 0 : address == pattern) {
-            best = &rule;
-            bestLength = pattern.size();
-        }
+        std::string before;
+        if (rule.from == "-" || (best && rule.from.size() < best->from.size()) || !Matches(address, rule.from, before)) continue;
+        best = &rule;
+        if (rule.to == "-") continue;
+        const size_t nSkipped = IsAnywhere(rule.from) ? ANY_FOLDER.size() : 0;
+        target = before + rule.to.substr(nSkipped) + (IsFolder(rule.from) ? address.substr(before.size() + rule.from.size() - nSkipped) : "");
     }
     return best;
+}
+
+/// @brief The rule that says that an address of "after" is new on purpose, or nullptr.
+MapRule* FindRuleOfNew(std::vector<MapRule>& rules, const std::string& address) {
+    std::string before;
+    for (MapRule& rule : rules)
+        if (rule.from == "-" && Matches(address, rule.to, before)) return &rule;
+    return nullptr;
 }
 
 // ------------------------------------------------------------
@@ -594,7 +622,7 @@ int main(int argc, char** argv) {
     double largest = 0.;
     for (const auto& [address, before] : objects[0]) {
         std::string target = address;
-        if (MapRule* rule = FindRule(rules, address, true)) {
+        if (MapRule* rule = FindRule(rules, address, target)) {
             ++rule->nUsed;
             if (rule->to == "-") {
                 if (!objects[1].count(address)) continue; // Removed, as intended
@@ -602,8 +630,6 @@ int main(int argc, char** argv) {
                 matched.insert(address);
                 continue;
             }
-            const bool isFolder = rule->from.back() == '/' || rule->from.back() == ':';
-            target = isFolder ? rule->to + address.substr(rule->from.size()) : rule->to;
         }
         const std::string label = target == address ? address : address + " --> " + target;
         const auto found = objects[1].find(target);
@@ -639,7 +665,7 @@ int main(int argc, char** argv) {
     }
     for (const auto& [address, after] : objects[1]) {
         if (matched.count(address)) continue;
-        if (MapRule* rule = FindRule(rules, address, false)) ++rule->nUsed; // New, as intended
+        if (MapRule* rule = FindRuleOfNew(rules, address)) ++rule->nUsed; // New, as intended
         else report.Add(kNew, address);
     }
 

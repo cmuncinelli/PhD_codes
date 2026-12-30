@@ -35,12 +35,12 @@ The last line is `CLOSED` or `NOT CLOSED`. If it is not closed, the differences 
 Something that moved to another folder or file, that was removed, or that is new, goes in a map, one line each:
 
 ```
-results_consumer/auxiliarySummaryPlots.root:EQD/   results_consumer/story.root:EQD/   # Moved
-results_consumer/auxiliarySummaryPlots.root:Old/   -                                  # Removed
--   results_consumer/auxiliarySummaryPlots.root:Extra/                                # New
+*/results_consumer/auxiliarySummaryPlots.root:EQD/   */results_consumer/story.root:EQD/   # Moved
+*/results_consumer/auxiliarySummaryPlots.root:Old/   -                                    # Removed
+-   */results_consumer/auxiliarySummaryPlots.root:Extra/                                  # New
 ```
 
-The addresses start at the wagon, with its dataset (e.g. `PP/Synthetic/results_consumer/...`), exactly as the test prints them. Then:
+An address is written as the test prints it, `PP/Synthetic/results_consumer/...`, or with `*/` for every wagon. One that ends in `/` or `:` stands for everything below it. Then:
 
 ```bash
 ./run_closure.sh --map my_changes.txt
@@ -62,10 +62,21 @@ Both versions are compiled with `-O2 -ffp-contract=off`, not with the flags of a
 
 They have the shapes that the macros look for: a mass peak, a sine in phi, positive denominators. They have no physics in them, and each histogram is filled on its own, so the checks of one histogram against another complain in the logs. That is expected, and the same in both versions.
 
-What they do not cover:
+They run most of the code, but not all of it. Lines of each macro that run in the full test (measured on 2026-12-30):
 
-- the toy model, which has no synthetic file
-- the configurations that are not in the lists at the top of `run_closure.sh`
+| Macro | Lines |
+|---|---|
+| `auxiliarySummaryPlots.cxx` | 90% (also in the quick test) |
+| `zvtxBitForensics.cxx`, `makeCumulativeDCAdauProfile.cxx` | 92% |
+| `extractDeltaErrors.cxx` | 83% |
+| `signalExtractionRing.cxx` | 79% |
+| `auxiliaryPerConfigPlots.cxx` | 74% |
+
+What the summary does not draw from them:
+
+- `PerV0Subtraction/`, the $K^0_S$ comparison and the efficiency in bins of $\eta$, which need histograms that agree with each other
+- the wagons that refine the template's bins (`_templateAbsPhi36`, `_templateZVtx4`), which need other axes
+- the toy model, which has no synthetic file, and the one-to-one comparisons, which are off by default
 - whatever only happens with real data, as an empty bin or a fit that fails in some corner
 
 This is why the last test before merging is one with `--real`.

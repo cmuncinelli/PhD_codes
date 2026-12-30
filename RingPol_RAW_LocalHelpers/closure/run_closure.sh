@@ -312,10 +312,25 @@ run_version() {
   COORDINATOR=$(find "$RUN/repo/$FRAMEWORK" -name run_all_wagons.sh)
   [ ${#REAL_TRAINS[@]} -gt 0 ] && OPTIONS+=(-f)
   for ROW in "${WAGON_ROWS[@]}"; do
+    # In a process group of its own, so that stop_runs can reach the coordinator and everything it started
     RINGPOL_REPO_DIR="$RUN/repo" RINGPOL_SETTINGS="$RUN/settings.sh" \
-      bash "$COORDINATOR" "${OPTIONS[@]}" "$RUN/registries/${ROW%% *}.conf" "$RUN/configs" >> "$RUN/coordinator.out" 2>&1 < /dev/null || EXIT_CODE=$?
+      setsid bash "$COORDINATOR" "${OPTIONS[@]}" "$RUN/registries/${ROW%% *}.conf" "$RUN/configs" >> "$RUN/coordinator.out" 2>&1 < /dev/null &
+    echo $! > "$RUN/coordinator.pid"
+    wait $! || EXIT_CODE=$?
   done
   echo "$EXIT_CODE $(( SECONDS - START ))" > "$RUN/finished"
+}
+
+# Ctrl+C does not reach what a script runs in the background, so the two runs would go on without us
+stop_runs() {
+  echo ""
+  echo "Interrupted: stopping the runs. They cannot be reused."
+  kill "${RUN_PIDS[@]}" 2> /dev/null # First, or they would take the interrupted coordinators for finished ones
+  local RUN
+  for RUN in "${TO_RUN[@]}"; do
+    [ -f "$RUN/coordinator.pid" ] && kill -TERM -- "-$(cat "$RUN/coordinator.pid")" 2> /dev/null
+  done
+  exit 2
 }
 
 MODE=$( [ $QUICK -eq 1 ] && echo quick || echo full )
@@ -357,11 +372,13 @@ echo "           ${AFTER_RUN}"
 echo "========================================================"
 echo "Running $( [ ${#TO_RUN[@]} -eq 2 ] && echo "both versions at the same time" || echo "the new version" ). To follow it: tail -f ${AFTER_RUN}/coordinator.out"
 RUN_PIDS=()
+trap stop_runs INT TERM
 for RUN in "${TO_RUN[@]}"; do
   run_version "$RUN" &
   RUN_PIDS+=($!)
 done
 wait "${RUN_PIDS[@]}"
+trap - INT TERM
 for RUN in "$BEFORE_RUN" "$AFTER_RUN"; do
   read -r EXIT_CODE DURATION < "$RUN/finished"
   echo "  $( [ "$RUN" = "$BEFORE_RUN" ] && echo "Before" || echo "After " ) : $(( DURATION / 60 )) min $(( DURATION % 60 )) s"
