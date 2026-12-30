@@ -99,7 +99,9 @@
 # ==============================================================================
 
 # Root of the PhD_codes git repository. All macro paths are derived from here.
-REPO_DIR="/home/users/cicerodm/PhD_codes"
+# (RINGPOL_REPO_DIR and RINGPOL_SETTINGS, at the end of this section, are for closure/run_closure.sh, which runs two
+# versions of this script on a sandbox. In normal use neither is set.)
+REPO_DIR="${RINGPOL_REPO_DIR:-/home/users/cicerodm/PhD_codes}"
 
 # The only machine that runs this script ("hostname -s"). The others only store and download: without this check,
 # hadrex2 would start consumers on the wagons it stores.
@@ -241,6 +243,14 @@ POLL_INTERVAL=10
 # still run, queued last.
 SPECIES_ORDER=("BothHyperons" "JustLambda" "JustAntiLambda")
 UNCLASSIFIED_TAG="Unclassified"
+
+# Replaces the optimisation flags of the macros when set (closure/run_closure.sh explains why it needs others)
+OPTIMIZATION_FLAGS_OVERRIDE=""
+
+# A file that sets some of the variables above to other values, e.g. the reference folders of a sandbox
+if [ -n "${RINGPOL_SETTINGS:-}" ]; then
+  source "$RINGPOL_SETTINGS" || exit 1
+fi
 
 # ==============================================================================
 # ARGUMENT PARSING
@@ -468,6 +478,7 @@ compile_macros() {
                                                                                          # Also introduced -fno-trapping-math as there is no explicit usage of NaNs
                                                                                          # nor any expected unsafe divisions by zero appearing anywhere in the code!
   fi
+  [ -n "$OPTIMIZATION_FLAGS_OVERRIDE" ] && OPTIMIZATION_FLAGS="$OPTIMIZATION_FLAGS_OVERRIDE"
   ROOT_LIBS="$(root-config --glibs)"
 
   # Compile Step (Stops script if compilation fails)

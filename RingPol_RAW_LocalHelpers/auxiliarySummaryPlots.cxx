@@ -12376,8 +12376,13 @@ VariationConfig TemplateAnalyticLook(const VariationConfig& wagon) {
 // conservative, since the two share candidates.
 
 /// @brief Replicas of a template's inputs for its errors, with a fixed seed: a rerun gives the same errors. 50 put the
-///        error of an error at 10%, enough for error bars dominated by the data's own.
+///        error of an error at 10%, enough for error bars dominated by the data's own. The quick closure test
+///        (closure/run_closure.sh) compiles with fewer: it compares two versions of the code, and the errors only have to agree.
+#ifdef RINGPOL_QUICK_CLOSURE
+constexpr int kTemplateReplicas = 3;
+#else
 constexpr int kTemplateReplicas = 50;
+#endif
 constexpr UInt_t kTemplateReplicaSeed = 29;
 
 /// @brief A side moved by its statistical errors, for one replica (see the block comment). replica starts as a copy of
@@ -13231,7 +13236,11 @@ void DrawTemplateBaselines(TDirectory* fileRoot, const TemplateCellResult& resul
 //     Note27/Canvas_Q1OverP1VsEta_<Region>  q1/p1 of the data and every wagon, where |p1| >= 2 sigma (QA only)
 
 /// @brief Replicas of the refinement test, joint over the coarsenings. 30 suffice: its shifts are read against their size.
+#ifdef RINGPOL_QUICK_CLOSURE
+constexpr int kTemplateRefinementReplicas = 3;
+#else
 constexpr int kTemplateRefinementReplicas = 30;
+#endif
 /// @brief The refinement wagon (local config JustLambda_templateAbsPhi36) and the fold counts of both files, which the files
 ///        do not record: the nominal folds are the consumer's default templatePhiLambdaFolds (o2::constants::math::NSectors),
 ///        the refinement's its config's. To be read from the files once the phase axis title states them.

@@ -30,6 +30,7 @@ canvases.
 | [`DerivedDataHY/`](DerivedDataHY) | Downloading and analyzing Hyperloop-produced derived data. Holds the train registry and the coordinator script. See its [own README](DerivedDataHY/README.md). |
 | [`ConsumerResultsHY/`](ConsumerResultsHY) | Downloading and post-processing the output of consumers that already ran on Hyperloop. See its [own README](ConsumerResultsHY/README.md). |
 | [`common/`](common) | What the scripts of the two folders above share: the registry reader and the grid download scripts. |
+| [`closure/`](closure) | Closure tests: after a change in the macros or in the coordinator, are the plots, numbers and logs still the same? See its [own README](closure/README.md). |
 | [`JsonExamples/`](JsonExamples) | Example DPL workflow configs (`.json`): both-hyperon, $\Lambda$-only, $\bar\Lambda$-only, and full QA with permissive $p_{\rm T}$ cuts. |
 
 The C++ macros live at the top level of this folder. All but one are driven by
