@@ -71,8 +71,10 @@
 #include "TRandom3.h" // TemplateCorrection/: the replicas of the template's inputs
 #include "TROOT.h"
 #include <array>
+#include <atomic> // TemplateCorrection/: the replicas on several threads
 #include <memory>
 #include <numeric>    // std::accumulate
+#include <thread>
 #include <tuple>      // TemplateCorrection/Gradation/: the results keyed (system, species, proxy)
 
 // ---------------------------------------------------------
@@ -11283,6 +11285,8 @@ TemplateMap EvaluateTemplate(const TemplateSide& lambda, const TemplateSide& pai
     tmpl.sEdges = pair.ownEdges;
     tmpl.bEdges = lambda.ownEdges;
     const size_t nMap = static_cast<size_t>(tmpl.nS) * tmpl.nB;
+    // The sums are kept as [b * nS + s], the other way around than in the map: the innermost loop, over s, then runs along
+    // contiguous memory, and the compiler does several s at once. Every sum still adds its cells in the same order
     std::vector<double> numCos(nMap, 0.), numSin(nMap, 0.), denominator(nMap, 0.);
     std::vector<double> pairCount(tmpl.nS), weightCos(tmpl.nS), weightSin(tmpl.nS);
     for (int k = 0; k < lambda.nCells; ++k) {
@@ -11296,6 +11300,7 @@ TemplateMap EvaluateTemplate(const TemplateSide& lambda, const TemplateSide& pai
             weightCos[s] = analytic ? pairCount[s] * cBar->At(iEtaLambda, s) : pair.sum[1][idx];
             weightSin[s] = analytic ? 0. : pair.sum[2][idx];
             anyPair = anyPair || pairCount[s] > 0.;
+            if (!(pairCount[s] > 0.)) pairCount[s] = weightCos[s] = weightSin[s] = 0.; // Adds nothing below
         }
         if (!anyPair) continue;
         for (int b = 0; b < tmpl.nB; ++b) {
@@ -11303,25 +11308,28 @@ TemplateMap EvaluateTemplate(const TemplateSide& lambda, const TemplateSide& pai
             if (!(lambda.sum[0][idx] > 0.)) continue;
             const double fraction = lambda.sum[0][idx] / nK; // N_k(b)/N_k
             const double sumC = lambda.sum[1][idx] / nK, sumS = lambda.sum[2][idx] / nK;
-            for (int s = 0; s < tmpl.nS; ++s) {
-                if (!(pairCount[s] > 0.)) continue;
-                const size_t m = tmpl.Index(s, b);
-                numCos[m] += weightCos[s] * sumC;
-                numSin[m] += weightSin[s] * sumS;
-                denominator[m] += pairCount[s] * fraction;
-            }
+            double* cosRow = &numCos[static_cast<size_t>(b) * tmpl.nS];
+            double* sinRow = &numSin[static_cast<size_t>(b) * tmpl.nS];
+            double* countRow = &denominator[static_cast<size_t>(b) * tmpl.nS];
+            for (int s = 0; s < tmpl.nS; ++s) cosRow[s] += weightCos[s] * sumC;
+            if (!analytic)
+                for (int s = 0; s < tmpl.nS; ++s) sinRow[s] += weightSin[s] * sumS;
+            for (int s = 0; s < tmpl.nS; ++s) countRow[s] += pairCount[s] * fraction;
         }
     }
     tmpl.value.assign(nMap, 0.);
     tmpl.azimuthal.assign(nMap, 0.);
     tmpl.polar.assign(nMap, 0.);
-    tmpl.count = denominator;
-    for (size_t m = 0; m < nMap; ++m) {
-        if (!(denominator[m] > 0.)) continue;
-        tmpl.azimuthal[m] = numCos[m] / denominator[m];
-        tmpl.polar[m] = numSin[m] / denominator[m];
-        tmpl.value[m] = tmpl.azimuthal[m] + tmpl.polar[m];
-    }
+    tmpl.count.assign(nMap, 0.);
+    for (int s = 0; s < tmpl.nS; ++s)
+        for (int b = 0; b < tmpl.nB; ++b) {
+            const size_t m = tmpl.Index(s, b), from = static_cast<size_t>(b) * tmpl.nS + s;
+            tmpl.count[m] = denominator[from];
+            if (!(denominator[from] > 0.)) continue;
+            tmpl.azimuthal[m] = numCos[from] / denominator[from];
+            tmpl.polar[m] = numSin[from] / denominator[from];
+            tmpl.value[m] = tmpl.azimuthal[m] + tmpl.polar[m];
+        }
     tmpl.valid = true;
     return tmpl;
 }
@@ -12386,21 +12394,99 @@ constexpr int kTemplateReplicas = 50;
 #endif
 constexpr UInt_t kTemplateReplicaSeed = 29;
 
-/// @brief A side moved by its statistical errors, for one replica (see the block comment). replica starts as a copy of
-///        nominal; only its populated sums are overwritten, so an empty bin stays empty.
-void FluctuateTemplateSide(const TemplateSide& nominal, TemplateSide& replica, TRandom3& rng) {
-    for (size_t i = 0; i < nominal.sum[0].size(); ++i) {
-        const double n = nominal.sum[0][i];
-        if (!(n > 0.)) continue;
-        const double nReplica = std::max(0., n + std::sqrt(n) * rng.Gaus());
-        replica.sum[0][i] = nReplica;
-        for (int m = 1; m < kTplNMoments; ++m) {
-            const double mean = nominal.sum[m][i] / n;
-            const double variance = std::max(0., nominal.sumW2[m][i] / n - mean * mean);
-            const double error = (n > 1.) ? std::sqrt(variance / (n - 1.)) : 0.;
-            replica.sum[m][i] = nReplica * (mean + error * rng.Gaus());
+/// @brief The Gaussian numbers of all replicas: one fixed sequence, which every template reads from its beginning, replica after
+///        replica. The generator is copied every kStep numbers, so that a replica can go straight to its own part of the
+///        sequence, whichever thread computes it.
+class ReplicaNumbers {
+public:
+    /// @brief Extends the copies up to a position. Not for several threads at once: call it before starting them.
+    static void PrepareUpTo(size_t position) {
+        std::vector<TRandom3>& copies = Copies();
+        while (copies.size() * kStep <= position) {
+            TRandom3 next = copies.back();
+            for (size_t i = 0; i < kStep; ++i) next.Gaus();
+            copies.push_back(next);
         }
     }
+    /// @brief A generator whose next number is the one at a position (counted from 0).
+    static TRandom3 StartingAt(size_t position) {
+        TRandom3 rng = Copies()[position / kStep];
+        for (size_t i = position / kStep * kStep; i < position; ++i) rng.Gaus();
+        return rng;
+    }
+
+private:
+    static constexpr size_t kStep = 1 << 16;
+    static std::vector<TRandom3>& Copies() {
+        static std::vector<TRandom3> copies(1, TRandom3(kTemplateReplicaSeed));
+        return copies;
+    }
+};
+
+/// @brief How to move a side by its statistical errors (see the block comment): of each populated (cell, bin), its count and
+///        means with their errors, computed once for all the replicas.
+struct TemplateFluctuation {
+    struct Bin { size_t index; double n, sqrtN, mean[kTplNMoments], error[kTplNMoments]; }; // [0] of the last two is not used
+    std::vector<Bin> bins;
+
+    explicit TemplateFluctuation(const TemplateSide& nominal) {
+        for (size_t i = 0; i < nominal.sum[0].size(); ++i) {
+            const double n = nominal.sum[0][i];
+            if (!(n > 0.)) continue;
+            Bin bin{i, n, std::sqrt(n), {}, {}};
+            for (int m = 1; m < kTplNMoments; ++m) {
+                const double mean = nominal.sum[m][i] / n;
+                const double variance = std::max(0., nominal.sumW2[m][i] / n - mean * mean);
+                bin.mean[m] = mean;
+                bin.error[m] = (n > 1.) ? std::sqrt(variance / (n - 1.)) : 0.;
+            }
+            bins.push_back(bin);
+        }
+    }
+    size_t NumbersPerReplica() const { return bins.size() * kTplNMoments; }
+    /// @brief Writes a replica. It starts as a copy of nominal, and only its populated sums are overwritten: an empty bin stays empty.
+    void Apply(TemplateSide& replica, TRandom3& rng) const {
+        for (const Bin& bin : bins) {
+            const double nReplica = std::max(0., bin.n + bin.sqrtN * rng.Gaus());
+            replica.sum[0][bin.index] = nReplica;
+            for (int m = 1; m < kTplNMoments; ++m) replica.sum[m][bin.index] = nReplica * (bin.mean[m] + bin.error[m] * rng.Gaus());
+        }
+    }
+};
+
+/// @brief Threads for the replicas, on a machine that has them. More would mostly wait for the memory.
+constexpr unsigned kTemplateMaxThreads = 16;
+
+/**
+ * @brief Computes the replicas of a template's two sides on several threads: compute(replica number, Lambda side, pair side,
+ *        scratch) for each one. compute must write its result in a place of its own, and the caller then puts them together in
+ *        the order of the replicas, so the result does not depend on the number of threads.
+ * @tparam Scratch Memory that a thread reuses from one replica to the next.
+ */
+template <typename Scratch, typename Compute>
+void ForEachTemplateReplica(const TemplateSide& lambda, const TemplateSide& pair, int nReplicas, const Compute& compute) {
+    if (nReplicas <= 0) return;
+    const TemplateFluctuation moveLambda(lambda), movePair(pair);
+    const size_t numbersPerReplica = moveLambda.NumbersPerReplica() + movePair.NumbersPerReplica();
+    ReplicaNumbers::PrepareUpTo(numbersPerReplica * nReplicas);
+    std::atomic<int> next{0};
+    auto work = [&]() {
+        TemplateSide lambdaReplica = lambda, pairReplica = pair;
+        for (TemplateSide* side : {&lambdaReplica, &pairReplica}) // Nothing reads the errors of a replica: less memory to carry around
+            for (std::vector<double>& sumW2 : side->sumW2) std::vector<double>().swap(sumW2);
+        Scratch scratch;
+        for (int r = next++; r < nReplicas; r = next++) {
+            TRandom3 rng = ReplicaNumbers::StartingAt(numbersPerReplica * r);
+            moveLambda.Apply(lambdaReplica, rng);
+            movePair.Apply(pairReplica, rng);
+            compute(r, lambdaReplica, pairReplica, scratch);
+        }
+    };
+    std::vector<std::thread> threads;
+    const unsigned nThreads = std::clamp(std::thread::hardware_concurrency(), 1u, std::min<unsigned>(kTemplateMaxThreads, nReplicas));
+    for (unsigned t = 1; t < nThreads; ++t) threads.emplace_back(work);
+    work(); // This thread too
+    for (std::thread& thread : threads) thread.join();
 }
 
 /// @brief A Lambda side carrying a ring A n_own with A = 1 (T26): at first order and for isotropic decays a candidate's
@@ -12699,15 +12785,15 @@ void RunTemplatePredictions(const TemplateSide& lambda, const TemplateSide& pair
             spreads[i].oddPoints[p].resize(nominal[i].paired[p].oddPoints.size());
         }
     }
-    TRandom3 rng(kTemplateReplicaSeed);
-    TemplateSide lambdaReplica = lambda, pairReplica = pair;
     const std::array<ValErr TemplateSliceValues::*, 5> allValues = {&TemplateSliceValues::p0, &TemplateSliceValues::p1,
                                                                     &TemplateSliceValues::q1, &TemplateSliceValues::aPop,
                                                                     &TemplateSliceValues::b};
-    for (int r = 0; r < nReplicas; ++r) {
-        FluctuateTemplateSide(lambda, lambdaReplica, rng);
-        FluctuateTemplateSide(pair, pairReplica, rng);
-        const std::vector<Read> reads = readAll(evaluateAll(lambdaReplica, pairReplica));
+    struct NoScratch {};
+    std::vector<std::vector<Read>> replicaReads(std::max(0, nReplicas));
+    ForEachTemplateReplica<NoScratch>(lambda, pair, nReplicas, [&](int r, const TemplateSide& l, const TemplateSide& p, NoScratch&) {
+        replicaReads[r] = readAll(evaluateAll(l, p));
+    });
+    for (const std::vector<Read>& reads : replicaReads) {
         for (size_t i = 0; i < specs.size(); ++i) {
             Spreads& sp = spreads[i];
             for (size_t k = 0; k < sp.values.size() && k < reads[i].values.size(); ++k) {
@@ -13484,8 +13570,18 @@ void DrawTemplateNearFar(TDirectory* fileRoot, const TemplateSide& lambda, const
  * @brief A side with its cell axes merged in memory (the maps LoadTemplateSide takes), for coarser cells from an already
  *        read side: sums and Sumw2 add over the merged cells. A cell bin a map leaves out (-1) goes to the flows.
  */
-TemplateSide MergeTemplateSide(const TemplateSide& side, const TemplateMerge& merge) {
-    TemplateSide out = side;
+/// @param out The merged side. Its memory is reused, if it already held one.
+void MergeTemplateSide(const TemplateSide& side, const TemplateMerge& merge, TemplateSide& out) {
+    out.valid = side.valid;
+    out.nCellBins = side.nCellBins;
+    out.cellEdges = side.cellEdges;
+    out.cellTitles = side.cellTitles;
+    out.ownEdges = side.ownEdges;
+    out.ownTitle = side.ownTitle;
+    out.nOwn = side.nOwn;
+    out.flowCounts = side.flowCounts;
+    out.flowsByAxis = side.flowsByAxis;
+    out.filledBins = side.filledBins;
     std::array<std::vector<int>, kTplNCellAxes> toCellBin;
     for (int a = 0; a < kTplNCellAxes; ++a) {
         if (merge[a].toCellBin.empty()) {
@@ -13501,7 +13597,7 @@ TemplateSide MergeTemplateSide(const TemplateSide& side, const TemplateMerge& me
     const size_t nValues = static_cast<size_t>(kTplNRegions) * out.nCells * out.nOwn;
     for (int m = 0; m < kTplNMoments; ++m) {
         out.sum[m].assign(nValues, 0.);
-        out.sumW2[m].assign(nValues, 0.);
+        out.sumW2[m].assign(side.sumW2[m].empty() ? 0 : nValues, 0.); // A replica has none (ForEachTemplateReplica)
     }
     for (int k = 0; k < side.nCells; ++k) {
         const std::array<int, kTplNCellAxes> bins = side.BinsOf(k);
@@ -13511,20 +13607,24 @@ TemplateSide MergeTemplateSide(const TemplateSide& side, const TemplateMerge& me
             merged[a] = toCellBin[a][bins[a]];
             kept = merged[a] >= 0;
         }
-        for (int r = 0; r < kTplNRegions; ++r)
-            for (int o = 0; o < side.nOwn; ++o) {
-                const size_t from = side.Index(r, k, o);
-                if (!kept) {
-                    out.flowCounts += side.sum[0][from];
-                    continue;
-                }
-                const size_t to = out.Index(r, out.CellOf(merged), o);
-                for (int m = 0; m < kTplNMoments; ++m) {
-                    out.sum[m][to] += side.sum[m][from];
-                    out.sumW2[m][to] += side.sumW2[m][from];
-                }
+        for (int r = 0; r < kTplNRegions; ++r) {
+            const size_t from = side.Index(r, k, 0);
+            if (!kept) {
+                for (int o = 0; o < side.nOwn; ++o) out.flowCounts += side.sum[0][from + o];
+                continue;
             }
+            const size_t to = out.Index(r, out.CellOf(merged), 0);
+            for (int m = 0; m < kTplNMoments; ++m) {
+                for (int o = 0; o < side.nOwn; ++o) out.sum[m][to + o] += side.sum[m][from + o];
+                if (side.sumW2[m].empty()) continue;
+                for (int o = 0; o < side.nOwn; ++o) out.sumW2[m][to + o] += side.sumW2[m][from + o];
+            }
+        }
     }
+}
+TemplateSide MergeTemplateSide(const TemplateSide& side, const TemplateMerge& merge) {
+    TemplateSide out;
+    MergeTemplateSide(side, merge, out);
     return out;
 }
 
@@ -13558,35 +13658,39 @@ void TemplateVariantShifts(const TemplateSide& lambda, const TemplateSide& pair,
     for (int r = 0; r < kTplNRegions; ++r)
         for (const TemplateTargetSlice& slice : tg.targets[kTgtData][r].slices)
             targetValues[r].push_back(slice.valid ? TemplateValuesOf(slice.bins) : TemplateSliceValues{});
-    auto evens = [&](const TemplateSide& l, const TemplateSide& p, std::vector<std::array<double, kTplNRegions>>& out,
-                     std::vector<std::array<bool, kTplNRegions>>& ok) {
-        out.assign(variants.size(), {0., 0.});
-        ok.assign(variants.size(), {false, false});
+    struct Evens { std::vector<std::array<double, kTplNRegions>> value; std::vector<std::array<bool, kTplNRegions>> ok; }; // [variant][region]
+    struct MergedSides { TemplateSide lambda, pair; };
+    auto evens = [&](const TemplateSide& l, const TemplateSide& p, MergedSides& merged) {
+        Evens out;
+        out.value.assign(variants.size(), {0., 0.});
+        out.ok.assign(variants.size(), {false, false});
         for (size_t v = 0; v < variants.size(); ++v) {
-            const TemplateSide lv = MergeTemplateSide(l, variants[v].merge), pv = MergeTemplateSide(p, variants[v].merge);
+            const TemplateMerge& merge = variants[v].merge;
+            const bool isSame = std::all_of(merge.begin(), merge.end(), [](const auto& axis) { return axis.toCellBin.empty(); });
+            if (!isSame) {
+                MergeTemplateSide(l, merge, merged.lambda);
+                MergeTemplateSide(p, merge, merged.pair);
+            }
             for (int r = 0; r < kTplNRegions; ++r)
-                ok[v][r] = TemplateEvenPart(lv, pv, r, tg.targets[kTgtData][r], targetValues[r], tg.slices, tg.mirror, out[v][r]);
+                out.ok[v][r] = TemplateEvenPart(isSame ? l : merged.lambda, isSame ? p : merged.pair, r, tg.targets[kTgtData][r], targetValues[r],
+                                                tg.slices, tg.mirror, out.value[v][r]);
         }
+        return out;
     };
-    std::vector<std::array<double, kTplNRegions>> nominal;
-    std::vector<std::array<bool, kTplNRegions>> nominalOk;
-    evens(lambda, pair, nominal, nominalOk);
+    MergedSides mergedNominal;
+    const Evens nominal = evens(lambda, pair, mergedNominal);
     std::vector<std::array<TemplateSpread, kTplNRegions>> spreads(variants.size());
-    TRandom3 rng(kTemplateReplicaSeed);
-    TemplateSide lambdaReplica = lambda, pairReplica = pair;
-    for (int rep = 0; rep < kTemplateRefinementReplicas; ++rep) {
-        FluctuateTemplateSide(lambda, lambdaReplica, rng);
-        FluctuateTemplateSide(pair, pairReplica, rng);
-        std::vector<std::array<double, kTplNRegions>> replica;
-        std::vector<std::array<bool, kTplNRegions>> replicaOk;
-        evens(lambdaReplica, pairReplica, replica, replicaOk);
+    std::vector<Evens> replicas(kTemplateRefinementReplicas);
+    ForEachTemplateReplica<MergedSides>(lambda, pair, kTemplateRefinementReplicas, [&](int rep, const TemplateSide& l, const TemplateSide& p, MergedSides& merged) {
+        replicas[rep] = evens(l, p, merged);
+    });
+    for (const Evens& replica : replicas)
         for (size_t v = 1; v < variants.size(); ++v)
             for (int r = 0; r < kTplNRegions; ++r)
-                if (replicaOk[v][r] && replicaOk[0][r]) spreads[v][r].Add(replica[v][r] - replica[0][r]);
-    }
+                if (replica.ok[v][r] && replica.ok[0][r]) spreads[v][r].Add(replica.value[v][r] - replica.value[0][r]);
     for (size_t v = 0; v < variants.size(); ++v)
         for (int r = 0; r < kTplNRegions; ++r)
-            if (nominalOk[v][r] && nominalOk[0][r]) shifts[v][r] = {nominal[v][r] - nominal[0][r], spreads[v][r].Std()};
+            if (nominal.ok[v][r] && nominal.ok[0][r]) shifts[v][r] = {nominal.value[v][r] - nominal.value[0][r], spreads[v][r].Std()};
 }
 
 /**
