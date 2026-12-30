@@ -69,6 +69,7 @@
 #include "THnBase.h"  // TemplateCorrection/: the consumer's THnSparse (read through THnBase, so a dense THn reads the same)
 #include "TH2D.h"
 #include "TRandom3.h" // TemplateCorrection/: the replicas of the template's inputs
+#include "TROOT.h"
 #include <array>
 #include <memory>
 #include <numeric>    // std::accumulate
@@ -15886,6 +15887,10 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
 
     // 4. Create the output file
     std::string outFilePath = consumerDir + "/auxiliarySummaryPlots.root";
+    // When an object that was ever attached to a folder is deleted, ROOT looks for it in every open file, folder by folder. The
+    // output has thousands of folders, and the plots delete histograms all the time: that was most of the run time. A histogram
+    // already leaves its own folder when it is deleted, so nothing needs that search
+    gROOT->GetListOfCleanups()->Remove(gROOT->GetListOfFiles());
     TFile* fOut = new TFile(outFilePath.c_str(), "RECREATE");
     if (!fOut || fOut->IsZombie()) {
         std::cerr << "[Error] Could not create output file: " << outFilePath << std::endl;
