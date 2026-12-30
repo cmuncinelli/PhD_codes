@@ -619,6 +619,11 @@ int main(int argc, char** argv) {
     std::cout << " Before : " << inputs[0] << " (" << objects[0].size() << " objects in " << files[0].size() << " file(s))\n"
               << " After  : " << inputs[1] << " (" << objects[1].size() << " objects in " << files[1].size() << " file(s))\n";
 
+    if (objects[0].empty() || objects[1].empty()) {
+        std::cerr << "Error: there is nothing to compare: no object at all in " << (objects[0].empty() ? inputs[0] : inputs[1]) << "\n";
+        return 2;
+    }
+
     Report report;
     ObjectReader reader;
     std::set<std::string> matched; // Addresses of "after" that some object of "before" corresponds to

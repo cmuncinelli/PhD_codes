@@ -15,6 +15,9 @@
 #   on the same inputs. Then every output is compared. Neither the checkout nor the
 #   real wagons are written to.
 #
+#   While they run, the terminal shows the progress of the new version, and of the
+#   earlier one only the lines of its coordinator ([main]) and its failures.
+#
 #   What is compared:
 #     - the outcome of each step (OK, FAILED, SKIPPED)
 #     - every object of every .root file (comparePostProcessing.cxx)
@@ -145,13 +148,14 @@ if [ $CLEAN -eq 1 ]; then
 fi
 
 command -v root-config > /dev/null || fail "root-config not found: load the O2 environment first"
+export DISPLAY="${DISPLAY:-none}" # Nothing here opens a window. Without any value, every ROOT program warns about it
 export RINGPOL_HOST="${RINGPOL_HOST:-$(hostname -s)}" # Read by common/train_registry.sh, here and in the sandboxes
 
 BEFORE_COMMIT="" # Stays empty with --self
 if [ $SELF -eq 0 ]; then
   BEFORE_COMMIT=$(git -C "$REPO" rev-parse --verify --quiet "${BEFORE}^{commit}") || fail "not a commit, branch or tag of this repository: ${BEFORE}"
-  git -C "$REPO" grep -q RINGPOL_SETTINGS "$BEFORE_COMMIT" -- "$FRAMEWORK/*run_all_wagons.sh" \
-    || fail "${BEFORE} is older than this test: its run_all_wagons.sh has no sandbox mode (RINGPOL_SETTINGS)"
+  coordinator_has() { git -C "$REPO" grep -q "$1" "$BEFORE_COMMIT" -- "$FRAMEWORK/*run_all_wagons.sh"; }
+  coordinator_has RINGPOL_SETTINGS || fail "${BEFORE} is older than this test: its run_all_wagons.sh has no sandbox mode (RINGPOL_SETTINGS)"
 fi
 
 # ==============================================================================
@@ -224,7 +228,7 @@ if [ ${#REAL_TRAINS[@]} -eq 0 ]; then
   fi
   WAGON_ROWS=() # ID, dataset, wagon, system, real folder
   [ $QUICK -eq 0 ] && WAGON_ROWS+=("1 OO Synthetic OO ${DATA_DIR}/OO")
-  WAGON_ROWS+=("2 PP Synthetic pp ${DATA_DIR}/PP") # After OO, whose results are its reference
+  WAGON_ROWS+=("2 PP Synthetic pp ${DATA_DIR}/PP")
 else
   source "${REPO}/${FRAMEWORK}/common/train_registry.sh" || exit 2
   WAGON_ROWS=()
@@ -244,6 +248,11 @@ else
   DATA_KEY+="-$(for ROW in "${WAGON_ROWS[@]}"; do stat -L -c '%n %s %Y' "${ROW##* }"/results_consumer/ConsumerResults_*.root; done | sha1sum | cut -c1-10)"
 fi
 
+# In an older version, a summary did not wait for a reference wagon of the same run, so its output depended on the timing
+if [ $SELF -eq 0 ] && [ ${#WAGON_ROWS[@]} -gt 1 ] && ! coordinator_has wait_for_jobs; then
+  fail "in ${BEFORE}, run_all_wagons.sh does not wait for the reference wagons: compare it on one wagon at a time (--quick, or one --real)"
+fi
+
 # ==============================================================================
 # THE TWO RUNS
 # ==============================================================================
@@ -260,10 +269,12 @@ export_version() {
   fi
 }
 
-# Links the inputs in $1/wagons, and writes the settings of its coordinator, and a registry for each wagon
+# Links the inputs in $1/wagons, and writes the registry and the settings of its coordinator
 prepare_sandbox() {
   local RUN="$1" ROW ID DATASET WAGON SYSTEM SOURCE FOLDER FILE NAME
-  mkdir -p "$RUN/configs" "$RUN/registries"
+  mkdir -p "$RUN/configs"
+  : > "$RUN/registry.conf"
+  : > "$RUN/coordinator.out"
   {
     echo "PROCESSING_HOST=\"${RINGPOL_HOST}\""
     echo "COORD_LOG_DIR=\"${RUN}/coordinator_logs\""
@@ -277,7 +288,7 @@ prepare_sandbox() {
     FOLDER="$RUN/wagons/$DATASET"
     [ "$WAGON" != "-" ] && FOLDER+="/$WAGON"
     mkdir -p "$FOLDER/results_consumer"
-    echo "$ID $DATASET $WAGON $RUN/wagons $RINGPOL_HOST $SYSTEM true" > "$RUN/registries/${ID}.conf"
+    echo "$ID $DATASET $WAGON $RUN/wagons $RINGPOL_HOST $SYSTEM true" >> "$RUN/registry.conf"
     for FILE in "$SOURCE"/results_consumer/ConsumerResults_*.root; do
       ln -s "$FILE" "$FOLDER/results_consumer/"
       NAME=$(basename "$FILE" .root)
@@ -304,21 +315,28 @@ prepare_sandbox() {
   echo "true" >> "$RUN/settings.sh" # The exit code of the file must not be the one of its last test
 }
 
-# Runs the coordinator of the version in $1, which leaves its exit code and its duration there. One wagon at a time: a summary
-# also reads the results of its reference wagon, and the coordinator does not wait for them, so what it finds would depend on
-# how fast each job was
+# Runs the coordinator of the version in $1, which leaves its exit code and its duration there
 run_version() {
-  local RUN="$1" COORDINATOR ROW EXIT_CODE=0 START=$SECONDS OPTIONS=(-p)
+  local RUN="$1" COORDINATOR EXIT_CODE=0 START=$SECONDS OPTIONS=(-p)
   COORDINATOR=$(find "$RUN/repo/$FRAMEWORK" -name run_all_wagons.sh)
   [ ${#REAL_TRAINS[@]} -gt 0 ] && OPTIONS+=(-f)
-  for ROW in "${WAGON_ROWS[@]}"; do
-    # In a process group of its own, so that stop_runs can reach the coordinator and everything it started
-    RINGPOL_REPO_DIR="$RUN/repo" RINGPOL_SETTINGS="$RUN/settings.sh" \
-      setsid bash "$COORDINATOR" "${OPTIONS[@]}" "$RUN/registries/${ROW%% *}.conf" "$RUN/configs" >> "$RUN/coordinator.out" 2>&1 < /dev/null &
-    echo $! > "$RUN/coordinator.pid"
-    wait $! || EXIT_CODE=$?
-  done
+  # In a process group of its own, so that stop_runs can reach the coordinator and everything it started
+  RINGPOL_REPO_DIR="$RUN/repo" RINGPOL_SETTINGS="$RUN/settings.sh" \
+    setsid bash "$COORDINATOR" "${OPTIONS[@]}" "$RUN/registry.conf" "$RUN/configs" >> "$RUN/coordinator.out" 2>&1 < /dev/null &
+  local COORDINATOR_PID=$!
+  echo $COORDINATOR_PID > "$RUN/coordinator.pid"
+  wait $COORDINATOR_PID || EXIT_CODE=$?
+  while pgrep -g $COORDINATOR_PID > /dev/null; do sleep 0.2; done # Its output goes through a tee, which can be a little behind
   echo "$EXIT_CODE $(( SECONDS - START ))" > "$RUN/finished"
+}
+
+# Shows the output of the run in $1 as it is written, until process $2 ends. $3: "all", or "main" for the coordinator's own
+# lines and the failures
+show_progress() {
+  local LABEL="after " FILTER='.*'
+  [ "$1" = "$BEFORE_RUN" ] && LABEL="before"
+  [ "$3" = "main" ] && FILTER='\[main\]|FAILED|[Ee]rror:'
+  tail -n +1 -f --pid="$2" "$1/coordinator.out" 2> /dev/null | grep --line-buffered -E "$FILTER" | sed -u "s/^/  ${LABEL} | /"
 }
 
 # Ctrl+C does not reach what a script runs in the background, so the two runs would go on without us
@@ -370,15 +388,20 @@ echo "  Test   : ${MODE}, on $( [ ${#REAL_TRAINS[@]} -eq 0 ] && echo "synthetic 
 echo "  Folders: ${BEFORE_RUN}"
 echo "           ${AFTER_RUN}"
 echo "========================================================"
-echo "Running $( [ ${#TO_RUN[@]} -eq 2 ] && echo "both versions at the same time" || echo "the new version" ). To follow it: tail -f ${AFTER_RUN}/coordinator.out"
+echo "Running $( [ ${#TO_RUN[@]} -eq 2 ] && echo "both versions at the same time" || echo "the new version" )..."
 RUN_PIDS=()
+PROGRESS_PIDS=()
 trap stop_runs INT TERM
 for RUN in "${TO_RUN[@]}"; do
   run_version "$RUN" &
   RUN_PIDS+=($!)
+  show_progress "$RUN" $! "$( [ "$RUN" = "$AFTER_RUN" ] && echo all || echo main )" &
+  PROGRESS_PIDS+=($!)
 done
 wait "${RUN_PIDS[@]}"
+wait "${PROGRESS_PIDS[@]}"
 trap - INT TERM
+echo ""
 for RUN in "$BEFORE_RUN" "$AFTER_RUN"; do
   read -r EXIT_CODE DURATION < "$RUN/finished"
   echo "  $( [ "$RUN" = "$BEFORE_RUN" ] && echo "Before" || echo "After " ) : $(( DURATION / 60 )) min $(( DURATION % 60 )) s"
@@ -398,10 +421,12 @@ echo ""
 echo "---- Steps ----"
 # "[S2] PP/Synthetic [3/7] sigExtract : JustLambda  -> OK": without the time, the slot, and the path of the log
 step_outcomes() {
-  grep -E '\[[0-9-]+/7\]' "$1/coordinator.out" | sed -E 's/^[0-9-]+ [0-9:]+ +//; s/^\[[A-Za-z0-9]+\] //; s/ *\(log: [^)]*\)//' | sort
+  grep -E '\[[0-9-]+/7\].*(->|SKIPPED)' "$1/coordinator.out" | sed -E 's/^[0-9-]+ [0-9:]+ +//; s/^\[[A-Za-z0-9]+\] //; s/ *\(log: [^)]*\)//' | sort
 }
+FAILED_IN_BOTH=$(comm -12 <(step_outcomes "$BEFORE_RUN") <(step_outcomes "$AFTER_RUN") | grep -c FAILED)
 if diff <(step_outcomes "$BEFORE_RUN") <(step_outcomes "$AFTER_RUN") > "$AFTER_RUN/steps.diff"; then
-  echo " Same outcome in all $(step_outcomes "$AFTER_RUN" | wc -l) steps ($(step_outcomes "$AFTER_RUN" | grep -c FAILED) of them FAILED in both)"
+  echo " Same outcome in all $(step_outcomes "$AFTER_RUN" | wc -l) steps (${FAILED_IN_BOTH} of them FAILED in both)"
+  step_outcomes "$AFTER_RUN" | grep FAILED | head -n 5 | sed 's/^/   /'
 else
   CLOSED=0
   echo " DIFFERENT (< before, > after):"
@@ -412,14 +437,14 @@ echo ""
 echo "---- Plots and histograms ----"
 "${WORK_DIR}/bin/comparePostProcessing.exe" "$BEFORE_RUN/wagons" "$AFTER_RUN/wagons" "${COMPARE_OPTIONS[@]}" --report "$AFTER_RUN/plots.txt"
 COMPARE_EXIT=$?
-[ $COMPARE_EXIT -le 1 ] || exit 2
+[ $COMPARE_EXIT -le 1 ] || fail "the plots could not be compared, so this test says nothing. See ${AFTER_RUN}/coordinator.out"
 [ $COMPARE_EXIT -eq 0 ] || CLOSED=0
 
 echo ""
 echo "---- Logs ----"
 # Every other file of the wagons: today, the logs. Folder names, durations and process IDs are not results
 text_files() { (cd "$1/wagons" && find . -type f ! -name '*.root' | sort); }
-comparable() { sed -E -e "s#$1#<RUN>#g; s/(forensics_batches_)[0-9]+/\1<PID>/g" -e 's/[0-9]+(\.[0-9]+)? ?(s|ms|min|h)\b/<TIME>/g; s/[0-9]+:[0-9]{2}(:[0-9]{2})?/<TIME>/g' "$2"; }
+comparable() { sed -E -e "s#$1#<RUN>#g; s/ \[[0-9]+ s\]//g; s/(forensics_batches_)[0-9]+/\1<PID>/g" -e 's/[0-9]+(\.[0-9]+)? ?(s|ms|min|h)\b/<TIME>/g; s/[0-9]+:[0-9]{2}(:[0-9]{2})?/<TIME>/g' "$2"; }
 diff <(text_files "$BEFORE_RUN") <(text_files "$AFTER_RUN") > "$AFTER_RUN/logs.diff" || { echo " Not the same files (< before, > after):"; head -n 10 "$AFTER_RUN/logs.diff" | sed 's/^/   /'; CLOSED=0; }
 SAME_LOGS=0
 CHANGED_LOGS=()
@@ -443,6 +468,7 @@ fi
 echo ""
 echo "========================================================"
 echo "  RESULT: $( [ $CLOSED -eq 1 ] && echo "CLOSED" || echo "NOT CLOSED" )"
+[ $FAILED_IN_BOTH -gt 0 ] && echo "  WARNING: ${FAILED_IN_BOTH} steps FAILED in both versions, so nothing they write was compared"
 echo "  The outputs of every test so far take $(du -sh "${WORK_DIR}/runs" | cut -f1) (--clean deletes them)"
 echo "========================================================"
 [ $CLOSED -eq 1 ]

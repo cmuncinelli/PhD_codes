@@ -28,7 +28,7 @@ This compares the checkout as it is, with its uncommitted changes, to `master`. 
 
 On 4 cores, the quick test takes about 3 minutes and the full one about 12, most of it compiling and extracting signals. The outputs of the old version are kept, so the next tests against the same commit only run the new one. Everything goes to `/home/users/cicerodm/RingPol/closure` (`--work-dir` changes it). The real wagons are only read.
 
-The last line is `CLOSED` or `NOT CLOSED`. If it is not closed, the differences are in three files of the `runs/after_<date>` folder: `plots.txt`, `steps.diff` and `logs.diff`.
+While they run, the terminal shows every step of the new version, and the main ones of the old version. The last line is `CLOSED` or `NOT CLOSED`. If it is not closed, the differences are in three files of the `runs/after_<date>` folder: `plots.txt`, `steps.diff` and `logs.diff`.
 
 ## When a difference is intended
 
@@ -78,6 +78,8 @@ What the summary does not draw from them:
 - the wagons that refine the template's bins (`_templateAbsPhi36`, `_templateZVtx4`), which need other axes
 - the toy model, which has no synthetic file, and the one-to-one comparisons, which are off by default
 - whatever only happens with real data, as an empty bin or a fit that fails in some corner
+
+They say nothing about speed either: they are almost empty, and what is slow on them is not what is slow on real data. For that, read the log of a real summary (`auxSummaryPlots.log`), where each block starts with the time so far.
 
 This is why the last test before merging is one with `--real`.
 
