@@ -871,7 +871,9 @@ With the defaults (8 slots, `THREADS=16`), each node runs four workflows, about 
 queue order while the slots work. Step 7 needs nothing from Steps 1 to 5, so it runs as
 soon as the coordinator reaches a wagon. Step 6 aggregates across every config of the
 wagon, so it waits until all of that wagon's jobs have been through Step 5; the
-coordinator checks every `POLL_INTERVAL` seconds (10). Neither step holds up the slots.
+coordinator checks every `POLL_INTERVAL` seconds (10). If one of its references (MC, pp,
+the pp subsample or OO) is another wagon of the same run, it waits for that wagon's jobs
+too, and says so. Neither step holds up the slots.
 If a slot is killed from outside (`kill`, the OOM killer), the job it held never reports
 in: the coordinator notices once no slot is left alive, records `lost jobs (slot killed)`
 for that wagon, and does not run its Step 6, which would otherwise mix this run's files
@@ -932,7 +934,7 @@ The interrupt report lists the consumers that were stopped as `consumer (interru
 > **Note on Reference Overlay Data:**
 > Step 6 aggregates all successful configs for a given wagon once they are all done, and optionally overlays Monte Carlo, pp and Helicity Toy Model data. **The paths to the MC reference (`MC_REF_DIR`), the pp reference (`PP_REF_DIR`) and the Toy Model (`TOY_MODEL_PATH`) are hardcoded at the top of this bash script.** You must update them directly inside `run_all_wagons.sh` if your local storage layout changes.
 >
-> When the MC or pp reference wagon is in the same registry, its consumer may be rewriting the reference files while another wagon's Step 6 reads them. The launcher only ever puts a final `ConsumerResults_<SUFFIX>.root` in place by an atomic rename (see its section), so Step 6 reads either the previous complete file or the new one; which of the two depends on timing.
+> When a reference wagon is in the same run, Step 6 waits until all of its jobs are done, so the reference is always the new one, and complete. To wait less, put the reference wagons first in the registry. A reference that another run of the script is rewriting at the same time is not noticed: its `ConsumerResults_<SUFFIX>.root` are safe to read, since the launcher puts them in place by an atomic rename (see its section), but the signal extraction files are not.
 
 > **Note on Step 7 (AO2D forensics):**
 > Unlike every other step, this one reads the raw AO2Ds in the wagon's `AO2Ds/`
