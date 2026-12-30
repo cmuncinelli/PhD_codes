@@ -26,7 +26,7 @@ This compares the checkout as it is, with its uncommitted changes, to `master`. 
 ./run_closure.sh --real 839031
 ```
 
-The outputs of the old version are kept, so the next tests against the same commit only run the new one. Everything goes to `/home/users/cicerodm/RingPol/closure` (`--work-dir` changes it). The real wagons are only read.
+On 4 cores, the quick test takes about 3 minutes and the full one about 12, most of it compiling and extracting signals. The outputs of the old version are kept, so the next tests against the same commit only run the new one. Everything goes to `/home/users/cicerodm/RingPol/closure` (`--work-dir` changes it). The real wagons are only read.
 
 The last line is `CLOSED` or `NOT CLOSED`. If it is not closed, the differences are in three files of the `runs/after_<date>` folder: `plots.txt`, `steps.diff` and `logs.diff`.
 

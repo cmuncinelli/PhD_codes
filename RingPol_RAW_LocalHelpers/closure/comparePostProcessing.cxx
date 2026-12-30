@@ -558,22 +558,25 @@ struct Report {
             for (size_t i = 0; i < std::min(maxLines, lines[v].size()); ++i) out << "   " << lines[v][i] << "\n";
             if (lines[v].size() > maxLines) out << "   ... and " << lines[v].size() - maxLines << " more\n";
         }
+        // The folders where something differs, the ones with more differences first
+        std::vector<std::pair<std::string, std::array<size_t, kNVerdicts>>> rows;
         size_t width = 6;
-        for (const auto& [folder, counts] : perFolder)
-            if (counts[kIdentical] != std::accumulate(counts.begin(), counts.end(), size_t(0))) width = std::max(width, folder.size());
-        bool isFirst = true;
-        for (const auto& [folder, counts] : perFolder) {
-            if (counts[kIdentical] == std::accumulate(counts.begin(), counts.end(), size_t(0))) continue;
-            if (isFirst) {
-                out << "\n Folders where not everything is identical:\n   " << std::left << std::setw(width) << "" << std::right;
-                for (const char* name : VERDICT_NAMES) out << std::setw(14) << name;
-                out << "\n";
-                isFirst = false;
-            }
-            out << "   " << std::left << std::setw(width) << folder << std::right;
-            for (const size_t count : counts) out << std::setw(14) << count;
+        for (const auto& row : perFolder)
+            if (row.second[kIdentical] != std::accumulate(row.second.begin(), row.second.end(), size_t(0))) rows.push_back(row);
+        if (rows.empty()) return;
+        auto nOpen = [](const auto& row) { return row.second[kDifferent] + row.second[kMissing] + row.second[kNew]; };
+        std::stable_sort(rows.begin(), rows.end(), [&](const auto& a, const auto& b) { return nOpen(a) > nOpen(b); });
+        const size_t nRows = std::min(rows.size(), maxLines);
+        for (size_t i = 0; i < nRows; ++i) width = std::max(width, rows[i].first.size());
+        out << "\n Folders where not everything is identical:\n   " << std::left << std::setw(width) << "" << std::right;
+        for (const char* name : VERDICT_NAMES) out << std::setw(14) << name;
+        out << "\n";
+        for (size_t i = 0; i < nRows; ++i) {
+            out << "   " << std::left << std::setw(width) << rows[i].first << std::right;
+            for (const size_t count : rows[i].second) out << std::setw(14) << count;
             out << "\n";
         }
+        if (rows.size() > nRows) out << "   ... and " << rows.size() - nRows << " more\n";
     }
 };
 
