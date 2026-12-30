@@ -72,6 +72,7 @@
 #include "TROOT.h"
 #include <array>
 #include <atomic> // TemplateCorrection/: the replicas on several threads
+#include <chrono>
 #include <memory>
 #include <numeric>    // std::accumulate
 #include <thread>
@@ -368,6 +369,15 @@ bool CountSkip(const std::string& what, const std::string& why, const std::strin
     if (!place.empty()) e.places.insert(place);
     return ++e.count == 1;
 }
+
+/// @brief Seconds since the first call, which is the start of the plots.
+int SecondsSinceStart() {
+    static const auto start = std::chrono::steady_clock::now();
+    return static_cast<int>(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+}
+
+/// @brief One line of the log at the start of each block of plots, with the time: the log then says where the time goes.
+void AnnounceBlock(const std::string& block) { std::cout << " -> [" << SecondsSinceStart() << " s] " << block << std::endl; }
 
 /// @brief Counts one skip, and prints it the first time this (reason, object) is met.
 void WarnSkip(const std::string& what, const std::string& why, const std::string& place = "") {
@@ -16094,7 +16104,7 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
 
     for (size_t famIdx = 0; famIdx < families.size(); ++famIdx) {
         const auto& fam = families[famIdx];
-        std::cout << " -> Processing Family: " << fam.familyName << std::endl;
+        AnnounceBlock("Processing Family: " + fam.familyName);
         // This family's references: everything below reads them through this one name, so it needs no R_z branch
         const std::vector<ExternalRef>& externals = fam.ring ? externalsNoToy : externalsAll;
 
@@ -18776,15 +18786,15 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
 
     // Cross-definition folders, from the full-ring families: each pairs a file with its longitudinal siblings and uses
     // only the files it finds, so a wagon without longitudinal outputs still gets its full-ring corrections.
-    std::cout << " -> Full ring vs the longitudinal rings...\n";
+    AnnounceBlock("Full ring vs the longitudinal rings...");
     DrawRingVsLongitudinal(cache, fOut, consumerDir, fullFamilies, dataConfig, sysVariations, externalsAll);
     DrawCheapRingVsLongitudinal(cache, fOut, consumerDir, fullFamilies, dataConfig, sysVariations, externalsAll);
     const std::vector<FakePairing> pairings = MakeFakePairings(consumerDir, sigExtractDir, externalsAll);
-    std::cout << " -> Full ring vs the longitudinal rings, differential...\n";
+    AnnounceBlock("Full ring vs the longitudinal rings, differential...");
     DrawDifferentialRingVsLongitudinal(cache, fOut, consumerDir, fullFamilies, dataConfig, sysVariations, externalsAll, pairings);
 
     // Raw: every candidate, from the consumer's mass-binned moments
-    std::cout << " -> Corrections, raw (no signal extraction)...\n";
+    AnnounceBlock("Corrections, raw (no signal extraction)...");
     const CorrectionFetcher fetchRaw = [&](const FakePairing& pr, const std::string& sfx, const std::string& proxy,
                                            CorrectionInputs& in) {
         RingSample smp;
@@ -18801,7 +18811,7 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
     // takes its two errors in quadrature; they are positively correlated (both scale as n_z^2), so this
     // overstates it slightly, on a term that only enters P through dP/dkappa = -P/D anyway.
     if (!sigExtractDir.empty()) {
-        std::cout << " -> Corrections, signal-extracted...\n";
+        AnnounceBlock("Corrections, signal-extracted...");
         const CorrectionFetcher fetchSig = [&](const FakePairing& pr, const std::string& sfx, const std::string& proxy,
                                                CorrectionInputs& in) {
             const std::string sigFileOfSample = pr.sigBase + "/signalExtractionRing_" + sfx + ".root";
@@ -18837,7 +18847,7 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
     //   InPeakQA/, OffPeakQA/  one region alone, background left in. QA ONLY, never a result: P and kappa are mixes of
     //                          signal and background (InPeakQA against SidebandSubtracted shows how far the background moves it)
     //   SidebandSubtracted/    the signal estimate: every moment sideband-subtracted first, then corrected
-    std::cout << " -> Corrections, CheapSigExtract (in peak, off peak, sideband-subtracted)...\n";
+    AnnounceBlock("Corrections, CheapSigExtract (in peak, off peak, sideband-subtracted)...");
 
     // One region's moments as a sample (index 1 peak, 0 sideband), with kappa's exact <u v w> covariance, as in Raw
     auto makeRegionFetcher = [&](int region) -> CorrectionFetcher {
@@ -18875,18 +18885,18 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
 
     // PerV0Subtraction: the error the per-V0 pairing keeps, read off each distortion file alone (every family, the longitudinal
     // siblings included, as the consumer fills the folder in every ring definition)
-    std::cout << " -> PerV0Subtraction (paired subtraction and its error gain)...\n";
+    AnnounceBlock("PerV0Subtraction (paired subtraction and its error gain)...");
     DrawPerV0Subtraction(cache, fOut, consumerDir, families, sysVariations, pairings);
 
     // CompetingMassQA: the K0S rejection, from each config pair that differs by that cut alone
-    std::cout << " -> CompetingMassQA (K0S competing-mass rejection)...\n";
+    AnnounceBlock("CompetingMassQA (K0S competing-mass rejection)...");
     DrawK0sRejection(cache, fOut, consumerDir, families, dataConfig, externalsAll, familyStyles);
 
     // ProofOfConcept: the centrality-selected data against its three controls (sideband, mixed events, pp minimum bias).
     // Every look comes from the configs above, so a sample reads the same here as everywhere else. The mass regions take
     // the mass-window markers, on the data's colour family (massVariations) or on the mixed events' grey; their legend
     // labels are rewritten, as the massVariations ones describe the windows of the old _exclude* wagons.
-    std::cout << " -> ProofOfConcept (sideband, mixed events and pp controls)...\n";
+    AnnounceBlock("ProofOfConcept (sideband, mixed events and pp controls)...");
     const auto itMixed = std::find_if(sysVariations.begin(), sysVariations.end(),
                                       [](const VariationConfig& v) { return v.suffix == POC_MIXED_TAG; });
     if (itMixed == sysVariations.end() || massVariations.size() < 2) {
@@ -18912,7 +18922,7 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
         // StreamlinedStory: the same files, the full ring against R_z. Each column takes its system's colour (the data's,
         // the mixed events', pp's) and each mass region its massVariations marker, so the key reads the same in every
         // column; the resampled mixed events keep their own sysVariations colour
-        std::cout << " -> ProofOfConcept/StreamlinedStory and EQD (integrated R and R_z, sine p0 and Delta p0)...\n";
+        AnnounceBlock("ProofOfConcept/StreamlinedStory and EQD (integrated R and R_z, sine p0 and Delta p0)...");
         // WARNING, by design and so not repeated in the log: the keys' sigma (run_all_wagons.sh's SIGMA) is one fixed
         // value from earlier fits, the same for every Lambda whatever its daughters' pT. The windows it names are
         // APPROXIMATE, good only for this approximate signal extraction (the README says so in its warning block).
@@ -18975,18 +18985,18 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
 
         // SineFitCorrection/DifferentialR: the story's sine fits again, bin by bin in a pair variable (see its block
         // comment), in the story's single-borrow looks
-        std::cout << " -> SineFitCorrection/DifferentialR (the story's sine fits per Delta R bin, " + STORY_SYSTEM[0] + " and pp)...\n";
+        AnnounceBlock("SineFitCorrection/DifferentialR (the story's sine fits per Delta R bin, " + STORY_SYSTEM[0] + " and pp)...");
         DrawSineFitCorrection(cache, fOut, storyDir, storyPpDir, fullFamilies, storyStyles);
 
         // SubsampleComparison: this wagon against an earlier analysis of a part of its data (see its block comment)
         if (isPpWagon && !subsampleDir.empty()) {
-            std::cout << " -> SubsampleComparison (" << subsampleLabel << " against " << fullLabel << ")...\n";
+            AnnounceBlock("SubsampleComparison (" + subsampleLabel + " against " + fullLabel + ")...");
             DrawSubsampleComparison(cache, fOut, consumerDir, subsampleDir, fullLabel, subsampleLabel, fullFamilies, observableGroups, storyStyles);
         }
     }
 
     // TemplateCorrection: note 29's template correction, from the consumer's TemplateInputs/ (see its block comment)
-    std::cout << " -> TemplateCorrection (note 29's template, per species, and its gradation for " + STORY_SYSTEM[0] + " and pp)...\n";
+    AnnounceBlock("TemplateCorrection (note 29's template, per species, and its gradation for " + STORY_SYSTEM[0] + " and pp)...");
     VariationConfig templateData = dataConfig;
     templateData.legendLabel = "Data"; // Its labels and titles add the system themselves
     DrawTemplateCorrection(cache, fOut, storyDir, storyPpDir, fullFamilies, TemplateStylesOf(templateData, ppConfig, sysVariations),
@@ -18997,7 +19007,7 @@ void auxiliarySummaryPlots(const std::string& consumerDir,
     fOut->Close();
     delete fOut;
     PrintSkipSummary(); // Last, so it closes the log
-    std::cout << " Done!\n";
+    std::cout << " Done! [" << SecondsSinceStart() << " s]\n";
 }
 
 // To be able to run this both as a compiled C++ macro or a ROOT script:
