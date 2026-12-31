@@ -26,10 +26,10 @@ This compares the checkout as it is, with its uncommitted changes, to `master`. 
 ./run_closure.sh --real 839031
 ```
 
-> The final closure test would be to run something such as `./run_closure.sh --real 839031 8e03530`. This compares to commit 8e03530, which came before we did any change to the summary plots, right after introducing the closure-test macros. It recompiles the summaryPlots macro against that previous version, and our latest, then gives the closure output. Ultimate full check of all steps (using the framework that we laid out instead of having to manually generate a auxiliarySummaryPlots.root backup and new version) would be:
+> The final closure test would be to run something such as `./run_closure.sh --real 839031 33db175`. This compares to commit 33db175, which came before we did any change to the summary plots, right after introducing the closure-test macros (8e03530 is not old enough: it already has the first of the two optimizations). It recompiles the summaryPlots macro against that previous version, and our latest, then gives the closure output. Ultimate full check of all steps (using the framework that we laid out instead of having to manually generate a auxiliarySummaryPlots.root backup and new version) would be:
 ```bash
 # First two checks are cheap and should ALWAYS be "CLOSED", as they just compare a commit with itself (any discrepancy would be a random effect, which should not be the case for post-processing, which is deterministic):
-cd <whateverPathYouPlacedTheRepo>; git pull; cd RingPol_RAW_LocalHelpers/closure; ./run_closure.sh --real 839031 8e03530; ./run_closure.sh --self --quick; ./run_closure.sh --self --real 839031
+cd <whateverPathYouPlacedTheRepo>; git pull; cd RingPol_RAW_LocalHelpers/closure; ./run_closure.sh --real 839031 33db175; ./run_closure.sh --self --quick; ./run_closure.sh --self --real 839031
 # Then clean up with:
 ./run_closure.sh --clean
 ```
@@ -37,6 +37,18 @@ cd <whateverPathYouPlacedTheRepo>; git pull; cd RingPol_RAW_LocalHelpers/closure
 On 4 cores, the quick test takes about 3 minutes and the full one about 12, most of it compiling and extracting signals. The outputs of the old version are kept, so the next tests against the same commit only run the new one. Everything goes to `/home/users/cicerodm/RingPol/closure` (`--work-dir` changes it). The real wagons are only read.
 
 While they run, the terminal shows every step of the new version, and the main ones of the old version. The last line is `CLOSED` or `NOT CLOSED`. If it is not closed, the differences are in three files of the `runs/after_<date>` folder: `plots.txt`, `steps.diff` and `logs.diff`.
+
+The report ends with the paths of the summary plots of both versions, to open them side by side, and is saved as `closure.txt` in the same folder. It also has the time that each version took, and says which programs differ between the two. Those programs are in `bin/before/` and `bin/after/` of the work folder.
+
+## Two files of your own
+
+To compare two files that already exist, e.g. a backup, no test has to run. The tool that compares the plots takes any two `.root` files, or two folders (it is compiled by the first `run_closure.sh`):
+
+```bash
+/home/users/cicerodm/RingPol/closure/bin/comparePostProcessing.exe backup.root auxiliarySummaryPlots.root --report differences.txt
+```
+
+`run_closure.sh` is the better test of a change in the code, since everything else is the same on both sides. An old file may also differ because its inputs, its reference wagons or its compiler flags were others.
 
 ## When a difference is intended
 

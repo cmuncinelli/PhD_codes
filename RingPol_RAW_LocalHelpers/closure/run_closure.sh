@@ -53,9 +53,11 @@
 # The outputs of BEFORE are kept, so testing another change against the same commit
 # only runs the new version. The work folder:
 #
-#   bin/    : the two tools of this folder, compiled
+#   bin/    : the two tools of this folder, compiled. bin/before/ and bin/after/ link to the
+#             programs of the two versions of the latest test
 #   data/   : the synthetic files, one folder per version of their recipe
-#   runs/   : one folder per run, with its repo/, its wagons/ and its coordinator.out
+#   runs/   : one folder per run, with its repo/, its wagons/ and its coordinator.out. The
+#             report of a test is closure.txt, in the folder of the new version
 #
 # On the compilation:
 #   Both versions are compiled with -O2 -ffp-contract=off, and not with the flags of a
@@ -143,6 +145,7 @@ if [ $CLEAN -eq 1 ]; then
     du -sch "${OLD_RUNS[@]}"
     rm -r -- "${OLD_RUNS[@]}"
   fi
+  rm -f -- "${WORK_DIR}"/bin/before/*.exe "${WORK_DIR}"/bin/after/*.exe # They link to what was just deleted
   echo "Deleted ${#OLD_RUNS[@]} run(s) from ${WORK_DIR}/runs."
   exit 0
 fi
@@ -380,14 +383,17 @@ for RUN in "${TO_RUN[@]}"; do
   prepare_sandbox "$RUN" || fail "could not prepare ${RUN}"
 done
 
-echo "========================================================"
-echo "  run_closure.sh"
-echo "  Before : ${BEFORE_LABEL}"
-echo "  After  : this checkout ($(git -C "$REPO" log -1 --format=%h)$( [ -n "$(git -C "$REPO" status --porcelain -- "$FRAMEWORK")" ] && echo ", with uncommitted changes" ))"
-echo "  Test   : ${MODE}, on $( [ ${#REAL_TRAINS[@]} -eq 0 ] && echo "synthetic files" || echo "the real files of ${REAL_TRAINS[*]}" )"
-echo "  Folders: ${BEFORE_RUN}"
-echo "           ${AFTER_RUN}"
-echo "========================================================"
+REPORT="${AFTER_RUN}/closure.txt"
+{
+  echo "========================================================"
+  echo "  run_closure.sh"
+  echo "  Before : ${BEFORE_LABEL}"
+  echo "  After  : this checkout ($(git -C "$REPO" log -1 --format=%h)$( [ -n "$(git -C "$REPO" status --porcelain -- "$FRAMEWORK")" ] && echo ", with uncommitted changes" ))"
+  echo "  Test   : ${MODE}, on $( [ ${#REAL_TRAINS[@]} -eq 0 ] && echo "synthetic files" || echo "the real files of ${REAL_TRAINS[*]}" )"
+  echo "  Folders: ${BEFORE_RUN}"
+  echo "           ${AFTER_RUN}"
+  echo "========================================================"
+} | tee "$REPORT"
 echo "Running $( [ ${#TO_RUN[@]} -eq 2 ] && echo "both versions at the same time" || echo "the new version" )..."
 RUN_PIDS=()
 PROGRESS_PIDS=()
@@ -401,7 +407,21 @@ done
 wait "${RUN_PIDS[@]}"
 wait "${PROGRESS_PIDS[@]}"
 trap - INT TERM
+
+# From here on, everything goes to the report as well. The tee has to end before the script does, or its last lines would come
+# after the prompt
+exec > >(tee -a "$REPORT") 2>&1
+TEE_PID=$!
+finish_report() {
+  local EXIT_CODE=$?
+  exec >&- 2>&-
+  wait "$TEE_PID"
+  exit $EXIT_CODE
+}
+trap finish_report EXIT
+
 echo ""
+echo "---- Times (compilation included in the first two) ----"
 for RUN in "$BEFORE_RUN" "$AFTER_RUN"; do
   read -r EXIT_CODE DURATION < "$RUN/finished"
   echo "  $( [ "$RUN" = "$BEFORE_RUN" ] && echo "Before" || echo "After " ) : $(( DURATION / 60 )) min $(( DURATION % 60 )) s"
@@ -411,6 +431,46 @@ for RUN in "$BEFORE_RUN" "$AFTER_RUN"; do
     fail "the coordinator did not get to run any step, see ${RUN}/coordinator.out"
   fi
 done
+
+# Seconds that Step 6 took for the wagon $2 in the run $1, from the times on the coordinator's lines
+summary_seconds() {
+  awk -v label="$2" '
+    index($0, "[main] " label " [6/7]") {
+      split($2, t, ":"); now = t[1] * 3600 + t[2] * 60 + t[3]
+      if (/: running/) start = now
+      if (/: -> OK/) { print (now - start + 86400) % 86400; exit } # Past midnight, the clock starts again
+    }' "$1/coordinator.out"
+}
+for ROW in "${WAGON_ROWS[@]}"; do
+  read -r _ DATASET WAGON _ <<< "$ROW"
+  LABEL="$DATASET"
+  [ "$WAGON" != "-" ] && LABEL+="/$WAGON"
+  echo "  Summary plots of ${LABEL} : $(summary_seconds "$BEFORE_RUN" "$LABEL") s before, $(summary_seconds "$AFTER_RUN" "$LABEL") s after"
+done
+
+echo ""
+echo "---- Programs ----"
+# The same source gives the same program, byte by byte, so this also shows that the two versions were really compiled apart
+for SIDE in before after; do
+  mkdir -p "${WORK_DIR}/bin/${SIDE}"
+  rm -f -- "${WORK_DIR}/bin/${SIDE}"/*.exe
+  while IFS= read -r PROGRAM; do
+    ln -s "$PROGRAM" "${WORK_DIR}/bin/${SIDE}/"
+  done < <(find "$( [ $SIDE = before ] && echo "$BEFORE_RUN" || echo "$AFTER_RUN" )/repo/$FRAMEWORK" -name '*.exe')
+done
+SAME_PROGRAMS=0
+while IFS= read -r PROGRAM; do
+  if [ ! -e "${WORK_DIR}/bin/before/${PROGRAM}" ] || [ ! -e "${WORK_DIR}/bin/after/${PROGRAM}" ]; then
+    echo "  ${PROGRAM} : only $( [ -e "${WORK_DIR}/bin/before/${PROGRAM}" ] && echo before || echo after )"
+  elif cmp -s "${WORK_DIR}/bin/before/${PROGRAM}" "${WORK_DIR}/bin/after/${PROGRAM}"; then
+    SAME_PROGRAMS=$(( SAME_PROGRAMS + 1 ))
+  else
+    echo "  ${PROGRAM} : two different programs"
+    echo "    ${WORK_DIR}/bin/before/${PROGRAM}"
+    echo "    ${WORK_DIR}/bin/after/${PROGRAM}"
+  fi
+done < <(cd "${WORK_DIR}/bin" && ls before after | grep '\.exe$' | sort -u)
+echo "  ${SAME_PROGRAMS} with the same bytes in both versions: nothing changed in their source, or only comments"
 
 # ==============================================================================
 # THE COMPARISON
@@ -466,9 +526,22 @@ if [ ${#CHANGED_LOGS[@]} -gt 0 ]; then
 fi
 
 echo ""
+echo "---- To look at the summary plots yourself ----"
+for ROW in "${WAGON_ROWS[@]}"; do
+  read -r _ DATASET WAGON _ <<< "$ROW"
+  FOLDER="wagons/${DATASET}"
+  [ "$WAGON" != "-" ] && FOLDER+="/$WAGON"
+  for RUN in "$BEFORE_RUN" "$AFTER_RUN"; do
+    [ -f "$RUN/$FOLDER/results_consumer/auxiliarySummaryPlots.root" ] || continue
+    echo "  $( [ "$RUN" = "$BEFORE_RUN" ] && echo "Before" || echo "After " ) : $RUN/$FOLDER/results_consumer/auxiliarySummaryPlots.root"
+  done
+done
+
+echo ""
 echo "========================================================"
 echo "  RESULT: $( [ $CLOSED -eq 1 ] && echo "CLOSED" || echo "NOT CLOSED" )"
 [ $FAILED_IN_BOTH -gt 0 ] && echo "  WARNING: ${FAILED_IN_BOTH} steps FAILED in both versions, so nothing they write was compared"
+echo "  This report: ${REPORT}"
 echo "  The outputs of every test so far take $(du -sh "${WORK_DIR}/runs" | cut -f1) (--clean deletes them)"
 echo "========================================================"
 [ $CLOSED -eq 1 ]
