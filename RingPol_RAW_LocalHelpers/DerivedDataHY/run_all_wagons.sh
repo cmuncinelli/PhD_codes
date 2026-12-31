@@ -69,7 +69,9 @@
 #   run Steps 1-5 on it, so they move on to the next wagon while the current one is
 #   still finishing. Steps 6 and 7 run in the main shell (the coordinator), once per
 #   wagon: Step 7 straight away, as it only reads the AO2Ds, and Step 6 once every
-#   config of that wagon has been through Steps 1-5.
+#   config of that wagon has been through Steps 1-5. If a reference of its summary (MC,
+#   pp or OO) is another wagon of the same run, Step 6 waits for that wagon as well: put
+#   the reference wagons first in the registry, and it waits less.
 #
 # Logs:
 #   Everything printed here also goes to a coordinator log named after the start
@@ -99,7 +101,9 @@
 # ==============================================================================
 
 # Root of the PhD_codes git repository. All macro paths are derived from here.
-REPO_DIR="/home/users/cicerodm/PhD_codes"
+# (RINGPOL_REPO_DIR and RINGPOL_SETTINGS, at the end of this section, are for closure/run_closure.sh, which runs two
+# versions of this script on a sandbox. In normal use neither is set.)
+REPO_DIR="${RINGPOL_REPO_DIR:-/home/users/cicerodm/PhD_codes}"
 
 # The only machine that runs this script ("hostname -s"). The others only store and download: without this check,
 # hadrex2 would start consumers on the wagons it stores.
@@ -241,6 +245,14 @@ POLL_INTERVAL=10
 # still run, queued last.
 SPECIES_ORDER=("BothHyperons" "JustLambda" "JustAntiLambda")
 UNCLASSIFIED_TAG="Unclassified"
+
+# Replaces the optimisation flags of the macros when set (closure/run_closure.sh explains why it needs others)
+OPTIMIZATION_FLAGS_OVERRIDE=""
+
+# A file that sets some of the variables above to other values, e.g. the reference folders of a sandbox
+if [ -n "${RINGPOL_SETTINGS:-}" ]; then
+  source "$RINGPOL_SETTINGS" || exit 1
+fi
 
 # ==============================================================================
 # ARGUMENT PARSING
@@ -468,6 +480,7 @@ compile_macros() {
                                                                                          # Also introduced -fno-trapping-math as there is no explicit usage of NaNs
                                                                                          # nor any expected unsafe divisions by zero appearing anywhere in the code!
   fi
+  [ -n "$OPTIMIZATION_FLAGS_OVERRIDE" ] && OPTIMIZATION_FLAGS="$OPTIMIZATION_FLAGS_OVERRIDE"
   ROOT_LIBS="$(root-config --glibs)"
 
   # Compile Step (Stops script if compilation fails)
@@ -966,6 +979,27 @@ for (( SLOT_IDX = 0; SLOT_IDX < NUM_SLOTS; SLOT_IDX++ )); do
   SLOT_PIDS+=($!)
 done
 
+# Waits until every job of wagon $1 has been through Steps 1-5. Returns 1 if some never will.
+# Every job reports in once through Step 5, successful or not. Liveness is checked BEFORE counting: a slot that
+# exits right after the check has already left its reports, so the count below sees them. If no slot is alive and
+# reports are still missing, a slot was killed from outside before reporting: waiting longer would hang forever.
+wait_for_jobs() {
+  local PID ANY_SLOT_ALIVE DONE_MARKERS
+  while true; do
+    ANY_SLOT_ALIVE=0
+    for PID in "${SLOT_PIDS[@]}"; do
+      kill -0 "$PID" 2>/dev/null && ANY_SLOT_ALIVE=1
+    done
+    shopt -s nullglob
+    DONE_MARKERS=("${DONE_DIR}/$1"/*)
+    shopt -u nullglob
+    NUM_REPORTED=${#DONE_MARKERS[@]} # Global, for the message of a failure
+    [ "$NUM_REPORTED" -ge "${WAGON_NUM_JOBS[$1]}" ] && return 0
+    [ $ANY_SLOT_ALIVE -eq 0 ] && return 1
+    sleep "$POLL_INTERVAL"
+  done
+}
+
 # The coordinator walks the wagons in queue order. Step 7 needs nothing from Steps 1-5, so it runs as soon as the
 # coordinator reaches a wagon; Step 6 aggregates across every config of the wagon, so it waits for the last of them.
 # Meanwhile the slots carry on with the next wagons' jobs, which is what keeps them busy.
@@ -1122,30 +1156,23 @@ for (( WAGON_IDX = 0; WAGON_IDX < ${#WAGON_DIRS[@]}; WAGON_IDX++ )); do
   # ------------------------------------------------------------------
   # Wait for this wagon's Steps 1-5
   # ------------------------------------------------------------------
-  # Every job reports in once through Step 5, successful or not. Liveness is checked BEFORE counting: a slot that
-  # exits right after the check has already left its reports, so the count below sees them. If no slot is alive and
-  # reports are still missing, a slot was killed from outside before reporting: waiting longer would hang forever.
   WAGON_COMPLETE=1
-  while true; do
-    ANY_SLOT_ALIVE=0
-    for PID in "${SLOT_PIDS[@]}"; do
-      kill -0 "$PID" 2>/dev/null && ANY_SLOT_ALIVE=1
-    done
-    shopt -s nullglob
-    DONE_MARKERS=("${DONE_DIR}/${WAGON_IDX}"/*)
-    shopt -u nullglob
-    [ ${#DONE_MARKERS[@]} -ge "${WAGON_NUM_JOBS[$WAGON_IDX]}" ] && break
-    if [ $ANY_SLOT_ALIVE -eq 0 ]; then
-      WAGON_COMPLETE=0
-      break
-    fi
-    sleep "$POLL_INTERVAL"
-  done
+  wait_for_jobs "$WAGON_IDX" || WAGON_COMPLETE=0
 
   # ------------------------------------------------------------------
   # Step 6: auxiliarySummaryPlots (Cross-configuration aggregation)
   # ------------------------------------------------------------------
   # We run this ONCE per wagon, passing the wagon's base working dir
+
+  # The pp column is PP_REF_DIR in every wagon but the other pp ones, which fill it themselves. Only PP_REF_DIR has a subsample
+  REFERENCE_DIRS=("$MC_REF_DIR")
+  SUBSAMPLE_ARGS=()
+  [ "${WAGON_SYSTEMS[$WAGON_IDX]}" = "pp" ] && REFERENCE_DIRS+=("$OO_REF_DIR") || REFERENCE_DIRS+=("$PP_REF_DIR")
+  if [ "${WAGON_SYSTEMS[$WAGON_IDX]}" != "pp" ] || [ "${WORK_DIR}/results_consumer" = "$PP_REF_DIR" ]; then
+    REFERENCE_DIRS+=("$PP_SUBSAMPLE_DIR")
+    SUBSAMPLE_ARGS=("${PP_SUBSAMPLE_DIR}" "${PP_SUBSAMPLE_LABEL}" "${PP_REF_LABEL}")
+  fi
+
   AUX_LOG="${WORK_DIR}/results_consumer/logs/auxSummaryPlots.log" # Saves a single log, to the root of the logs folder, because there will be only one single log for a given wagon
 
   # Re-globbed rather than reusing the queue-time check: in FULL CHAIN mode Step 1 is what creates
@@ -1154,14 +1181,33 @@ for (( WAGON_IDX = 0; WAGON_IDX < ${#WAGON_DIRS[@]}; WAGON_IDX++ )); do
   SUMMARY_INPUTS=("${WORK_DIR}/results_consumer"/ConsumerResults_*.root)
   shopt -u nullglob
 
+  # A reference can be a wagon of this same run, whose files are still being replaced: the summary would then read old and
+  # new ones together, or even one that is half written (Step 3's). So it waits for that wagon's jobs too
+  LOST_REFERENCE=""
+  for REFERENCE_DIR in "${REFERENCE_DIRS[@]}"; do
+    [ -n "$REFERENCE_DIR" ] && [ $WAGON_COMPLETE -eq 1 ] && [ ${#SUMMARY_INPUTS[@]} -gt 0 ] || continue # No summary, no need to wait
+    for REFERENCE_IDX in "${!WAGON_DIRS[@]}"; do
+      [ "$REFERENCE_IDX" -ne "$WAGON_IDX" ] && [ "${WAGON_DIRS[$REFERENCE_IDX]}/results_consumer" = "${REFERENCE_DIR%/}" ] || continue
+      shopt -s nullglob
+      DONE_MARKERS=("${DONE_DIR}/${REFERENCE_IDX}"/*)
+      shopt -u nullglob
+      [ ${#DONE_MARKERS[@]} -lt "${WAGON_NUM_JOBS[$REFERENCE_IDX]}" ] \
+        && say "${PREFIX} [6/7] auxiliarySummaryPlots  : waiting for its reference ${WAGON_LABELS[$REFERENCE_IDX]} (${#DONE_MARKERS[@]} of ${WAGON_NUM_JOBS[$REFERENCE_IDX]} jobs done)"
+      wait_for_jobs "$REFERENCE_IDX" || LOST_REFERENCE="${WAGON_LABELS[$REFERENCE_IDX]}"
+    done
+  done
+
   if [ $WAGON_COMPLETE -eq 0 ]; then
     # Not run on a partial set: it would mix this run's files with whatever older ones are still on disk
-    say "${PREFIX} [6/7] auxiliarySummaryPlots  : -> FAILED (only ${#DONE_MARKERS[@]} of ${WAGON_NUM_JOBS[$WAGON_IDX]} jobs reported in: a slot was killed)"
+    say "${PREFIX} [6/7] auxiliarySummaryPlots  : -> FAILED (only ${NUM_REPORTED} of ${WAGON_NUM_JOBS[$WAGON_IDX]} jobs reported in: a slot was killed)"
     record_failure "${WAGON_LABEL} | ALL_CONFIGS | lost jobs (slot killed)"
   elif [ ${#SUMMARY_INPUTS[@]} -eq 0 ]; then
     # Nothing to aggregate across. Not a failure: there is simply no input.
     say "${PREFIX} [6/7] auxiliarySummaryPlots  : -> SKIPPED (no ConsumerResults files to aggregate)"
     record_skip "${WAGON_LABEL} | ALL_CONFIGS | auxiliarySummaryPlots"
+  elif [ -n "$LOST_REFERENCE" ]; then
+    say "${PREFIX} [6/7] auxiliarySummaryPlots  : -> FAILED (a slot was killed, and its reference ${LOST_REFERENCE} lost jobs)"
+    record_failure "${WAGON_LABEL} | ALL_CONFIGS | reference lost jobs (slot killed)"
   else
     say "${PREFIX} [6/7] auxiliarySummaryPlots  : running (all ${WAGON_NUM_JOBS[$WAGON_IDX]} jobs through Steps 1-5)"
     # Forwarding the consumer results directory, the MC and pp references, the Toy Model path, the one-vs-one switch,
@@ -1169,11 +1215,7 @@ for (( WAGON_IDX = 0; WAGON_IDX < ${#WAGON_DIRS[@]}; WAGON_IDX++ )); do
     # <workDir>/results_SigExtract) and SIGMA, which names the consumer's mass windows in the summary's keys. Then the
     # wagon's system and the OO reference: the macro uses the pp reference or the OO one, depending on the system.
     AUX_ARGS=("${WORK_DIR}/results_consumer" "${MC_REF_DIR}" "${PP_REF_DIR}" "${TOY_MODEL_PATH}" "${AUX_DO_INDIVIDUAL_COMPARISONS}"
-              "${WORK_DIR}/results_SigExtract" "${SIGMA}" "${WAGON_SYSTEMS[$WAGON_IDX]}" "${OO_REF_DIR}")
-    # The pp column is PP_REF_DIR in every wagon but the other pp ones, which fill it themselves
-    if [ "${WAGON_SYSTEMS[$WAGON_IDX]}" != "pp" ] || [ "${WORK_DIR}/results_consumer" = "$PP_REF_DIR" ]; then
-      AUX_ARGS+=("${PP_SUBSAMPLE_DIR}" "${PP_SUBSAMPLE_LABEL}" "${PP_REF_LABEL}")
-    fi
+              "${WORK_DIR}/results_SigExtract" "${SIGMA}" "${WAGON_SYSTEMS[$WAGON_IDX]}" "${OO_REF_DIR}" "${SUBSAMPLE_ARGS[@]}")
     if [ $DEBUG_BUILD -eq 1 ]; then
       ## Earlier debug tests - Trying to catch a problem with RelabelRingDirectory()//TCollection::GarbageCollect//TList::Clear//TPad::Close (the destructor caller):
       # MALLOC_PERTURB_=204 "$AUXILIARY_PLOTS_EXE" "${WORK_DIR}/results_consumer" "${MC_REF_DIR}" "${PP_REF_DIR}" "${TOY_MODEL_PATH}" "${AUX_DO_INDIVIDUAL_COMPARISONS}" > "$AUX_LOG" 2>&1 < /dev/null

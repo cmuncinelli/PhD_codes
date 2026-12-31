@@ -3,6 +3,7 @@ A simple collection of tools that may come in hand before creating a PR (see [PR
 Contents:
 
 - [jsonCleaner.py](jsonCleaner.py) -- prunes a DPL configuration JSON down to the values that are genuinely non-default.
+- [compareConsumerOutputs.cxx](compareConsumerOutputs.cxx) -- after a change in the derived-data consumer, compares its output before and after, object by object: exactly, or within the errors for the configs with random proxies. Usage at the top of the file.
 - [shrMemCleanup.md](shrMemCleanup.md) -- commands for clearing stuck shared memory after an ungraceful exit.
 - [PRs/](PRs/) -- linting, clang-format and cppcheck helpers to run before opening a PR.
 
